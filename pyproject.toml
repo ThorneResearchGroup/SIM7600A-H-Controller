@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sim7600-messenger"
+version = "1.0.0"
+description = "Terminal SMS and voice client for SIM7600A-H Raspberry Pi HAT"
+requires-python = ">=3.10"
+dependencies = ["pyserial>=3.5"]
+
+[project.scripts]
+sim7600-messenger = "sim7600_messenger.app:main"
+
+[tool.setuptools.packages.find]
+where = ["."]

@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/serial.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -17,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -120,10 +122,16 @@ static int posix_serial_open(void *ctx, const char *path, int baud, int *fd_out)
 }
 
 static void posix_serial_close(void *ctx, int fd) {
+    struct serial_struct ser;
     (void)ctx;
-    if (fd >= 0) {
-        close(fd);
+    if (fd < 0) {
+        return;
     }
+    if (ioctl(fd, TIOCGSERIAL, &ser) == 0) {
+        ser.closing_wait = ASYNC_CLOSING_WAIT_NONE;
+        (void)ioctl(fd, TIOCSSERIAL, &ser);
+    }
+    close(fd);
 }
 
 static int posix_serial_write(void *ctx, int fd, const void *data, size_t n) {
@@ -426,9 +434,17 @@ static int posix_spawn(void *ctx, char *const argv[], int *pid, int *out_fd) {
         return -1;
     }
     if (child == 0) {
+        int devnull;
         dup2(pipes[1], STDOUT_FILENO);
         close(pipes[0]);
         close(pipes[1]);
+        devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            if (devnull != STDERR_FILENO) {
+                close(devnull);
+            }
+        }
         execv(full, argv);
         _exit(127);
     }

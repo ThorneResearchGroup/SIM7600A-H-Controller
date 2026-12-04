@@ -16,9 +16,14 @@ void sms_assembly_clear(sms_assembly *box) {
     sms_assembly_init(box);
 }
 
+static int slot_count(const sms_assembly *box) {
+    return (int)(sizeof box->slot / sizeof box->slot[0]);
+}
+
 static int find_slot(sms_assembly *box, const char *number, int ref) {
     int i;
-    for (i = 0; i < 4; i++) {
+    int n = slot_count(box);
+    for (i = 0; i < n; i++) {
         if (box->slot[i].used && box->slot[i].ref == ref && sim_eq(box->slot[i].number, number)) {
             return i;
         }
@@ -28,7 +33,8 @@ static int find_slot(sms_assembly *box, const char *number, int ref) {
 
 static int free_slot(sms_assembly *box) {
     int i;
-    for (i = 0; i < 4; i++) {
+    int n = slot_count(box);
+    for (i = 0; i < n; i++) {
         if (!box->slot[i].used) {
             return i;
         }
@@ -71,6 +77,7 @@ int sms_assemble(sms_assembly *box, const pdu_message *msg, int modem_index, cha
     }
     item = &box->slot[slot];
     if (item->total != msg->total) {
+        memset(item, 0, sizeof(*item));
         return SMS_DROP;
     }
     if (!item->have[msg->seq - 1]) {

@@ -17,7 +17,7 @@ typedef struct {
 } sms_slot;
 
 typedef struct {
-    sms_slot slot[4];
+    sms_slot slot[16];
 } sms_assembly;
 
 #define SMS_NEED 0

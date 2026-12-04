@@ -171,7 +171,7 @@ static sim_status set_key(app_config *cfg, const char *key, const char *value) {
             cfg->apn_auth = 2;
             return SIM_OK;
         }
-        return SIM_ERR;
+        return parse_int(value, 0, 2, &cfg->apn_auth);
     }
     if (sim_eq(key, "route")) {
         if (sim_eq(value, "lan")) {

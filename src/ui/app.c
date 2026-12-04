@@ -694,6 +694,12 @@ static void on_chat_focus(GtkEventControllerFocus *controller, gpointer user) {
     mark_seen(chat->ui, chat->peer, 0);
 }
 
+static void on_chat_leave(GtkEventControllerFocus *controller, gpointer user) {
+    ChatUi *chat = user;
+    (void)controller;
+    mark_seen(chat->ui, "", 0);
+}
+
 static void on_call_focus(GtkEventControllerFocus *controller, gpointer user) {
     (void)controller;
     mark_seen(user, "", 1);
@@ -881,6 +887,7 @@ static void ensure_chat_window(Ui *ui, int slot, const char *number) {
     gtk_widget_add_controller(composer, keys);
     focus = gtk_event_controller_focus_new();
     g_signal_connect(focus, "enter", G_CALLBACK(on_chat_focus), chat);
+    g_signal_connect(focus, "leave", G_CALLBACK(on_chat_leave), chat);
     gtk_widget_add_controller(chat->window, focus);
     g_signal_connect(chat->composer, "changed", G_CALLBACK(on_compose_changed), chat);
     g_signal_connect(chat->window, "close-request", G_CALLBACK(on_chat_close), chat);
@@ -2004,7 +2011,7 @@ static void on_apply_settings(GtkButton *button, gpointer user) {
     copy_entry(ui->cfg->mail_from, sizeof ui->cfg->mail_from, ui->set_from);
     copy_entry(ui->cfg->mail_pop, sizeof ui->cfg->mail_pop, ui->set_pop);
     ui->cfg->mail_pop_port = spin_value(ui->set_pop_port);
-    ui->cfg->mail_ssl = gtk_check_button_get_active(GTK_CHECK_BUTTON(ui->set_ssl)) ? 1 : 0;
+    ui->cfg->mail_ssl = selected_index(ui->set_ssl, 2);
     copy_entry(ui->cfg->tls_ca, sizeof ui->cfg->tls_ca, ui->set_ca);
     copy_entry(ui->cfg->tls_cert, sizeof ui->cfg->tls_cert, ui->set_cert);
     copy_entry(ui->cfg->tls_key, sizeof ui->cfg->tls_key, ui->set_key);
@@ -2026,6 +2033,7 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
     const char *auth[] = {"None", "PAP", "CHAP", NULL};
     const char *routes[] = {"LAN preferred", "LTE preferred", "Never default", NULL};
     const char *quits[] = {"Leave the link", "Hang up", NULL};
+    const char *ssl_modes[] = {"None", "SSL", "STARTTLS", NULL};
     (void)action;
     (void)param;
     if (ui->settings_window == NULL) {
@@ -2055,7 +2063,7 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
         ui->set_from = gtk_entry_new();
         ui->set_pop = gtk_entry_new();
         ui->set_pop_port = gtk_spin_button_new_with_range(1, 65535, 1);
-        ui->set_ssl = gtk_check_button_new_with_label("Mail SSL");
+        ui->set_ssl = gtk_drop_down_new_from_strings(ssl_modes);
         ui->set_ca = gtk_entry_new();
         ui->set_cert = gtk_entry_new();
         ui->set_key = gtk_entry_new();
@@ -2084,7 +2092,8 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
         gtk_editable_set_text(GTK_EDITABLE(ui->set_from), ui->cfg->mail_from);
         gtk_editable_set_text(GTK_EDITABLE(ui->set_pop), ui->cfg->mail_pop);
         gtk_spin_button_set_value(GTK_SPIN_BUTTON(ui->set_pop_port), ui->cfg->mail_pop_port);
-        gtk_check_button_set_active(GTK_CHECK_BUTTON(ui->set_ssl), ui->cfg->mail_ssl ? TRUE : FALSE);
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(ui->set_ssl),
+                                   (guint)(ui->cfg->mail_ssl >= 0 && ui->cfg->mail_ssl <= 2 ? ui->cfg->mail_ssl : 1));
         gtk_editable_set_text(GTK_EDITABLE(ui->set_ca), ui->cfg->tls_ca);
         gtk_editable_set_text(GTK_EDITABLE(ui->set_cert), ui->cfg->tls_cert);
         gtk_editable_set_text(GTK_EDITABLE(ui->set_key), ui->cfg->tls_key);
@@ -2117,7 +2126,7 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
         gtk_box_append(GTK_BOX(box), labeled("From", ui->set_from));
         gtk_box_append(GTK_BOX(box), labeled("POP3", ui->set_pop));
         gtk_box_append(GTK_BOX(box), labeled("POP3 port", ui->set_pop_port));
-        gtk_box_append(GTK_BOX(box), ui->set_ssl);
+        gtk_box_append(GTK_BOX(box), labeled("Mail SSL", ui->set_ssl));
         gtk_box_append(GTK_BOX(box), labeled("TLS CA", ui->set_ca));
         gtk_box_append(GTK_BOX(box), labeled("TLS cert", ui->set_cert));
         gtk_box_append(GTK_BOX(box), labeled("TLS key", ui->set_key));

@@ -429,6 +429,12 @@ sim_status data_up_plan(const app_config *cfg, int internal, cmd_list *out) {
             return SIM_ERR;
         }
     }
+    if (internal == 2) {
+        if (cmd_add(out, "AT+CGACT=1,1") != SIM_OK) {
+            return SIM_ERR;
+        }
+        return cmd_add(out, "AT+CGPADDR=1");
+    }
     if (internal) {
         if (cmd_add(out, "AT+NETOPEN") != SIM_OK) {
             return SIM_ERR;
@@ -443,6 +449,9 @@ sim_status data_down_plan(int internal, cmd_list *out) {
         return SIM_ERR;
     }
     cmd_list_init(out);
+    if (internal == 2) {
+        return cmd_add(out, "AT+CGACT=0,1");
+    }
     if (internal) {
         return cmd_add(out, "AT+NETCLOSE");
     }
@@ -960,7 +969,8 @@ static sim_status mail_login(const app_config *cfg, cmd_list *out) {
         quoted_copy(cfg->mail_password, pass, sizeof pass) != 0 || quoted_copy(cfg->mail_from, from, sizeof from) != 0) {
         return SIM_DENIED;
     }
-    if (cmd_add(out, cfg->mail_ssl ? "AT+EMAILSSL=1" : "AT+EMAILSSL=2") != SIM_OK) {
+    if (cmd_add(out, cfg->mail_ssl == 0 ? "AT+EMAILSSL=0" : (cfg->mail_ssl == 2 ? "AT+EMAILSSL=2" : "AT+EMAILSSL=1")) !=
+        SIM_OK) {
         return SIM_ERR;
     }
     sim_fmt(line, sizeof line, "AT+SMTPSRV=%s,%d", host, cfg->mail_smtp_port);

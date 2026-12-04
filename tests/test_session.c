@@ -2,6 +2,7 @@
 
 #include <cmocka.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +38,20 @@ typedef struct {
     int gen_ok;
     int cpms_sm;
     int cipmux_range;
+    int fd_next;
+    int gnss_fd;
+    int gnss_fd_set;
+    int pcm_fd;
+    int pcm_fd_set;
+    int read_gnss;
+    int read_pcm;
+    int gnss_starts;
+    int gnss_stops;
+    int pcm_starts;
+    int pcm_stops;
+    int pcm_to_dev;
+    int pcm_to_modem;
+    int pcm_from_dev;
 } fake_io;
 
 static int64_t fake_now(void *ctx) {
@@ -204,7 +219,18 @@ static int fake_open(void *ctx, const char *path, int baud, int *fd) {
         return -1;
     }
     sim_copy(fake->saved_port, sizeof fake->saved_port, path);
-    *fd = 3;
+    if (fake->fd_next < 3) {
+        fake->fd_next = 3;
+    }
+    *fd = fake->fd_next++;
+    if (strstr(path, "ttyUSB3") != NULL) {
+        fake->gnss_fd = *fd;
+        fake->gnss_fd_set = 1;
+    }
+    if (strstr(path, "ttyUSB4") != NULL) {
+        fake->pcm_fd = *fd;
+        fake->pcm_fd_set = 1;
+    }
     return 0;
 }
 
@@ -217,6 +243,10 @@ static int fake_write(void *ctx, int fd, const void *data, size_t n) {
     fake_io *fake = ctx;
     const char *bytes = data;
     size_t i;
+    if (fake->pcm_fd_set && fd == fake->pcm_fd) {
+        fake->pcm_to_modem += (int)n;
+        return (int)n;
+    }
     (void)fd;
     if (fake->bin_left > 0) {
         if ((size_t)fake->bin_left <= n) {
@@ -254,8 +284,13 @@ static int fake_write(void *ctx, int fd, const void *data, size_t n) {
 static int fake_read(void *ctx, int fd, void *data, size_t n, int timeout_ms) {
     fake_io *fake = ctx;
     size_t take;
-    (void)fd;
     (void)timeout_ms;
+    if (fake->gnss_fd_set && fd == fake->gnss_fd) {
+        fake->read_gnss++;
+    }
+    if (fake->pcm_fd_set && fd == fake->pcm_fd) {
+        fake->read_pcm++;
+    }
     if (fake->rx_len == 0 && (fake->gen_body > 0 || fake->gen_ok)) {
         char chunk[256];
         size_t o = 0;
@@ -490,6 +525,61 @@ static void expect_now(session *modem, const sim_request *req, const char *text)
     assert_int_equal(session_request(modem, req), SIM_OK);
     assert_int_equal(pump_some(modem, 30, &ev, EV_ERROR, text), 1);
     assert_string_equal(ev.text, text);
+}
+
+static int fake_start_gnss(void *ctx, session *sess, int fd) {
+    fake_io *fake = ctx;
+    (void)sess;
+    fake->gnss_starts++;
+    fake->gnss_fd = fd;
+    fake->gnss_fd_set = 1;
+    return 0;
+}
+
+static void fake_stop_gnss(void *ctx) {
+    fake_io *fake = ctx;
+    fake->gnss_stops++;
+}
+
+static int fake_start_pcm(void *ctx, session *sess, int fd) {
+    fake_io *fake = ctx;
+    (void)sess;
+    fake->pcm_starts++;
+    fake->pcm_fd = fd;
+    fake->pcm_fd_set = 1;
+    return 0;
+}
+
+static void fake_stop_pcm(void *ctx) {
+    fake_io *fake = ctx;
+    fake->pcm_stops++;
+}
+
+static int fake_pcm_open(void *ctx, const char *device) {
+    (void)ctx;
+    (void)device;
+    return 0;
+}
+
+static int fake_pcm_write(void *ctx, const void *data, size_t n) {
+    fake_io *fake = ctx;
+    (void)data;
+    fake->pcm_to_dev += (int)n;
+    return (int)n;
+}
+
+static int fake_pcm_read_dev(void *ctx, void *data, size_t n) {
+    fake_io *fake = ctx;
+    if (data == NULL || n != 320) {
+        return -1;
+    }
+    memset(data, 0x11, 320);
+    fake->pcm_from_dev += 320;
+    return 320;
+}
+
+static void fake_pcm_close(void *ctx) {
+    (void)ctx;
 }
 
 static session *boot_modem(fake_io *fake, platform *io, app_config *cfg, store *db, int *saw_data) {
@@ -1094,10 +1184,127 @@ static void session_plan_gaps(void **state) {
     rmdir(dir);
 }
 
+static void session_nmea_ingest(void **state) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    session *modem;
+    session_event ev;
+    session_info info;
+    sim_request req;
+    uint8_t frame[320];
+    int i;
+    const char *gga = "$GPGGA,092750.000,5321.6802,N,00630.3372,W,1,08,1.03,61.7,M,55.2,M,,*46";
+    (void)state;
+    sim_alloc_reset();
+    memset(&fake, 0, sizeof fake);
+    arm_platform(&io, &fake);
+    config_init(&cfg);
+    modem = session_new(&io, &cfg, NULL);
+    assert_non_null(modem);
+    session_on_nmea(modem, gga);
+    assert_int_equal(session_poll(modem, &ev), 1);
+    assert_int_equal(ev.kind, EV_GPS);
+    session_info_copy(modem, &info);
+    assert_int_equal(info.gps.valid, 1);
+    session_on_nmea(modem, "not-a-sentence");
+    assert_int_equal(session_poll(modem, &ev), 0);
+    session_on_pcm(modem, frame, 10);
+    session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    arm_platform(&io, &fake);
+    io.start_gnss = fake_start_gnss;
+    io.stop_gnss = fake_stop_gnss;
+    io.start_pcm = fake_start_pcm;
+    io.stop_pcm = fake_stop_pcm;
+    io.pcm_open = fake_pcm_open;
+    io.pcm_write = fake_pcm_write;
+    io.pcm_read = fake_pcm_read_dev;
+    io.pcm_close = fake_pcm_close;
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    sim_copy(cfg.gnss_port, sizeof cfg.gnss_port, "/dev/ttyUSB3");
+    sim_copy(cfg.pcm_port, sizeof cfg.pcm_port, "/dev/ttyUSB4");
+    cfg.audio_pi = 1;
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+    assert_int_equal(fake.gnss_starts, 0);
+    assert_int_equal(fake.read_gnss, 0);
+    assert_int_equal(fake.read_pcm, 0);
+
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_GPS_START;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.gps_on = 0;
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.gps_on) {
+            break;
+        }
+    }
+    assert_int_equal(info.gps_on, 1);
+    assert_int_equal(fake.gnss_starts, 1);
+    for (i = 0; i < 8; i++) {
+        session_poll(modem, &ev);
+    }
+    assert_int_equal(fake.read_gnss, 0);
+    assert_int_equal(fake.read_pcm, 0);
+
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_ANSWER;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.call_state = 0;
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_state == 2) {
+            break;
+        }
+    }
+    assert_int_equal(info.call_state, 2);
+    assert_int_equal(fake.pcm_starts, 1);
+    assert_int_equal(fake.pcm_stops, 0);
+    for (i = 0; i < 8; i++) {
+        session_poll(modem, &ev);
+    }
+    assert_int_equal(fake.read_gnss, 0);
+    assert_int_equal(fake.read_pcm, 0);
+
+    memset(frame, 0x22, sizeof frame);
+    session_on_pcm(modem, frame, 16);
+    assert_int_equal(fake.pcm_to_dev, 0);
+    assert_int_equal(fake.pcm_to_modem, 0);
+    session_on_pcm(modem, frame, 320);
+    assert_int_equal(fake.pcm_to_dev, 320);
+    assert_int_equal(fake.pcm_from_dev, 320);
+    assert_int_equal(fake.pcm_to_modem, 320);
+    assert_int_equal(fake.read_pcm, 0);
+
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HANGUP;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_state == 0 && fake.pcm_stops > 0) {
+            break;
+        }
+    }
+    assert_int_equal(info.call_state, 0);
+    assert_int_equal(fake.pcm_starts, 1);
+    assert_int_equal(fake.pcm_stops, 1);
+    assert_int_equal(fake.read_gnss, 0);
+    assert_int_equal(fake.read_pcm, 0);
+    session_free(modem);
+    assert_int_equal(fake.gnss_stops, 1);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_session_sms),
         cmocka_unit_test(session_plan_gaps),
+        cmocka_unit_test(session_nmea_ingest),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

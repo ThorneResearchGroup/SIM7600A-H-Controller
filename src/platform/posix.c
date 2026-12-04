@@ -2,6 +2,7 @@
 
 #include "sim7600/platform.h"
 
+#include "sim7600/session.h"
 #include "sim7600/str.h"
 #include "sim7600/types.h"
 
@@ -10,7 +11,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +26,16 @@
 struct posix_state {
     snd_pcm_t *play;
     snd_pcm_t *cap;
+    pthread_t gnss_thread;
+    pthread_t pcm_thread;
+    session *gnss_session;
+    session *pcm_session;
+    int gnss_fd;
+    int pcm_fd;
+    int gnss_on;
+    int pcm_on;
+    atomic_int gnss_stop;
+    atomic_int pcm_stop;
 };
 
 static int64_t posix_mono(void *ctx) {
@@ -552,6 +565,139 @@ static void posix_pcm_close(void *ctx) {
     pcm_shutdown(ctx);
 }
 
+static void sleep_ms(int ms) {
+    struct timespec ts;
+    if (ms <= 0) {
+        return;
+    }
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+static void *gnss_loop(void *arg) {
+    posix_state *st = arg;
+    char acc[256];
+    size_t len = 0;
+    while (atomic_load(&st->gnss_stop) == 0) {
+        char buf[128];
+        int n;
+        int i;
+        n = posix_serial_read(NULL, st->gnss_fd, buf, sizeof buf, 50);
+        if (n < 0) {
+            break;
+        }
+        for (i = 0; i < n; i++) {
+            char c = buf[i];
+            if (c == '\n' || c == '\r') {
+                if (len > 0) {
+                    acc[len] = '\0';
+                    session_on_nmea(st->gnss_session, acc);
+                }
+                len = 0;
+                continue;
+            }
+            if (len + 1 < sizeof acc) {
+                acc[len++] = c;
+            } else {
+                len = 0;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void *pcm_loop(void *arg) {
+    posix_state *st = arg;
+    while (atomic_load(&st->pcm_stop) == 0) {
+        uint8_t frame[320];
+        int got = 0;
+        while (got < (int)sizeof frame && atomic_load(&st->pcm_stop) == 0) {
+            int n = posix_serial_read(NULL, st->pcm_fd, frame + got, sizeof frame - (size_t)got, 20);
+            if (n < 0) {
+                atomic_store(&st->pcm_stop, 1);
+                break;
+            }
+            if (n == 0) {
+                break;
+            }
+            got += n;
+        }
+        if (got == (int)sizeof frame && st->pcm_session != NULL) {
+            session_on_pcm(st->pcm_session, frame, sizeof frame);
+        }
+        if (atomic_load(&st->pcm_stop) != 0) {
+            break;
+        }
+        sleep_ms(20);
+    }
+    return NULL;
+}
+
+static void posix_stop_gnss(void *ctx) {
+    posix_state *st = ctx;
+    if (st == NULL || !st->gnss_on) {
+        return;
+    }
+    atomic_store(&st->gnss_stop, 1);
+    pthread_join(st->gnss_thread, NULL);
+    st->gnss_on = 0;
+    st->gnss_session = NULL;
+    st->gnss_fd = -1;
+}
+
+static void posix_stop_pcm(void *ctx) {
+    posix_state *st = ctx;
+    if (st == NULL || !st->pcm_on) {
+        return;
+    }
+    atomic_store(&st->pcm_stop, 1);
+    pthread_join(st->pcm_thread, NULL);
+    st->pcm_on = 0;
+    st->pcm_session = NULL;
+    st->pcm_fd = -1;
+}
+
+static int posix_start_gnss(void *ctx, session *sess, int fd) {
+    posix_state *st = ctx;
+    if (st == NULL || sess == NULL || fd < 0) {
+        return -1;
+    }
+    if (st->gnss_on) {
+        posix_stop_gnss(st);
+    }
+    st->gnss_session = sess;
+    st->gnss_fd = fd;
+    atomic_store(&st->gnss_stop, 0);
+    if (pthread_create(&st->gnss_thread, NULL, gnss_loop, st) != 0) {
+        st->gnss_session = NULL;
+        st->gnss_fd = -1;
+        return -1;
+    }
+    st->gnss_on = 1;
+    return 0;
+}
+
+static int posix_start_pcm(void *ctx, session *sess, int fd) {
+    posix_state *st = ctx;
+    if (st == NULL || sess == NULL || fd < 0) {
+        return -1;
+    }
+    if (st->pcm_on) {
+        posix_stop_pcm(st);
+    }
+    st->pcm_session = sess;
+    st->pcm_fd = fd;
+    atomic_store(&st->pcm_stop, 0);
+    if (pthread_create(&st->pcm_thread, NULL, pcm_loop, st) != 0) {
+        st->pcm_session = NULL;
+        st->pcm_fd = -1;
+        return -1;
+    }
+    st->pcm_on = 1;
+    return 0;
+}
+
 void platform_posix_init(platform *out, posix_state *state) {
     if (out == NULL) {
         return;
@@ -580,6 +726,10 @@ void platform_posix_init(platform *out, posix_state *state) {
     out->pcm_write = posix_pcm_write;
     out->pcm_read = posix_pcm_read;
     out->pcm_close = posix_pcm_close;
+    out->start_gnss = posix_start_gnss;
+    out->stop_gnss = posix_stop_gnss;
+    out->start_pcm = posix_start_pcm;
+    out->stop_pcm = posix_stop_pcm;
 }
 
 posix_state *posix_state_new(void) {
@@ -590,6 +740,8 @@ void posix_state_free(posix_state *state) {
     if (state == NULL) {
         return;
     }
+    posix_stop_gnss(state);
+    posix_stop_pcm(state);
     pcm_shutdown(state);
     free(state);
 }

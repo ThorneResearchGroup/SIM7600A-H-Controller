@@ -10,6 +10,7 @@
 #include "sim7600/str.h"
 #include "sim7600/text.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -92,6 +93,9 @@ struct session {
     int gnss_fd;
     int pcm_fd;
     int pcm_on;
+    int gnss_running;
+    int pcm_running;
+    pthread_mutex_t mu;
     int phase;
     int act;
     script_step script[SCRIPT_MAX];
@@ -129,8 +133,6 @@ struct session {
     char pcm_path[SIM_PATH_MAX];
     char netdev[32];
     char inhibit[SIM_PATH_MAX];
-    char gnss_acc[256];
-    size_t gnss_len;
     char focus_peer[SIM_NUM_MAX];
     int call_focused;
     int call_ok_active;
@@ -187,6 +189,10 @@ static const char *k_pause =
     "SMS, calls, data-mode changes, GNSS, USSD, HTTP, FTP, and mail stay paused until then.";
 
 static void emit(session *s, int kind, const char *text, const char *extra, int code, int n1, int64_t id);
+static void stop_gnss_thread(session *s);
+static void stop_pcm_thread(session *s);
+static void sync_gnss_thread(session *s);
+static void sync_pcm_thread(session *s);
 static void go_ready(session *s);
 static void drop_link(session *s, const char *msg);
 static sim_status send_step(session *s);
@@ -195,7 +201,7 @@ static void finish_sms(session *s);
 static void script_finished(session *s);
 static sim_status load_stage(session *s, const char *path);
 
-static void emit(session *s, int kind, const char *text, const char *extra, int code, int n1, int64_t id) {
+static void emit_in(session *s, int kind, const char *text, const char *extra, int code, int n1, int64_t id) {
     session_event *ev;
     if (s->ev_count >= EV_Q) {
         s->ev_dropped++;
@@ -217,14 +223,25 @@ static void emit(session *s, int kind, const char *text, const char *extra, int 
     s->ev_count++;
 }
 
+static void emit(session *s, int kind, const char *text, const char *extra, int code, int n1, int64_t id) {
+    pthread_mutex_lock(&s->mu);
+    emit_in(s, kind, text, extra, code, n1, id);
+    pthread_mutex_unlock(&s->mu);
+}
+
 static int pop_event(session *s, session_event *ev) {
+    int ok;
+    pthread_mutex_lock(&s->mu);
     if (s->ev_count <= 0) {
+        pthread_mutex_unlock(&s->mu);
         return 0;
     }
     *ev = s->evs[s->ev_head];
     s->ev_head = (s->ev_head + 1) % EV_Q;
     s->ev_count--;
-    return 1;
+    ok = 1;
+    pthread_mutex_unlock(&s->mu);
+    return ok;
 }
 
 static void iso_now(session *s, char *buf, size_t n) {
@@ -384,6 +401,8 @@ static void go_ready(session *s) {
 }
 
 static void close_quiet(session *s) {
+    stop_gnss_thread(s);
+    stop_pcm_thread(s);
     if (s->fd >= 0 && s->io.serial_close != NULL) {
         s->io.serial_close(s->io.ctx, s->fd);
     }
@@ -692,6 +711,7 @@ static void finish_call(session *s, const char *result) {
     if (s->db != NULL && s->info.call_id > 0) {
         store_finish_call(s->db, s->info.call_id, result, when);
     }
+    stop_pcm_thread(s);
     if (s->pcm_fd >= 0 && s->io.serial_close != NULL) {
         s->io.serial_close(s->io.ctx, s->pcm_fd);
     }
@@ -710,7 +730,7 @@ static void finish_call(session *s, const char *result) {
 
 static void open_pcm(session *s) {
     int fd = -1;
-    if (!s->cfg.audio_pi || s->pcm_path[0] == '\0') {
+    if (!s->cfg.audio_pi || s->pcm_path[0] == '\0' || s->pcm_fd >= 0) {
         return;
     }
     if (s->io.serial_open == NULL || s->io.serial_open(s->io.ctx, s->pcm_path, s->cfg.baud, &fd) != 0 || fd < 0) {
@@ -726,7 +746,7 @@ static void open_pcm(session *s) {
 static void call_active(session *s) {
     s->info.call_state = 2;
     s->info.call_answered = 1;
-    open_pcm(s);
+    sync_pcm_thread(s);
     emit(s, EV_CALL, s->info.call_peer, NULL, 0, 2, s->info.call_id);
 }
 
@@ -1523,7 +1543,7 @@ static void handle_at(session *s, const at_event *ev) {
 
 static void open_gnss(session *s) {
     int fd = -1;
-    if (s->gnss_path[0] == '\0' || s->io.serial_open == NULL) {
+    if (s->gnss_fd >= 0 || s->gnss_path[0] == '\0' || s->io.serial_open == NULL) {
         return;
     }
     if (s->io.serial_open(s->io.ctx, s->gnss_path, s->cfg.baud, &fd) != 0 || fd < 0) {
@@ -1673,6 +1693,7 @@ static void script_finished(session *s) {
         if (s->info.gps_on) {
             s->next_gps = now <= 0 ? 2000 : now + 2000;
         }
+        sync_gnss_thread(s);
         emit(s, EV_GPS, NULL, NULL, 0, s->info.gps.valid, 0);
     } else if (act == ACT_USSD) {
         emit(s, EV_USSD, s->info.ussd, NULL, 0, 0, 0);
@@ -2520,6 +2541,7 @@ static void start_one(session *s, const sim_request *req) {
     if (req->kind == REQ_AUDIO) {
         char note[160];
         s->cfg.audio_pi = req->n1 ? 1 : 0;
+        sync_pcm_thread(s);
         note[0] = '\0';
         if (audio_plan(s->cfg.audio_pi, s->pcm_path[0] != '\0', s->cfg.volume, &list, note, sizeof note) != SIM_OK) {
             emit(s, EV_ERROR, "Volume must be from 0 to 5", NULL, 0, 0, 0);
@@ -2620,56 +2642,60 @@ static void maybe_status(session *s) {
     }
 }
 
-static void pump_audio(session *s) {
-    uint8_t frame[320];
-    int n;
-    if (s->info.call_state != 2 || !s->pcm_on || s->pcm_fd < 0) {
+static void start_gnss_thread(session *s) {
+    if (s->gnss_running || s->io.start_gnss == NULL || s->gnss_fd < 0) {
         return;
     }
-    if (s->io.serial_read == NULL || s->io.pcm_write == NULL || s->io.pcm_read == NULL || s->io.serial_write == NULL) {
-        return;
-    }
-    n = s->io.serial_read(s->io.ctx, s->pcm_fd, frame, sizeof frame, 0);
-    if (n == (int)sizeof frame) {
-        s->io.pcm_write(s->io.ctx, frame, sizeof frame);
-    }
-    n = s->io.pcm_read(s->io.ctx, frame, sizeof frame);
-    if (n == (int)sizeof frame) {
-        s->io.serial_write(s->io.ctx, s->pcm_fd, frame, sizeof frame);
+    if (s->io.start_gnss(s->io.ctx, s, s->gnss_fd) == 0) {
+        s->gnss_running = 1;
     }
 }
 
-static void read_gnss(session *s) {
-    char buf[128];
-    int n;
-    int i;
-    if (!s->info.gps_on || s->gnss_fd < 0 || s->io.serial_read == NULL) {
+static void stop_gnss_thread(session *s) {
+    if (!s->gnss_running) {
         return;
     }
-    n = s->io.serial_read(s->io.ctx, s->gnss_fd, buf, sizeof buf, 0);
-    if (n <= 0) {
+    if (s->io.stop_gnss != NULL) {
+        s->io.stop_gnss(s->io.ctx);
+    }
+    s->gnss_running = 0;
+}
+
+static void sync_gnss_thread(session *s) {
+    if (!s->info.gps_on) {
+        stop_gnss_thread(s);
         return;
     }
-    for (i = 0; i < n; i++) {
-        char c = buf[i];
-        if (c == '\n' || c == '\r') {
-            if (s->gnss_len > 0) {
-                gps_fix fix;
-                s->gnss_acc[s->gnss_len] = '\0';
-                if (nmea_parse(s->gnss_acc, &fix) == SIM_OK && fix.valid) {
-                    s->info.gps = fix;
-                    emit(s, EV_GPS, NULL, NULL, 0, 1, 0);
-                }
-            }
-            s->gnss_len = 0;
-            continue;
-        }
-        if (s->gnss_len + 1 < sizeof s->gnss_acc) {
-            s->gnss_acc[s->gnss_len++] = c;
-        } else {
-            s->gnss_len = 0;
-        }
+    open_gnss(s);
+    start_gnss_thread(s);
+}
+
+static void start_pcm_thread(session *s) {
+    if (s->pcm_running || s->io.start_pcm == NULL || s->info.call_state != 2 || !s->cfg.audio_pi || s->pcm_fd < 0) {
+        return;
     }
+    if (s->io.start_pcm(s->io.ctx, s, s->pcm_fd) == 0) {
+        s->pcm_running = 1;
+    }
+}
+
+static void stop_pcm_thread(session *s) {
+    if (!s->pcm_running) {
+        return;
+    }
+    if (s->io.stop_pcm != NULL) {
+        s->io.stop_pcm(s->io.ctx);
+    }
+    s->pcm_running = 0;
+}
+
+static void sync_pcm_thread(session *s) {
+    if (s->info.call_state != 2 || !s->cfg.audio_pi) {
+        stop_pcm_thread(s);
+        return;
+    }
+    open_pcm(s);
+    start_pcm_thread(s);
 }
 
 static void maybe_backoff(session *s) {
@@ -2730,8 +2756,6 @@ static void drive(session *s) {
             return;
         }
         maybe_status(s);
-        pump_audio(s);
-        read_gnss(s);
     }
 }
 
@@ -2766,6 +2790,11 @@ session *session_new(const platform *io, const app_config *cfg, store *db) {
         sim_free(s);
         return NULL;
     }
+    if (pthread_mutex_init(&s->mu, NULL) != 0) {
+        at_close(s->at);
+        sim_free(s);
+        return NULL;
+    }
     return s;
 }
 
@@ -2779,6 +2808,7 @@ void session_free(session *s) {
     sim_free(s->sock_log);
     free_stage(s);
     free_snap(s);
+    pthread_mutex_destroy(&s->mu);
     sim_free(s);
 }
 
@@ -2787,6 +2817,7 @@ void session_set_config(session *s, const app_config *cfg) {
         return;
     }
     s->cfg = *cfg;
+    sync_pcm_thread(s);
 }
 
 sim_status session_request(session *s, const sim_request *req) {
@@ -2818,6 +2849,38 @@ int session_poll(session *s, session_event *ev) {
         return 1;
     }
     return 0;
+}
+
+void session_on_nmea(session *s, const char *sentence) {
+    gps_fix fix;
+    if (s == NULL || sentence == NULL) {
+        return;
+    }
+    if (nmea_parse(sentence, &fix) != SIM_OK || !fix.valid) {
+        return;
+    }
+    pthread_mutex_lock(&s->mu);
+    s->info.gps = fix;
+    emit_in(s, EV_GPS, NULL, NULL, 0, 1, 0);
+    pthread_mutex_unlock(&s->mu);
+}
+
+void session_on_pcm(session *s, const void *frame, size_t n) {
+    uint8_t cap[320];
+    int got;
+    if (s == NULL || frame == NULL || n != 320 || s->pcm_fd < 0) {
+        return;
+    }
+    if (s->io.pcm_write != NULL) {
+        s->io.pcm_write(s->io.ctx, frame, n);
+    }
+    if (s->io.pcm_read == NULL || s->io.serial_write == NULL) {
+        return;
+    }
+    got = s->io.pcm_read(s->io.ctx, cap, sizeof cap);
+    if (got == (int)sizeof cap) {
+        s->io.serial_write(s->io.ctx, s->pcm_fd, cap, sizeof cap);
+    }
 }
 
 const char *session_payload(const session *s, size_t *len) {
@@ -2884,10 +2947,14 @@ int session_search_results(session *s, store_message *out, int max) {
 }
 
 void session_info_copy(const session *s, session_info *out) {
+    session *mut;
     if (s == NULL || out == NULL) {
         return;
     }
+    mut = (session *)s;
+    pthread_mutex_lock(&mut->mu);
     *out = s->info;
+    pthread_mutex_unlock(&mut->mu);
 }
 
 store *session_db(session *s) {

@@ -666,6 +666,39 @@ static void test_classify(void **state) {
     assert_string_equal(choice.pcm, "/dev/p1");
 }
 
+static void test_ports_pcm_unopened(void **state) {
+    box b;
+    platform io;
+    port_node nodes[2];
+    port_script ports[2];
+    port_choice choice;
+    (void)state;
+    memset(&b, 0, sizeof b);
+    memset(nodes, 0, sizeof nodes);
+    memset(ports, 0, sizeof ports);
+    bind_ser(&b, &io);
+    strncpy(nodes[0].path, "/dev/pcm", sizeof nodes[0].path - 1);
+    nodes[0].iface = 4;
+    strncpy(nodes[0].usb, "1-2", sizeof nodes[0].usb - 1);
+    strncpy(nodes[1].path, "/dev/at", sizeof nodes[1].path - 1);
+    nodes[1].iface = 2;
+    strncpy(nodes[1].usb, "1-2", sizeof nodes[1].usb - 1);
+    ports[0].path = "/dev/pcm";
+    ports[1].path = "/dev/at";
+    ports[1].reads[0] = "";
+    ports[1].reads[1] = "\r\nOK\r\n";
+    ports[1].reads[2] = "\r\nSIM7600\r\n";
+    ports[1].nreads = 3;
+    b.ports = ports;
+    b.nports = 2;
+    b.next_fd = 20;
+    assert_int_equal(ports_classify(&io, nodes, 2, 115200, &choice), SIM_OK);
+    assert_int_equal(ports[0].fd, 0);
+    assert_int_not_equal(ports[1].fd, 0);
+    assert_string_equal(choice.pcm, "/dev/pcm");
+    assert_string_equal(choice.at, "/dev/at");
+}
+
 static int log_file_append(void *ctx, const char *path, const void *data, size_t n, int mode) {
     FILE *f;
     (void)ctx;
@@ -848,6 +881,7 @@ int main(void) {
         cmocka_unit_test(test_scan),
         cmocka_unit_test(test_scan_edges),
         cmocka_unit_test(test_classify),
+        cmocka_unit_test(test_ports_pcm_unopened),
         cmocka_unit_test_teardown(test_ports_usb_log, clear_log_sink),
         cmocka_unit_test_teardown(test_ports_debug_stderr, clear_log_sink),
     };

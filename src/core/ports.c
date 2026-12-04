@@ -116,6 +116,12 @@ static void log_tty_open(const char *path, int iface, int ok, int err) {
     log_debug(line);
 }
 
+static void log_tty_skip(const char *path) {
+    char line[SIM_PATH_MAX + 64];
+    sim_fmt(line, sizeof line, "tty %s iface=4 open=skipped", path);
+    log_debug(line);
+}
+
 static void log_probe(const char *path, int at_ok, int sim7600, int nmea) {
     char line[SIM_PATH_MAX + 64];
     sim_fmt(line, sizeof line, "probe %s at=%d sim7600=%d nmea=%d", path, at_ok ? 1 : 0, sim7600 ? 1 : 0, nmea ? 1 : 0);
@@ -397,6 +403,10 @@ sim_status ports_classify(const platform *io, const port_node *nodes, int n, int
         sim_copy(probes[i].usb, sizeof probes[i].usb, nodes[i].usb);
         probes[i].iface = nodes[i].iface;
         if (nodes[i].path[0] == '\0') {
+            continue;
+        }
+        if (nodes[i].iface == 4) {
+            log_tty_skip(nodes[i].path);
             continue;
         }
         open_rc = io->serial_open(io->ctx, nodes[i].path, baud, &fd);

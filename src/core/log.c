@@ -86,6 +86,26 @@ void log_sms_line(const char *peer, size_t length, char *out, size_t out_n) {
     sim_fmt(out, out_n, "SMS peer=%s len=%zu", peer, length);
 }
 
+static const platform *bound_io;
+static char bound_path[SIM_PATH_MAX];
+
+void log_bind(const platform *io, const char *path) {
+    if (io == NULL || path == NULL || path[0] == '\0') {
+        bound_io = NULL;
+        bound_path[0] = '\0';
+        return;
+    }
+    bound_io = io;
+    sim_copy(bound_path, sizeof bound_path, path);
+}
+
+void log_debug(const char *msg) {
+    if (bound_io == NULL || bound_path[0] == '\0' || msg == NULL) {
+        return;
+    }
+    (void)log_append(bound_io, bound_path, "debug", msg);
+}
+
 sim_status log_append(const platform *io, const char *path, const char *level, const char *msg) {
     char redacted[1024];
     char line[1200];

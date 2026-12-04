@@ -1,7 +1,9 @@
 #include <cmocka.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
+#include "sim7600/log.h"
 #include "sim7600/ports.h"
 
 static void sim_copy_path(port_probe *rows, int i, const char *path, int iface, const char *usb);
@@ -27,7 +29,10 @@ typedef struct {
     size_t written_n;
     int fd;
     int writes;
+    int err;
 } port_script;
+
+static char usb_log_path[128];
 
 typedef struct {
     fs_ent *fs;
@@ -118,6 +123,9 @@ static int ser_open(void *ctx, const char *path, int baud, int *fd) {
     port_script *p = find_port(b, path);
     (void)baud;
     if (p == NULL || p->open_rc != 0) {
+        if (p != NULL && p->err != 0) {
+            errno = p->err;
+        }
         return -1;
     }
     if (p->bad_fd) {
@@ -656,12 +664,130 @@ static void test_classify(void **state) {
     assert_string_equal(choice.pcm, "/dev/p1");
 }
 
+static int log_file_append(void *ctx, const char *path, const void *data, size_t n, int mode) {
+    FILE *f;
+    (void)ctx;
+    (void)mode;
+    f = fopen(path, "ab");
+    if (f == NULL) {
+        return -1;
+    }
+    if (fwrite(data, 1, n, f) != n) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    return 0;
+}
+
+static int log_file_size(void *ctx, const char *path, int64_t *out) {
+    FILE *f;
+    long n;
+    (void)ctx;
+    f = fopen(path, "rb");
+    if (f == NULL) {
+        return -1;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return -1;
+    }
+    n = ftell(f);
+    fclose(f);
+    if (n < 0) {
+        return -1;
+    }
+    *out = (int64_t)n;
+    return 0;
+}
+
+static int log_file_rename(void *ctx, const char *from, const char *to) {
+    (void)ctx;
+    (void)from;
+    (void)to;
+    return -1;
+}
+
+static int clear_log_sink(void **state) {
+    (void)state;
+    log_bind(NULL, NULL);
+    if (usb_log_path[0] != '\0') {
+        remove(usb_log_path);
+        usb_log_path[0] = '\0';
+    }
+    return 0;
+}
+
+static void test_ports_usb_log(void **state) {
+    static fs_ent tree[] = {
+        {"/sys", NULL, {"other", "hat"}, 2, 0, 0},
+        {"/sys/other/idVendor", "1234\n", {0}, 0, 0, 0},
+        {"/sys/other/idProduct", "5678\n", {0}, 0, 0, 0},
+        {"/sys/hat/idVendor", "1e0e\n", {0}, 0, 0, 0},
+        {"/sys/hat/idProduct", "9001\n", {0}, 0, 0, 0},
+        {"/sys/hat", NULL, {"hat:1.2"}, 1, 0, 0},
+        {"/sys/hat/hat:1.2", NULL, {"ttyUSB2"}, 1, 0, 0},
+    };
+    const char *path = "/tmp/sim7600-ports-usb-log.txt";
+    char buf[4096];
+    box b;
+    platform io;
+    port_scan scan;
+    port_script port;
+    port_choice choice;
+    sim_status scan_rc = SIM_ERR;
+    sim_status class_rc = SIM_ERR;
+    FILE *f;
+    size_t got = 0;
+    (void)state;
+    memset(&b, 0, sizeof b);
+    memset(&port, 0, sizeof port);
+    memset(&scan, 0, sizeof scan);
+    memset(buf, 0, sizeof buf);
+    b.fs = tree;
+    b.nfs = (int)(sizeof tree / sizeof tree[0]);
+    bind_ser(&b, &io);
+    io.read_file = fs_read;
+    io.list_dir = fs_list;
+    io.append_file = log_file_append;
+    io.file_size = log_file_size;
+    io.rename_path = log_file_rename;
+    remove(path);
+    strncpy(usb_log_path, path, sizeof usb_log_path - 1);
+    usb_log_path[sizeof usb_log_path - 1] = '\0';
+    log_bind(&io, usb_log_path);
+    scan_rc = ports_scan(&io, "/sys", &scan);
+    if (scan_rc == SIM_OK && scan.n >= 1) {
+        port.path = scan.nodes[0].path;
+        port.open_rc = -1;
+        port.err = EBUSY;
+        b.ports = &port;
+        b.nports = 1;
+        class_rc = ports_classify(&io, scan.nodes, 1, 115200, &choice);
+    }
+    f = fopen(usb_log_path, "rb");
+    if (f != NULL) {
+        got = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+    }
+    buf[got] = '\0';
+    log_bind(NULL, NULL);
+    remove(usb_log_path);
+    usb_log_path[0] = '\0';
+    assert_int_equal(scan_rc, SIM_OK);
+    assert_int_equal(class_rc, SIM_OK);
+    assert_non_null(strstr(buf, "vendor=1e0e product=9001 match=1"));
+    assert_non_null(strstr(buf, "open=fail errno=Device or resource busy"));
+    assert_non_null(strstr(buf, "usb scan nodes="));
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_choose),
         cmocka_unit_test(test_scan),
         cmocka_unit_test(test_scan_edges),
         cmocka_unit_test(test_classify),
+        cmocka_unit_test_teardown(test_ports_usb_log, clear_log_sink),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

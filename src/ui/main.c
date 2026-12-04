@@ -1,6 +1,7 @@
 #include "app.h"
 
 #include "sim7600/cli.h"
+#include "sim7600/log.h"
 #include "sim7600/str.h"
 
 #include <stdio.h>
@@ -56,6 +57,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     platform_posix_init(&io, state);
+    log_bind(&io, cfg.log_path);
     if (io.mkdirs == NULL || io.mkdirs(io.ctx, cfg.config_dir, 0700) != 0 ||
         io.mkdirs(io.ctx, cfg.data_dir, 0700) != 0) {
         fprintf(stderr, "Could not create the data directory\n");

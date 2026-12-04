@@ -507,8 +507,8 @@ sim_status pdu_decode(const char *hex, pdu_message *out) {
         }
         return utf8_from_utf16be(ud + skip_oct, udl - skip_oct, out->text, sizeof out->text);
     }
-    if (udl > ud_octets) {
+    if (skip_oct > udl || udl > ud_octets) {
         return SIM_TRUNCATED;
     }
-    return hex_encode(ud, udl, out->text, sizeof out->text);
+    return hex_encode(ud + skip_oct, udl - skip_oct, out->text, sizeof out->text);
 }

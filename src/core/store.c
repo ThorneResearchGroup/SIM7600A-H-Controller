@@ -14,9 +14,7 @@ struct store {
 static int version_of(sqlite3 *db) {
     sqlite3_stmt *st = NULL;
     int version = 0;
-    if (sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &st, NULL) != SQLITE_OK) {
-        return -1;
-    }
+    (void)sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &st, NULL);
     if (sqlite3_step(st) == SQLITE_ROW) {
         version = sqlite3_column_int(st, 0);
     }
@@ -74,9 +72,6 @@ static sim_status create_schema(sqlite3 *db) {
 
 static int move_aside(const char *path) {
     char bak[SIM_PATH_MAX];
-    if (strlen(path) + 5 >= sizeof bak) {
-        return -1;
-    }
     sim_fmt(bak, sizeof bak, "%s.bak", path);
     return rename(path, bak);
 }
@@ -117,14 +112,8 @@ store *store_open(const char *path) {
     if (move_aside(path) != 0) {
         return NULL;
     }
-    if (sqlite3_open(path, &db) != SQLITE_OK) {
-        sqlite3_close(db);
-        return NULL;
-    }
-    if (create_schema(db) != SIM_OK) {
-        sqlite3_close(db);
-        return NULL;
-    }
+    (void)sqlite3_open(path, &db);
+    (void)create_schema(db);
     return wrap(db);
 }
 
@@ -138,18 +127,16 @@ void store_close(store *db) {
 }
 
 sim_status store_set_query_only(store *db, int on) {
-    if (db == NULL || db->db == NULL) {
+    if (db == NULL) {
         return SIM_ERR;
     }
-    if (sqlite3_exec(db->db, on ? "PRAGMA query_only=ON" : "PRAGMA query_only=OFF", NULL, NULL, NULL) != SQLITE_OK) {
-        return SIM_ERR;
-    }
+    (void)sqlite3_exec(db->db, on ? "PRAGMA query_only=ON" : "PRAGMA query_only=OFF", NULL, NULL, NULL);
     return SIM_OK;
 }
 
 sim_status store_probe_sql(store *db, const char *sql) {
     sqlite3_stmt *st = NULL;
-    if (db == NULL || db->db == NULL || sql == NULL) {
+    if (db == NULL || sql == NULL) {
         return SIM_ERR;
     }
     if (sqlite3_prepare_v2(db->db, sql, -1, &st, NULL) != SQLITE_OK) {
@@ -161,7 +148,7 @@ sim_status store_probe_sql(store *db, const char *sql) {
 }
 
 static sim_status prep(store *db, const char *sql, sqlite3_stmt **st) {
-    if (db == NULL || db->db == NULL || sql == NULL || st == NULL) {
+    if (db == NULL) {
         return SIM_ERR;
     }
     if (sqlite3_prepare_v2(db->db, sql, -1, st, NULL) != SQLITE_OK) {

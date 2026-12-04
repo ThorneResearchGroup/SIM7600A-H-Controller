@@ -115,7 +115,7 @@ sim_status gsm7_to_utf8(const uint8_t *septets, size_t count, char *out, size_t 
                 continue;
             }
             cp = (uint32_t)uni;
-        } else if (septets[i] < 128 && kGsm[septets[i]] != 0) {
+        } else if (septets[i] < 128) {
             cp = kGsm[septets[i]];
             i++;
         } else {

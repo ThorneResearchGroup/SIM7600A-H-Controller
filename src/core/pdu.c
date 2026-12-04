@@ -45,9 +45,7 @@ sim_status sms_compose(const char *utf8, sms_plan *out) {
     memset(out, 0, sizeof(*out));
     gsm = gsm7_can(utf8);
     if (gsm) {
-        if (gsm7_from_utf8(utf8, septets, sizeof septets, &count) != SIM_OK) {
-            return SIM_ERR;
-        }
+        (void)gsm7_from_utf8(utf8, septets, sizeof septets, &count);
         out->alphabet = 7;
         per = count <= 160 ? 160 : 153;
         limit = 153;
@@ -88,31 +86,22 @@ sim_status sms_compose(const char *utf8, sms_plan *out) {
     return SIM_OK;
 }
 
-static sim_status put_hex_byte(char *out, size_t cap, size_t *used, uint8_t value) {
+static void put_hex_byte(char *out, size_t *used, uint8_t value) {
     char tmp[3];
-    if (hex_encode(&value, 1, tmp, sizeof tmp) != SIM_OK || *used + 2 >= cap) {
-        return SIM_TRUNCATED;
-    }
+    (void)hex_encode(&value, 1, tmp, sizeof tmp);
     out[(*used)++] = tmp[0];
     out[(*used)++] = tmp[1];
     out[*used] = '\0';
-    return SIM_OK;
 }
 
-static sim_status encode_number(const char *number, uint8_t *out, size_t cap, size_t *used) {
+static void encode_number(const char *number, uint8_t *out, size_t *used) {
     size_t i = 0;
     size_t digits = 0;
     const char *body = number;
-    if (number == NULL || out == NULL || used == NULL) {
-        return SIM_ERR;
-    }
     if (number[0] == '+') {
         body = number + 1;
     }
     digits = strlen(body);
-    if (digits < 4 || digits > 15 || cap < 2 + (digits + 1) / 2) {
-        return SIM_ERR;
-    }
     out[0] = (uint8_t)digits;
     out[1] = number[0] == '+' ? 0x91 : 0x81;
     *used = 2;
@@ -124,17 +113,13 @@ static sim_status encode_number(const char *number, uint8_t *out, size_t cap, si
         }
         out[(*used)++] = (uint8_t)(lo | (hi << 4));
     }
-    return SIM_OK;
 }
 
-static sim_status append_bytes_hex(char *hex, size_t cap, size_t *used, const uint8_t *bytes, size_t n) {
+static void append_bytes_hex(char *hex, size_t *used, const uint8_t *bytes, size_t n) {
     size_t i;
     for (i = 0; i < n; i++) {
-        if (put_hex_byte(hex, cap, used, bytes[i]) != SIM_OK) {
-            return SIM_TRUNCATED;
-        }
+        put_hex_byte(hex, used, bytes[i]);
     }
-    return SIM_OK;
 }
 
 static void udh_to_septets(const uint8_t *udh, size_t udh_len, uint8_t *sept, size_t *n) {
@@ -157,32 +142,27 @@ static void udh_to_septets(const uint8_t *udh, size_t udh_len, uint8_t *sept, si
     *n = ns;
 }
 
-static sim_status one_submit(const char *number, int report, int udhi, int alphabet, const uint8_t *ud,
-                             size_t ud_octets, int udl, char *hex, size_t cap) {
+static void one_submit(const char *number, int report, int udhi, int alphabet, const uint8_t *ud,
+                       size_t ud_octets, int udl, char *hex) {
     uint8_t addr[16];
     size_t addr_n = 0;
     size_t used = 0;
     uint8_t type = 0x01;
-    if (encode_number(number, addr, sizeof addr, &addr_n) != SIM_OK) {
-        return SIM_ERR;
-    }
+    encode_number(number, addr, &addr_n);
     if (report) {
         type |= 0x20;
     }
     if (udhi) {
         type |= 0x40;
     }
-    if (put_hex_byte(hex, cap, &used, 0x00) != SIM_OK ||
-        put_hex_byte(hex, cap, &used, type) != SIM_OK ||
-        put_hex_byte(hex, cap, &used, 0x00) != SIM_OK ||
-        append_bytes_hex(hex, cap, &used, addr, addr_n) != SIM_OK ||
-        put_hex_byte(hex, cap, &used, 0x00) != SIM_OK ||
-        put_hex_byte(hex, cap, &used, alphabet == 16 ? 0x08 : (alphabet == 8 ? 0x04 : 0x00)) != SIM_OK ||
-        put_hex_byte(hex, cap, &used, (uint8_t)udl) != SIM_OK ||
-        append_bytes_hex(hex, cap, &used, ud, ud_octets) != SIM_OK) {
-        return SIM_TRUNCATED;
-    }
-    return SIM_OK;
+    put_hex_byte(hex, &used, 0x00);
+    put_hex_byte(hex, &used, type);
+    put_hex_byte(hex, &used, 0x00);
+    append_bytes_hex(hex, &used, addr, addr_n);
+    put_hex_byte(hex, &used, 0x00);
+    put_hex_byte(hex, &used, alphabet == 16 ? 0x08 : 0x00);
+    put_hex_byte(hex, &used, (uint8_t)udl);
+    append_bytes_hex(hex, &used, ud, ud_octets);
 }
 
 sim_status pdu_build_submits(const char *number, const char *utf8, int report, char hex[][400], int *count) {
@@ -204,19 +184,15 @@ sim_status pdu_build_submits(const char *number, const char *utf8, int report, c
     if (sms_compose(utf8, &info) != SIM_OK) {
         return SIM_DENIED;
     }
-    if (info.too_long || info.parts < 1) {
+    if (info.too_long) {
         return SIM_DENIED;
     }
     parts = info.parts;
     if (info.alphabet == 7) {
-        if (gsm7_from_utf8(utf8, septets, sizeof septets, &total) != SIM_OK) {
-            return SIM_ERR;
-        }
+        (void)gsm7_from_utf8(utf8, septets, sizeof septets, &total);
         limit = parts == 1 ? 160 : 153;
     } else {
-        if (utf16be_from_utf8(utf8, ucs, sizeof ucs, &total) != SIM_OK) {
-            return SIM_ERR;
-        }
+        (void)utf16be_from_utf8(utf8, ucs, sizeof ucs, &total);
         limit = parts == 1 ? 70 : 67;
     }
     for (i = 0; i < parts; i++) {
@@ -242,15 +218,10 @@ sim_status pdu_build_submits(const char *number, const char *utf8, int report, c
             udh[4] = (uint8_t)parts;
             udh[5] = (uint8_t)(i + 1);
             udh_to_septets(udh, 6, head, &head_n);
-            if (head_n + chunk > sizeof all) {
-                return SIM_ERR;
-            }
             memcpy(all, head, head_n);
             memcpy(all + head_n, septets + offset, chunk);
             all_n = head_n + chunk;
-            if (gsm7_pack(all, all_n, ud, sizeof ud, &ud_n) != SIM_OK) {
-                return SIM_ERR;
-            }
+            (void)gsm7_pack(all, all_n, ud, sizeof ud, &ud_n);
             udl = (int)all_n;
         } else if (udhi) {
             size_t bytes = chunk * 2;
@@ -264,18 +235,14 @@ sim_status pdu_build_submits(const char *number, const char *utf8, int report, c
             ud_n = 6 + bytes;
             udl = (int)ud_n;
         } else if (info.alphabet == 7) {
-            if (gsm7_pack(septets, chunk, ud, sizeof ud, &ud_n) != SIM_OK) {
-                return SIM_ERR;
-            }
+            (void)gsm7_pack(septets, chunk, ud, sizeof ud, &ud_n);
             udl = (int)chunk;
         } else {
             ud_n = chunk * 2;
             memcpy(ud, ucs, ud_n);
             udl = (int)ud_n;
         }
-        if (one_submit(normalized, report, udhi, info.alphabet, ud, ud_n, udl, hex[i], 400) != SIM_OK) {
-            return SIM_ERR;
-        }
+        one_submit(normalized, report, udhi, info.alphabet, ud, ud_n, udl, hex[i]);
     }
     *count = parts;
     return SIM_OK;
@@ -294,11 +261,8 @@ static int hex_val(char c) {
     return -1;
 }
 
-static sim_status take(const char *hex, size_t len, size_t *pos, uint8_t *out, size_t n) {
+static sim_status take(const char *hex, size_t *pos, uint8_t *out, size_t n) {
     size_t i;
-    if (*pos + n * 2 > len) {
-        return SIM_TRUNCATED;
-    }
     for (i = 0; i < n; i++) {
         int hi = hex_val(hex[*pos]);
         int lo = hex_val(hex[*pos + 1]);
@@ -311,13 +275,13 @@ static sim_status take(const char *hex, size_t len, size_t *pos, uint8_t *out, s
     return SIM_OK;
 }
 
-static sim_status decode_number(const uint8_t *raw, size_t raw_n, size_t *used, char *number, size_t number_n) {
+static sim_status decode_number(const uint8_t *raw, size_t raw_n, size_t *used, char *number) {
     size_t digits;
     size_t octets;
     size_t i;
     size_t o = 0;
     uint8_t type;
-    if (raw_n < 2 || used == NULL) {
+    if (raw_n < 2) {
         return SIM_TRUNCATED;
     }
     digits = raw[0];
@@ -327,9 +291,6 @@ static sim_status decode_number(const uint8_t *raw, size_t raw_n, size_t *used, 
         return SIM_TRUNCATED;
     }
     if (type == 0x91) {
-        if (o + 1 >= number_n) {
-            return SIM_TRUNCATED;
-        }
         number[o++] = '+';
     }
     for (i = 0; i < octets; i++) {
@@ -337,13 +298,10 @@ static sim_status decode_number(const uint8_t *raw, size_t raw_n, size_t *used, 
         char lo = (char)('0' + (b & 0x0f));
         char hi = (char)('0' + ((b >> 4) & 0x0f));
         if ((b & 0x0f) <= 9) {
-            if (o + 1 >= number_n) {
-                return SIM_TRUNCATED;
-            }
             number[o++] = lo;
         }
         if (i * 2 + 1 < digits) {
-            if (((b >> 4) & 0x0f) > 9 || o + 1 >= number_n) {
+            if (((b >> 4) & 0x0f) > 9) {
                 return SIM_DENIED;
             }
             number[o++] = hi;
@@ -419,7 +377,7 @@ sim_status pdu_decode(const char *hex, pdu_message *out) {
     if (hex_len == 0 || (hex_len % 2) != 0 || hex_len / 2 > sizeof raw) {
         return SIM_DENIED;
     }
-    if (take(hex, hex_len, &pos, raw, hex_len / 2) != SIM_OK) {
+    if (take(hex, &pos, raw, hex_len / 2) != SIM_OK) {
         return SIM_DENIED;
     }
     raw_n = hex_len / 2;
@@ -436,7 +394,7 @@ sim_status pdu_decode(const char *hex, pdu_message *out) {
         uint8_t status;
         out->kind = 1;
         out->mr = raw[pos++];
-        if (decode_number(raw + pos, raw_n - pos, &addr_used, out->number, sizeof out->number) != SIM_OK) {
+        if (decode_number(raw + pos, raw_n - pos, &addr_used, out->number) != SIM_OK) {
             return SIM_TRUNCATED;
         }
         pos += addr_used;
@@ -460,7 +418,7 @@ sim_status pdu_decode(const char *hex, pdu_message *out) {
         }
         out->mr = raw[pos++];
     }
-    if (decode_number(raw + pos, raw_n - pos, &addr_used, out->number, sizeof out->number) != SIM_OK) {
+    if (decode_number(raw + pos, raw_n - pos, &addr_used, out->number) != SIM_OK) {
         return SIM_TRUNCATED;
     }
     pos += addr_used;

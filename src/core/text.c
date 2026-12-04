@@ -365,9 +365,6 @@ void search_like(const char *in, char *out, size_t out_n) {
 static int contains_ci(const char *hay, const char *needle) {
     char h[160];
     char n[160];
-    if (needle == NULL || needle[0] == '\0') {
-        return 1;
-    }
     if (hay == NULL) {
         return 0;
     }

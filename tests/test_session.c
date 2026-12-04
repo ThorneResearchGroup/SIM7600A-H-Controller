@@ -52,6 +52,15 @@ typedef struct {
     int pcm_to_dev;
     int pcm_to_modem;
     int pcm_from_dev;
+    char scan_usb[64];
+    int canon_fail;
+    int seq;
+    int spawn_n;
+    int spawn_seq;
+    int open_ok;
+    int open_seq;
+    int open_fail;
+    char spawn_arg[4][SIM_PATH_MAX];
 } fake_io;
 
 static int64_t fake_now(void *ctx) {
@@ -1300,11 +1309,178 @@ static void session_nmea_ingest(void **state) {
     assert_int_equal(fake.gnss_stops, 1);
 }
 
+static int inhibit_list(void *ctx, const char *path, char names[][64], int max, int *count) {
+    fake_io *fake = ctx;
+    char dev[SIM_PATH_MAX];
+    char iface[SIM_PATH_MAX];
+    if (path == NULL || names == NULL || count == NULL || max < 1 || fake->scan_usb[0] == '\0') {
+        return -1;
+    }
+    *count = 0;
+    snprintf(dev, sizeof dev, "/sys/bus/usb/devices/%s", fake->scan_usb);
+    snprintf(iface, sizeof iface, "/sys/bus/usb/devices/%s/%s:1.2", fake->scan_usb, fake->scan_usb);
+    if (strcmp(path, "/sys/bus/usb/devices") == 0) {
+        sim_copy(names[0], 64, fake->scan_usb);
+        *count = 1;
+        return 0;
+    }
+    if (strcmp(path, dev) == 0) {
+        size_t ulen = strlen(fake->scan_usb);
+        if (ulen + 5 > 64) {
+            return -1;
+        }
+        memcpy(names[0], fake->scan_usb, ulen);
+        memcpy(names[0] + ulen, ":1.2", 5);
+        *count = 1;
+        return 0;
+    }
+    if (strcmp(path, iface) == 0) {
+        sim_copy(names[0], 64, "ttyUSB2");
+        *count = 1;
+        return 0;
+    }
+    return -1;
+}
+
+static int inhibit_read(void *ctx, const char *path, char *buf, size_t n, size_t *out) {
+    fake_io *fake = ctx;
+    char vendor[SIM_PATH_MAX];
+    char product[SIM_PATH_MAX];
+    const char *text = NULL;
+    size_t len;
+    if (path == NULL || buf == NULL || out == NULL || n < 2) {
+        return -1;
+    }
+    snprintf(vendor, sizeof vendor, "/sys/bus/usb/devices/%s/idVendor", fake->scan_usb);
+    snprintf(product, sizeof product, "/sys/bus/usb/devices/%s/idProduct", fake->scan_usb);
+    if (strcmp(path, vendor) == 0) {
+        text = "1e0e\n";
+    } else if (strcmp(path, product) == 0) {
+        text = "9001\n";
+    } else {
+        return -1;
+    }
+    len = strlen(text);
+    if (len >= n) {
+        return -1;
+    }
+    memcpy(buf, text, len + 1);
+    *out = len;
+    return 0;
+}
+
+static int inhibit_canon(void *ctx, const char *path, char *out, size_t n) {
+    fake_io *fake = ctx;
+    if (fake->canon_fail) {
+        return -1;
+    }
+    if (path != NULL && strcmp(path, "/sys/bus/usb/devices/3-10") == 0) {
+        sim_copy(out, n, "/sys/devices/pci0000:80/0000:80:14.0/usb3/3-10");
+        return 0;
+    }
+    return -1;
+}
+
+static int inhibit_spawn(void *ctx, char *const argv[], int *pid, int *out_fd) {
+    fake_io *fake = ctx;
+    int i;
+    fake->seq++;
+    if (fake->spawn_n == 0) {
+        fake->spawn_seq = fake->seq;
+    }
+    if (fake->spawn_n < 4 && argv != NULL) {
+        fake->spawn_arg[fake->spawn_n][0] = '\0';
+        for (i = 0; argv[i] != NULL; i++) {
+            if (strncmp(argv[i], "--inhibit-device=", 17) == 0) {
+                sim_copy(fake->spawn_arg[fake->spawn_n], sizeof fake->spawn_arg[0], argv[i]);
+                break;
+            }
+        }
+    }
+    if (fake->spawn_n < 4) {
+        fake->spawn_n++;
+    }
+    return fake_spawn(ctx, argv, pid, out_fd);
+}
+
+static int inhibit_open(void *ctx, const char *path, int baud, int *fd) {
+    fake_io *fake = ctx;
+    if (fake->spawn_n <= 0) {
+        fake->open_fail++;
+        return -1;
+    }
+    fake->seq++;
+    if (fake->open_ok == 0) {
+        fake->open_seq = fake->seq;
+    }
+    fake->open_ok++;
+    return fake_open(ctx, path, baud, fd);
+}
+
+static void drive_inhibit(const char *usb, int mode, const char *uid) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    session *modem;
+    sim_request req;
+    session_event ev;
+    char expect[SIM_PATH_MAX + 32];
+    sim_alloc_reset();
+    memset(&fake, 0, sizeof fake);
+    sim_copy(fake.scan_usb, sizeof fake.scan_usb, usb);
+    fake.canon_fail = mode == 2;
+    arm_platform(&io, &fake);
+    io.list_dir = inhibit_list;
+    io.read_file = inhibit_read;
+    io.serial_open = inhibit_open;
+    io.spawn = inhibit_spawn;
+    io.canon_path = mode == 0 ? NULL : inhibit_canon;
+    config_init(&cfg);
+    cfg.port[0] = '\0';
+    modem = session_new(&io, &cfg, NULL);
+    assert_non_null(modem);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_START;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    session_poll(modem, &ev);
+    snprintf(expect, sizeof expect, "--inhibit-device=%s", uid);
+    assert_true(fake.spawn_n >= 1);
+    assert_string_equal(fake.spawn_arg[0], expect);
+    assert_true(fake.open_ok >= 1);
+    assert_true(fake.spawn_seq > 0);
+    assert_true(fake.open_seq > fake.spawn_seq);
+    session_free(modem);
+}
+
+static void test_session_inhibit_canonical(void **state) {
+    char *usb1;
+    char *live;
+    const char *missing = "3-10";
+    char uid[SIM_PATH_MAX];
+    (void)state;
+    drive_inhibit("3-10", 1, "/sys/devices/pci0000:80/0000:80:14.0/usb3/3-10");
+    drive_inhibit("3-10", 2, "/sys/bus/usb/devices/3-10");
+    live = realpath("/sys/bus/usb/devices/3-10", NULL);
+    if (live != NULL) {
+        missing = "sim7600-missing";
+        free(live);
+    }
+    snprintf(uid, sizeof uid, "/sys/bus/usb/devices/%s", missing);
+    assert_null(realpath(uid, NULL));
+    drive_inhibit(missing, 0, uid);
+    usb1 = realpath("/sys/bus/usb/devices/usb1", NULL);
+    assert_non_null(usb1);
+    assert_true(strcmp(usb1, "/sys/bus/usb/devices/usb1") != 0);
+    drive_inhibit("usb1", 0, usb1);
+    free(usb1);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_session_sms),
         cmocka_unit_test(session_plan_gaps),
         cmocka_unit_test(session_nmea_ingest),
+        cmocka_unit_test(test_session_inhibit_canonical),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

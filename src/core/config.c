@@ -27,7 +27,7 @@ void config_init(app_config *cfg) {
 static sim_status parse_int(const char *text, long min_v, long max_v, int *out) {
     char *end = NULL;
     long value;
-    if (text == NULL || text[0] == '\0' || out == NULL) {
+    if (text[0] == '\0') {
         return SIM_ERR;
     }
     errno = 0;
@@ -42,9 +42,6 @@ static sim_status parse_int(const char *text, long min_v, long max_v, int *out) 
 static void trim(char *text) {
     char *start;
     char *end;
-    if (text == NULL) {
-        return;
-    }
     start = text;
     while (*start == ' ' || *start == '\t' || *start == '\r') {
         start++;
@@ -62,9 +59,6 @@ static void trim(char *text) {
 static sim_status join_dir(char *out, size_t n, const char *a, const char *b) {
     size_t la;
     size_t lb;
-    if (out == NULL || a == NULL || b == NULL || n == 0) {
-        return SIM_ERR;
-    }
     la = strlen(a);
     lb = strlen(b);
     if (la + 1 + lb + 1 > n) {
@@ -110,9 +104,7 @@ sim_status config_set_paths(app_config *cfg, const char *home, const char *xdg_c
     if (join_dir(cfg->db_path, sizeof cfg->db_path, cfg->data_dir, "messenger.sqlite3") != SIM_OK) {
         return SIM_TRUNCATED;
     }
-    if (join_dir(cfg->log_path, sizeof cfg->log_path, cfg->data_dir, "app.log") != SIM_OK) {
-        return SIM_TRUNCATED;
-    }
+    (void)join_dir(cfg->log_path, sizeof cfg->log_path, cfg->data_dir, "app.log");
     return SIM_OK;
 }
 
@@ -332,11 +324,8 @@ sim_status config_parse(app_config *cfg, const char *text) {
 static sim_status add_line(char *out, size_t cap, size_t *used, const char *key, const char *value) {
     char line[SIM_PATH_MAX + 64];
     int wrote;
-    if (out == NULL || used == NULL || key == NULL || value == NULL) {
-        return SIM_ERR;
-    }
     wrote = snprintf(line, sizeof line, "%s=%s\n", key, value);
-    if (wrote < 0 || (size_t)wrote >= sizeof line) {
+    if ((size_t)wrote >= sizeof line) {
         return SIM_TRUNCATED;
     }
     if (*used + (size_t)wrote + 1 > cap) {

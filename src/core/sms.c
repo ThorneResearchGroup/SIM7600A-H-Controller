@@ -84,9 +84,7 @@ int sms_assemble(sms_assembly *box, const pdu_message *msg, int modem_index, cha
         sim_copy(item->part[msg->seq - 1], sizeof item->part[msg->seq - 1], msg->text);
         item->have[msg->seq - 1] = 1;
         item->got++;
-        if (item->nindex < SIM_PARTS_MAX) {
-            item->indexes[item->nindex++] = modem_index;
-        }
+        item->indexes[item->nindex++] = modem_index;
     }
     if (item->got < item->total) {
         return SMS_NEED;
@@ -100,7 +98,7 @@ int sms_assemble(sms_assembly *box, const pdu_message *msg, int modem_index, cha
         used += len;
     }
     text[used] = '\0';
-    for (i = 0; i < item->nindex && i < SIM_PARTS_MAX; i++) {
+    for (i = 0; i < item->nindex; i++) {
         indexes[i] = item->indexes[i];
     }
     *nindex = item->nindex;
@@ -150,7 +148,7 @@ sim_status sms_refs_set(char *refs, size_t n, const int *mrs, int count) {
     for (i = 0; i < count; i++) {
         char piece[16];
         int wrote = snprintf(piece, sizeof piece, "%s%d", i == 0 ? "" : ",", mrs[i]);
-        if (wrote < 0 || used + (size_t)wrote + 1 > n) {
+        if (used + (size_t)wrote + 1 > n) {
             return SIM_TRUNCATED;
         }
         memcpy(refs + used, piece, (size_t)wrote + 1);

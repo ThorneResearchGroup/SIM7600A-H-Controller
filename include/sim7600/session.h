@@ -44,6 +44,7 @@ enum {
     REQ_DIAL,
     REQ_ANSWER,
     REQ_HANGUP,
+    REQ_DTMF,
     REQ_DECLINE,
     REQ_IMPORT_PB,
     REQ_WRITE_PB,

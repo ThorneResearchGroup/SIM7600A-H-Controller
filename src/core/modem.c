@@ -235,6 +235,22 @@ sim_status hangup_command(char *out, size_t n) {
     return SIM_OK;
 }
 
+sim_status dtmf_command(const char *tone, char *out, size_t n) {
+    char key;
+    if (tone == NULL || tone[0] == '\0' || tone[1] != '\0') {
+        return SIM_DENIED;
+    }
+    key = tone[0];
+    if (!((key >= '0' && key <= '9') || key == '*' || key == '#')) {
+        return SIM_DENIED;
+    }
+    if (out == NULL || n < 11) {
+        return SIM_ERR;
+    }
+    sim_fmt(out, n, "AT+VTS=\"%c\"", key);
+    return SIM_OK;
+}
+
 int call_is_ring(const char *line) {
     if (line == NULL) {
         return 0;

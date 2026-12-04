@@ -18,6 +18,7 @@ enum {
     CLI_DIAL,
     CLI_ANSWER,
     CLI_HANGUP,
+    CLI_DTMF,
     CLI_DECLINE,
     CLI_PIN,
     CLI_PUK,

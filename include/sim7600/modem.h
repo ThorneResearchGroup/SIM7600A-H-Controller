@@ -77,6 +77,7 @@ sim_status pin_attempts(const char *line, int *pin_left, int *puk_left);
 sim_status dial_command(const char *number, char *out, size_t n);
 sim_status answer_command(char *out, size_t n);
 sim_status hangup_command(char *out, size_t n);
+sim_status dtmf_command(const char *tone, char *out, size_t n);
 int call_is_ring(const char *line);
 sim_status call_clip(const char *line, char *number, size_t n);
 int call_result(const char *line, char *result, size_t n);

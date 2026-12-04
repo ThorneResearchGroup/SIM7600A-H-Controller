@@ -41,6 +41,7 @@ static void print_help(const char *argv0) {
     printf("  dial <number>\n");
     printf("  answer\n");
     printf("  hangup\n");
+    printf("  dtmf <key>\n");
     printf("  decline\n");
     printf("  pin <pin>\n");
     printf("  puk <puk> <new-pin>\n");
@@ -235,6 +236,8 @@ static int command_finished(int command, const session_event *ev) {
     case CLI_HANGUP:
     case CLI_DECLINE:
         return ev->kind == EV_CALL && ev->n1 == 0;
+    case CLI_DTMF:
+        return ev->kind == EV_REFRESH;
     case CLI_DATA_UP:
     case CLI_DATA_DOWN:
         return ev->kind == EV_DATA;

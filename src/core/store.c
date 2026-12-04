@@ -2,9 +2,11 @@
 
 #include "sim7600/alloc.h"
 #include "sim7600/str.h"
+#include "sim7600/text.h"
 
 #include <sqlite3.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 struct store {
@@ -161,11 +163,154 @@ static int bad_text(const char *text, size_t max_len) {
     return text == NULL || text[0] == '\0' || strlen(text) >= max_len;
 }
 
+typedef struct {
+    char number[SIM_NUM_MAX];
+} peer_slot;
+
+static int digit_count(const char *text) {
+    int n = 0;
+    if (text == NULL) {
+        return 0;
+    }
+    if (text[0] == '+') {
+        text++;
+    }
+    while (text[0] >= '0' && text[0] <= '9') {
+        n++;
+        text++;
+    }
+    return n;
+}
+
+static int pure_digits(const char *number, char *out, size_t n) {
+    size_t i = 0;
+    size_t o = 0;
+    if (number == NULL || number[0] == '\0') {
+        return 0;
+    }
+    if (number[0] == '+') {
+        i = 1;
+    }
+    if (number[i] == '\0') {
+        return 0;
+    }
+    for (; number[i] != '\0'; i++) {
+        if (number[i] < '0' || number[i] > '9' || o + 1 >= n) {
+            return 0;
+        }
+        out[o++] = number[i];
+    }
+    out[o] = '\0';
+    return 1;
+}
+
+static int nanp_national_digits(const char *digits) {
+    return strlen(digits) == 10 && digits[0] >= '2' && digits[0] <= '9' && digits[3] >= '2' && digits[3] <= '9';
+}
+
+static const char *shorter_national(const char *a, const char *b) {
+    char da[SIM_NUM_MAX];
+    char db[SIM_NUM_MAX];
+    if (!pure_digits(a, da, sizeof da) || !pure_digits(b, db, sizeof db)) {
+        return NULL;
+    }
+    if (strlen(da) == 11 && da[0] == '1' && strcmp(da + 1, db) == 0 && nanp_national_digits(db)) {
+        return b;
+    }
+    if (strlen(db) == 11 && db[0] == '1' && strcmp(db + 1, da) == 0 && nanp_national_digits(da)) {
+        return a;
+    }
+    return NULL;
+}
+
+static int saved_name(const char *name, const char *number) {
+    if (name == NULL || name[0] == '\0') {
+        return 0;
+    }
+    return !numbers_same(name, number);
+}
+
+static int collect_same(store *db, const char *sql, const char *peer, peer_slot **out, int *count) {
+    sqlite3_stmt *st = NULL;
+    peer_slot *list = NULL;
+    int n = 0;
+    int cap = 0;
+    int rc;
+    *out = NULL;
+    *count = 0;
+    if (prep(db, sql, &st) != SIM_OK) {
+        return -1;
+    }
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        char number[SIM_NUM_MAX];
+        peer_slot *next;
+        int next_cap;
+        sim_copy(number, sizeof number, (const char *)sqlite3_column_text(st, 0));
+        if (!numbers_same(number, peer)) {
+            continue;
+        }
+        if (n == cap) {
+            next_cap = cap == 0 ? 8 : cap * 2;
+            next = sim_alloc((size_t)next_cap * sizeof(*next));
+            if (next == NULL) {
+                sqlite3_finalize(st);
+                sim_free(list);
+                return -1;
+            }
+            if (list != NULL) {
+                memcpy(next, list, (size_t)n * sizeof(*next));
+                sim_free(list);
+            }
+            list = next;
+            cap = next_cap;
+        }
+        sim_copy(list[n].number, sizeof list[n].number, number);
+        n++;
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) {
+        sim_free(list);
+        return -1;
+    }
+    *out = list;
+    *count = n;
+    return 0;
+}
+
+static int best_contact(store *db, const char *peer, char *out, size_t out_n) {
+    sqlite3_stmt *st = NULL;
+    int found = 0;
+    int rc;
+    out[0] = '\0';
+    if (prep(db, "SELECT number FROM contacts", &st) != SIM_OK) {
+        return -1;
+    }
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        char number[SIM_NUM_MAX];
+        sim_copy(number, sizeof number, (const char *)sqlite3_column_text(st, 0));
+        if (!numbers_same(number, peer)) {
+            continue;
+        }
+        if (!found || sim_eq(number, peer) || (!sim_eq(out, peer) && digit_count(number) < digit_count(out))) {
+            sim_copy(out, out_n, number);
+            found = 1;
+        }
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) {
+        return -1;
+    }
+    return found;
+}
+
 sim_status store_add_message(store *db, const char *peer, const char *direction, const char *body,
                              const char *created, const char *status, int segments, const char *refs,
                              int64_t *id) {
     sqlite3_stmt *st = NULL;
+    char stored[SIM_NUM_MAX];
+    const char *use_peer = peer;
     const char *use_refs = refs != NULL ? refs : "";
+    int have;
     if (bad_text(peer, SIM_NUM_MAX) || bad_text(created, 40) || bad_text(status, 16) || body == NULL) {
         return SIM_ERR;
     }
@@ -175,13 +320,26 @@ sim_status store_add_message(store *db, const char *peer, const char *direction,
     if (!sim_eq(direction, "in") && !sim_eq(direction, "out")) {
         return SIM_ERR;
     }
-    if (prep(db, "INSERT INTO contacts(number,name,updated,unread) VALUES(?,?,?,0) "
-                 "ON CONFLICT(number) DO UPDATE SET updated=excluded.updated", &st) != SIM_OK) {
+    have = best_contact(db, peer, stored, sizeof stored);
+    if (have < 0) {
         return SIM_ERR;
     }
-    sqlite3_bind_text(st, 1, peer, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 2, peer, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 3, created, -1, SQLITE_TRANSIENT);
+    if (have == 1) {
+        use_peer = stored;
+        if (prep(db, "UPDATE contacts SET updated=? WHERE number=?", &st) != SIM_OK) {
+            return SIM_ERR;
+        }
+        sqlite3_bind_text(st, 1, created, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, stored, -1, SQLITE_TRANSIENT);
+    } else {
+        if (prep(db, "INSERT INTO contacts(number,name,updated,unread) VALUES(?,?,?,0) "
+                     "ON CONFLICT(number) DO UPDATE SET updated=excluded.updated", &st) != SIM_OK) {
+            return SIM_ERR;
+        }
+        sqlite3_bind_text(st, 1, peer, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, peer, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 3, created, -1, SQLITE_TRANSIENT);
+    }
     if (sqlite3_step(st) != SQLITE_DONE) {
         sqlite3_finalize(st);
         return SIM_ERR;
@@ -191,7 +349,7 @@ sim_status store_add_message(store *db, const char *peer, const char *direction,
                  "VALUES(?,?,?,?,?,?,?)", &st) != SIM_OK) {
         return SIM_ERR;
     }
-    sqlite3_bind_text(st, 1, peer, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 1, use_peer, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 2, direction, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 3, body, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 4, created, -1, SQLITE_TRANSIENT);
@@ -230,18 +388,35 @@ sim_status store_update_message(store *db, int64_t id, const char *status, const
 
 sim_status store_delete_messages(store *db, const char *peer) {
     sqlite3_stmt *st = NULL;
+    peer_slot *list = NULL;
+    int n = 0;
+    int i;
     if (bad_text(peer, SIM_NUM_MAX)) {
         return SIM_ERR;
     }
-    if (prep(db, "DELETE FROM messages WHERE peer=?", &st) != SIM_OK) {
+    if (collect_same(db, "SELECT DISTINCT peer FROM messages", peer, &list, &n) != 0) {
         return SIM_ERR;
     }
-    sqlite3_bind_text(st, 1, peer, -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(st) != SQLITE_DONE) {
-        sqlite3_finalize(st);
+    if (n == 0) {
+        sim_free(list);
+        return SIM_OK;
+    }
+    if (prep(db, "DELETE FROM messages WHERE peer=?", &st) != SIM_OK) {
+        sim_free(list);
         return SIM_ERR;
+    }
+    for (i = 0; i < n; i++) {
+        sqlite3_reset(st);
+        sqlite3_clear_bindings(st);
+        sqlite3_bind_text(st, 1, list[i].number, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) != SQLITE_DONE) {
+            sqlite3_finalize(st);
+            sim_free(list);
+            return SIM_ERR;
+        }
     }
     sqlite3_finalize(st);
+    sim_free(list);
     return SIM_OK;
 }
 
@@ -263,19 +438,15 @@ int store_messages(store *db, const char *peer, store_message *out, int max) {
     if (db == NULL || out == NULL || max <= 0) {
         return -1;
     }
-    if (peer == NULL) {
-        if (prep(db, "SELECT id,peer,direction,body,created,status,segment_count,delivery_refs "
-                     "FROM messages ORDER BY id ASC", &st) != SIM_OK) {
-            return -1;
-        }
-    } else {
-        if (prep(db, "SELECT id,peer,direction,body,created,status,segment_count,delivery_refs "
-                     "FROM messages WHERE peer=? ORDER BY id ASC", &st) != SIM_OK) {
-            return -1;
-        }
-        sqlite3_bind_text(st, 1, peer, -1, SQLITE_TRANSIENT);
+    if (prep(db, "SELECT id,peer,direction,body,created,status,segment_count,delivery_refs "
+                 "FROM messages ORDER BY id ASC", &st) != SIM_OK) {
+        return -1;
     }
     while (sqlite3_step(st) == SQLITE_ROW && count < max) {
+        const char *row_peer = (const char *)sqlite3_column_text(st, 1);
+        if (peer != NULL && !numbers_same(row_peer, peer)) {
+            continue;
+        }
         copy_message(st, &out[count]);
         count++;
     }
@@ -290,21 +461,16 @@ int store_messages_tail(store *db, const char *peer, store_message *out, int max
     if (db == NULL || out == NULL || max <= 0) {
         return -1;
     }
-    if (peer == NULL) {
-        if (prep(db, "SELECT id,peer,direction,body,created,status,segment_count,delivery_refs "
-                     "FROM messages ORDER BY id DESC",
-                 &st) != SIM_OK) {
-            return -1;
-        }
-    } else {
-        if (prep(db, "SELECT id,peer,direction,body,created,status,segment_count,delivery_refs "
-                     "FROM messages WHERE peer=? ORDER BY id DESC",
-                 &st) != SIM_OK) {
-            return -1;
-        }
-        sqlite3_bind_text(st, 1, peer, -1, SQLITE_TRANSIENT);
+    if (prep(db, "SELECT id,peer,direction,body,created,status,segment_count,delivery_refs "
+                 "FROM messages ORDER BY id DESC",
+             &st) != SIM_OK) {
+        return -1;
     }
     while (sqlite3_step(st) == SQLITE_ROW && count < max) {
+        const char *row_peer = (const char *)sqlite3_column_text(st, 1);
+        if (peer != NULL && !numbers_same(row_peer, peer)) {
+            continue;
+        }
         copy_message(st, &out[count]);
         count++;
     }
@@ -338,30 +504,127 @@ int store_search(store *db, const char *like, store_message *out, int max) {
 
 sim_status store_save_contact(store *db, const char *number, const char *name, const char *updated) {
     sqlite3_stmt *st = NULL;
+    peer_slot *list = NULL;
+    int n = 0;
+    int i;
     if (bad_text(number, SIM_NUM_MAX) || bad_text(name, SIM_NAME_MAX) || bad_text(updated, 40)) {
         return SIM_ERR;
     }
-    if (prep(db, "INSERT INTO contacts(number,name,updated,unread) VALUES(?,?,?,0) "
-                 "ON CONFLICT(number) DO UPDATE SET name=excluded.name, updated=excluded.updated", &st) != SIM_OK) {
+    if (collect_same(db, "SELECT number FROM contacts", number, &list, &n) != 0) {
         return SIM_ERR;
     }
-    sqlite3_bind_text(st, 1, number, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 2, name, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 3, updated, -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(st) != SQLITE_DONE) {
+    if (n == 0) {
+        sim_free(list);
+        if (prep(db, "INSERT INTO contacts(number,name,updated,unread) VALUES(?,?,?,0) "
+                     "ON CONFLICT(number) DO UPDATE SET name=excluded.name, updated=excluded.updated",
+                 &st) != SIM_OK) {
+            return SIM_ERR;
+        }
+        sqlite3_bind_text(st, 1, number, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, name, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 3, updated, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) != SQLITE_DONE) {
+            sqlite3_finalize(st);
+            return SIM_ERR;
+        }
         sqlite3_finalize(st);
+        return SIM_OK;
+    }
+    if (prep(db, "UPDATE contacts SET name=?, updated=? WHERE number=?", &st) != SIM_OK) {
+        sim_free(list);
         return SIM_ERR;
+    }
+    for (i = 0; i < n; i++) {
+        sqlite3_reset(st);
+        sqlite3_clear_bindings(st);
+        sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, updated, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 3, list[i].number, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) != SQLITE_DONE) {
+            sqlite3_finalize(st);
+            sim_free(list);
+            return SIM_ERR;
+        }
     }
     sqlite3_finalize(st);
+    sim_free(list);
     return SIM_OK;
+}
+
+typedef struct {
+    store_contact row;
+    int64_t last_id;
+} contact_row;
+
+static void merge_contact(contact_row *dst, const contact_row *src) {
+    const char *shown;
+    if (saved_name(src->row.name, src->row.number) &&
+        (!saved_name(dst->row.name, dst->row.number) || strcmp(src->row.updated, dst->row.updated) > 0)) {
+        sim_copy(dst->row.name, sizeof dst->row.name, src->row.name);
+    }
+    if (strcmp(src->row.updated, dst->row.updated) > 0) {
+        sim_copy(dst->row.updated, sizeof dst->row.updated, src->row.updated);
+        sim_copy(dst->row.preview, sizeof dst->row.preview, src->row.preview);
+    }
+    shown = shorter_national(dst->row.number, src->row.number);
+    if (shown != NULL) {
+        sim_copy(dst->row.number, sizeof dst->row.number, shown);
+    }
+    dst->row.unread += src->row.unread;
+    if (src->last_id > dst->last_id) {
+        dst->last_id = src->last_id;
+    }
+}
+
+static int contact_cmp(const void *va, const void *vb) {
+    const contact_row *a = va;
+    const contact_row *b = vb;
+    if (a->row.unread != b->row.unread) {
+        return (a->row.unread < b->row.unread) - (a->row.unread > b->row.unread);
+    }
+    if (a->last_id != b->last_id) {
+        return (a->last_id < b->last_id) - (a->last_id > b->last_id);
+    }
+    return strcmp(a->row.name, b->row.name);
+}
+
+static int take_contact(contact_row **rows, int *n, int *cap, const contact_row *src) {
+    int i;
+    for (i = 0; i < *n; i++) {
+        if (numbers_same((*rows)[i].row.number, src->row.number)) {
+            merge_contact(&(*rows)[i], src);
+            return 0;
+        }
+    }
+    if (*n == *cap) {
+        int next_cap = *cap == 0 ? 8 : *cap * 2;
+        contact_row *next = sim_alloc((size_t)next_cap * sizeof(*next));
+        if (next == NULL) {
+            return -1;
+        }
+        if (*rows != NULL) {
+            memcpy(next, *rows, (size_t)(*n) * sizeof(*next));
+            sim_free(*rows);
+        }
+        *rows = next;
+        *cap = next_cap;
+    }
+    (*rows)[*n] = *src;
+    (*n)++;
+    return 0;
 }
 
 int store_contacts(store *db, store_contact *out, int max) {
     sqlite3_stmt *st = NULL;
-    int count = 0;
+    contact_row *rows = NULL;
+    int n = 0;
+    int cap = 0;
+    int rc;
+    int i;
     const char *sql =
         "SELECT c.number, c.name, c.unread, c.updated, "
-        "IFNULL((SELECT body FROM messages m WHERE m.peer=c.number ORDER BY m.id DESC LIMIT 1), '') "
+        "IFNULL((SELECT body FROM messages m WHERE m.peer=c.number ORDER BY m.id DESC LIMIT 1), ''), "
+        "IFNULL((SELECT MAX(id) FROM messages m WHERE m.peer=c.number), -1) "
         "FROM contacts c "
         "ORDER BY c.unread DESC, "
         "IFNULL((SELECT MAX(id) FROM messages m WHERE m.peer=c.number), -1) DESC, c.name ASC";
@@ -371,34 +634,71 @@ int store_contacts(store *db, store_contact *out, int max) {
     if (prep(db, sql, &st) != SIM_OK) {
         return -1;
     }
-    while (sqlite3_step(st) == SQLITE_ROW && count < max) {
-        memset(&out[count], 0, sizeof(out[count]));
-        sim_copy(out[count].number, sizeof out[count].number, (const char *)sqlite3_column_text(st, 0));
-        sim_copy(out[count].name, sizeof out[count].name, (const char *)sqlite3_column_text(st, 1));
-        out[count].unread = sqlite3_column_int(st, 2);
-        sim_copy(out[count].updated, sizeof out[count].updated, (const char *)sqlite3_column_text(st, 3));
-        sim_copy(out[count].preview, sizeof out[count].preview, (const char *)sqlite3_column_text(st, 4));
-        count++;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        contact_row src;
+        memset(&src, 0, sizeof src);
+        sim_copy(src.row.number, sizeof src.row.number, (const char *)sqlite3_column_text(st, 0));
+        sim_copy(src.row.name, sizeof src.row.name, (const char *)sqlite3_column_text(st, 1));
+        src.row.unread = sqlite3_column_int(st, 2);
+        sim_copy(src.row.updated, sizeof src.row.updated, (const char *)sqlite3_column_text(st, 3));
+        sim_copy(src.row.preview, sizeof src.row.preview, (const char *)sqlite3_column_text(st, 4));
+        src.last_id = sqlite3_column_int64(st, 5);
+        if (take_contact(&rows, &n, &cap, &src) != 0) {
+            sqlite3_finalize(st);
+            sim_free(rows);
+            return -1;
+        }
     }
     sqlite3_finalize(st);
-    return count;
+    if (rc != SQLITE_DONE) {
+        sim_free(rows);
+        return -1;
+    }
+    if (n > 1) {
+        qsort(rows, (size_t)n, sizeof(*rows), contact_cmp);
+    }
+    if (n > max) {
+        n = max;
+    }
+    for (i = 0; i < n; i++) {
+        out[i] = rows[i].row;
+    }
+    sim_free(rows);
+    return n;
 }
 
 sim_status store_set_unread(store *db, const char *number, int unread) {
     sqlite3_stmt *st = NULL;
+    peer_slot *list = NULL;
+    int n = 0;
+    int i;
     if (bad_text(number, SIM_NUM_MAX) || unread < 0) {
         return SIM_ERR;
     }
-    if (prep(db, "UPDATE contacts SET unread=? WHERE number=?", &st) != SIM_OK) {
+    if (collect_same(db, "SELECT number FROM contacts", number, &list, &n) != 0) {
         return SIM_ERR;
     }
-    sqlite3_bind_int(st, 1, unread);
-    sqlite3_bind_text(st, 2, number, -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(st) != SQLITE_DONE) {
-        sqlite3_finalize(st);
+    if (n == 0) {
+        sim_free(list);
+        return SIM_OK;
+    }
+    if (prep(db, "UPDATE contacts SET unread=? WHERE number=?", &st) != SIM_OK) {
+        sim_free(list);
         return SIM_ERR;
+    }
+    for (i = 0; i < n; i++) {
+        sqlite3_reset(st);
+        sqlite3_clear_bindings(st);
+        sqlite3_bind_int(st, 1, unread);
+        sqlite3_bind_text(st, 2, list[i].number, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) != SQLITE_DONE) {
+            sqlite3_finalize(st);
+            sim_free(list);
+            return SIM_ERR;
+        }
     }
     sqlite3_finalize(st);
+    sim_free(list);
     return SIM_OK;
 }
 

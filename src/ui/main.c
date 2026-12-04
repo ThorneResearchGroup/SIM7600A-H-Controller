@@ -147,21 +147,7 @@ static void print_lines(const char *text) {
 }
 
 static int peers_match(const char *stored, const char *typed) {
-    char norm_stored[SIM_NUM_MAX];
-    char norm_typed[SIM_NUM_MAX];
-    if (stored == NULL || typed == NULL) {
-        return 0;
-    }
-    if (sim_eq(stored, typed)) {
-        return 1;
-    }
-    if (number_normalize(stored, norm_stored, sizeof norm_stored) != SIM_OK) {
-        return 0;
-    }
-    if (number_normalize(typed, norm_typed, sizeof norm_typed) != SIM_OK) {
-        return 0;
-    }
-    return sim_eq(norm_stored, norm_typed);
+    return numbers_same(stored, typed);
 }
 
 static const char *filter_peer(const char *typed, char *buf, size_t n) {

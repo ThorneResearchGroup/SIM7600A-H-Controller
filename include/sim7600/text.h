@@ -9,6 +9,7 @@
 sim_status at_quote(const char *in, char *out, size_t out_n);
 sim_status at_number(const char *in, char *out, size_t out_n);
 sim_status number_normalize(const char *in, char *out, size_t out_n);
+int numbers_same(const char *a, const char *b);
 sim_status ussd_text(const char *in, char *out, size_t out_n);
 
 sim_status hex_encode(const uint8_t *in, size_t n, char *out, size_t out_n);

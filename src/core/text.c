@@ -86,6 +86,52 @@ sim_status number_normalize(const char *in, char *out, size_t out_n) {
     return at_number(tmp, out, out_n);
 }
 
+static int nanp_national(const char *digits) {
+    return strlen(digits) == 10 && digits[0] >= '2' && digits[0] <= '9' && digits[3] >= '2' && digits[3] <= '9';
+}
+
+static int nanp_pair(const char *longer, const char *shorter) {
+    if (strlen(longer) != 11 || longer[0] != '1' || !nanp_national(shorter)) {
+        return 0;
+    }
+    return strcmp(longer + 1, shorter) == 0;
+}
+
+int numbers_same(const char *a, const char *b) {
+    char na[SIM_NUM_MAX];
+    char nb[SIM_NUM_MAX];
+    const char *da;
+    const char *db;
+    size_t la;
+    size_t lb;
+    if (a == NULL || b == NULL) {
+        return 0;
+    }
+    if (sim_eq(a, b)) {
+        return 1;
+    }
+    if (number_normalize(a, na, sizeof na) != SIM_OK || number_normalize(b, nb, sizeof nb) != SIM_OK) {
+        return 0;
+    }
+    if (sim_eq(na, nb)) {
+        return 1;
+    }
+    da = na[0] == '+' ? na + 1 : na;
+    db = nb[0] == '+' ? nb + 1 : nb;
+    if (sim_eq(da, db)) {
+        return 1;
+    }
+    la = strlen(da);
+    lb = strlen(db);
+    if (la == lb + 1) {
+        return nanp_pair(da, db);
+    }
+    if (lb == la + 1) {
+        return nanp_pair(db, da);
+    }
+    return 0;
+}
+
 sim_status ussd_text(const char *in, char *out, size_t out_n) {
     size_t i;
     size_t o = 0;

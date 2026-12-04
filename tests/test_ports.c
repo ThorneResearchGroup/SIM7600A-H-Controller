@@ -1,7 +1,9 @@
+#define _XOPEN_SOURCE 700
 #include <cmocka.h>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "sim7600/log.h"
 #include "sim7600/ports.h"
@@ -781,6 +783,65 @@ static void test_ports_usb_log(void **state) {
     assert_non_null(strstr(buf, "usb scan nodes="));
 }
 
+static void test_ports_debug_stderr(void **state) {
+    const char *err_path = "/tmp/sim7600-ports-debug-stderr.txt";
+    const char *log_path = "/tmp/sim7600-ports-debug-file.txt";
+    char buf[4096];
+    box b;
+    platform io;
+    FILE *cap;
+    int saved = -1;
+    int redirected = 0;
+    size_t got = 0;
+    (void)state;
+    memset(&b, 0, sizeof b);
+    memset(buf, 0, sizeof buf);
+    bind_ser(&b, &io);
+    io.append_file = log_file_append;
+    io.file_size = log_file_size;
+    io.rename_path = log_file_rename;
+    remove(err_path);
+    remove(log_path);
+    strncpy(usb_log_path, log_path, sizeof usb_log_path - 1);
+    usb_log_path[sizeof usb_log_path - 1] = '\0';
+    fflush(stderr);
+    saved = dup(fileno(stderr));
+    cap = fopen(err_path, "w");
+    if (saved >= 0 && cap != NULL && dup2(fileno(cap), fileno(stderr)) == fileno(stderr)) {
+        redirected = 1;
+    }
+    if (cap != NULL) {
+        fclose(cap);
+    }
+    if (redirected) {
+        log_debug("PIN: 1234");
+        log_bind(&io, usb_log_path);
+        log_debug("hello");
+        log_debug("PIN: 1234");
+        log_debug(NULL);
+        fflush(stderr);
+    }
+    if (saved >= 0) {
+        if (redirected) {
+            dup2(saved, fileno(stderr));
+        }
+        close(saved);
+    }
+    cap = fopen(err_path, "rb");
+    if (cap != NULL) {
+        got = fread(buf, 1, sizeof buf - 1, cap);
+        fclose(cap);
+    }
+    buf[got] = '\0';
+    remove(err_path);
+    log_bind(NULL, NULL);
+    remove(log_path);
+    usb_log_path[0] = '\0';
+    assert_int_equal(redirected, 1);
+    assert_non_null(strstr(buf, "debug hello"));
+    assert_null(strstr(buf, "1234"));
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_choose),
@@ -788,6 +849,7 @@ int main(void) {
         cmocka_unit_test(test_scan_edges),
         cmocka_unit_test(test_classify),
         cmocka_unit_test_teardown(test_ports_usb_log, clear_log_sink),
+        cmocka_unit_test_teardown(test_ports_debug_stderr, clear_log_sink),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

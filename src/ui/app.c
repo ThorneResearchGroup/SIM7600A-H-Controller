@@ -1,8 +1,15 @@
 #define _GNU_SOURCE
 
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+
+#include <sys/stat.h>
 
 #include <gtk/gtk.h>
 
@@ -23,6 +30,16 @@
 #define UI_SEARCH 40
 #define UI_EV 24
 #define UI_REQ 16
+
+static char g_file_port[64];
+static int g_file_baud;
+static int g_have_file_modem;
+
+void app_note_file_modem(const char *port, int baud) {
+    sim_copy(g_file_port, sizeof g_file_port, port != NULL ? port : "");
+    g_file_baud = baud;
+    g_have_file_modem = 1;
+}
 
 static const char *k_pause_text =
     "Transparent mode seizes the AT port. Send +++ to leave it. "
@@ -71,6 +88,7 @@ struct Ui {
     int need_pin;
     int need_puk;
     int pin_left_ui;
+    int puk_left_ui;
     int volume_sent;
     int audio_sent;
     int shown_call_state;
@@ -132,6 +150,7 @@ struct Ui {
     GtkWidget *puk_window;
     GtkWidget *puk_entry;
     GtkWidget *puk_new_entry;
+    GtkWidget *puk_attempts;
     GtkWidget *call_window;
     GtkWidget *call_label;
     GtkWidget *call_answer;
@@ -233,6 +252,8 @@ typedef struct {
 
 typedef struct {
     GtkWidget *entry;
+    Ui *ui;
+    char tls_name[32];
 } PickTarget;
 
 static void push_req(Ui *ui, const sim_request *req);
@@ -502,6 +523,195 @@ static void prompt_http_save(Ui *ui, char *data, size_t len) {
     gtk_window_present(GTK_WINDOW(dialog));
 }
 
+static void strip_trailing_slash(char *text) {
+    size_t n;
+    if (text == NULL) {
+        return;
+    }
+    n = strlen(text);
+    while (n > 1 && text[n - 1] == '/') {
+        text[--n] = '\0';
+    }
+}
+
+static int dirs_equal(const char *a, const char *b) {
+    char left[SIM_PATH_MAX];
+    char right[SIM_PATH_MAX];
+    char real_left[PATH_MAX];
+    char real_right[PATH_MAX];
+    if (a == NULL || b == NULL) {
+        return 0;
+    }
+    sim_copy(left, sizeof left, a);
+    sim_copy(right, sizeof right, b);
+    strip_trailing_slash(left);
+    strip_trailing_slash(right);
+    if (sim_eq(left, right)) {
+        return 1;
+    }
+    if (realpath(left, real_left) != NULL && realpath(right, real_right) != NULL && sim_eq(real_left, real_right)) {
+        return 1;
+    }
+    return 0;
+}
+
+static int join_tls_path(char *out, size_t n, const char *dir, const char *name) {
+    size_t dir_len;
+    size_t name_len;
+    int slash;
+    if (out == NULL || dir == NULL || dir[0] == '\0' || name == NULL || name[0] == '\0' || n == 0) {
+        return -1;
+    }
+    dir_len = strlen(dir);
+    name_len = strlen(name);
+    slash = dir[dir_len - 1] != '/';
+    if (dir_len + (size_t)slash + name_len + 1 > n) {
+        return -1;
+    }
+    memcpy(out, dir, dir_len);
+    if (slash) {
+        out[dir_len] = '/';
+        memcpy(out + dir_len + 1, name, name_len + 1);
+    } else {
+        memcpy(out + dir_len, name, name_len + 1);
+    }
+    return 0;
+}
+
+static int write_full(int fd, const char *buf, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        ssize_t wrote = write(fd, buf + off, n - off);
+        if (wrote < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (wrote == 0) {
+            return -1;
+        }
+        off += (size_t)wrote;
+    }
+    return 0;
+}
+
+static int same_file(const char *a, const char *b) {
+    struct stat left;
+    struct stat right;
+    if (stat(a, &left) != 0 || stat(b, &right) != 0) {
+        return 0;
+    }
+    return left.st_ino == right.st_ino && left.st_dev == right.st_dev;
+}
+
+static int copy_file_0600(const char *src, const char *dst) {
+    int in_fd;
+    int out_fd;
+    char buf[8192];
+    ssize_t got;
+    if (src == NULL || dst == NULL) {
+        return -1;
+    }
+    if (same_file(src, dst)) {
+        out_fd = open(dst, O_RDONLY | O_CLOEXEC);
+        if (out_fd < 0 || fchmod(out_fd, 0600) != 0) {
+            if (out_fd >= 0) {
+                close(out_fd);
+            }
+            return -1;
+        }
+        return close(out_fd) == 0 ? 0 : -1;
+    }
+    in_fd = open(src, O_RDONLY | O_CLOEXEC);
+    if (in_fd < 0) {
+        return -1;
+    }
+    out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (out_fd < 0) {
+        close(in_fd);
+        return -1;
+    }
+    if (fchmod(out_fd, 0600) != 0) {
+        close(in_fd);
+        close(out_fd);
+        return -1;
+    }
+    for (;;) {
+        got = read(in_fd, buf, sizeof buf);
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(in_fd);
+            close(out_fd);
+            return -1;
+        }
+        if (got == 0) {
+            break;
+        }
+        if (write_full(out_fd, buf, (size_t)got) != 0) {
+            close(in_fd);
+            close(out_fd);
+            return -1;
+        }
+    }
+    close(in_fd);
+    if (close(out_fd) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static void store_tls_path(Ui *ui, GtkWidget *entry, const char *path) {
+    char *dst = NULL;
+    size_t cap = 0;
+    if (strlen(path) >= SIM_PATH_MAX) {
+        show_notice(ui, "Could not copy the TLS file");
+        return;
+    }
+    gtk_editable_set_text(GTK_EDITABLE(entry), path);
+    if (entry == ui->set_ca) {
+        dst = ui->cfg->tls_ca;
+        cap = sizeof ui->cfg->tls_ca;
+    } else if (entry == ui->set_cert) {
+        dst = ui->cfg->tls_cert;
+        cap = sizeof ui->cfg->tls_cert;
+    } else if (entry == ui->set_key) {
+        dst = ui->cfg->tls_key;
+        cap = sizeof ui->cfg->tls_key;
+    }
+    if (dst == NULL) {
+        return;
+    }
+    g_mutex_lock(&ui->req_mu);
+    sim_copy(dst, cap, path);
+    ui->cfg_dirty = 1;
+    g_mutex_unlock(&ui->req_mu);
+}
+
+static void apply_tls_choice(Ui *ui, GtkWidget *entry, const char *path, const char *tls_name) {
+    char *parent;
+    char dest[SIM_PATH_MAX];
+    const char *stored = path;
+    if (ui == NULL || entry == NULL || path == NULL || path[0] == '\0' || tls_name == NULL) {
+        return;
+    }
+    parent = g_path_get_dirname(path);
+    if (parent != NULL && dirs_equal(parent, ui->cfg->config_dir)) {
+        g_free(parent);
+        store_tls_path(ui, entry, path);
+        return;
+    }
+    g_free(parent);
+    if (join_tls_path(dest, sizeof dest, ui->cfg->config_dir, tls_name) != 0 || copy_file_0600(path, dest) != 0) {
+        show_notice(ui, "Could not copy the TLS file");
+        return;
+    }
+    stored = dest;
+    store_tls_path(ui, entry, stored);
+}
+
 static void on_pick_file(GtkWidget *widget, int response, gpointer user) {
     PickTarget *pick = user;
     if (response == GTK_RESPONSE_ACCEPT) {
@@ -512,7 +722,11 @@ static void on_pick_file(GtkWidget *widget, int response, gpointer user) {
         if (file != NULL) {
             char *path = g_file_get_path(file);
             if (path != NULL) {
-                gtk_editable_set_text(GTK_EDITABLE(pick->entry), path);
+                if (pick->tls_name[0] != '\0') {
+                    apply_tls_choice(pick->ui, pick->entry, path, pick->tls_name);
+                } else {
+                    gtk_editable_set_text(GTK_EDITABLE(pick->entry), path);
+                }
                 g_free(path);
             }
             g_object_unref(file);
@@ -522,10 +736,14 @@ static void on_pick_file(GtkWidget *widget, int response, gpointer user) {
     g_free(pick);
 }
 
-static void pick_file(Ui *ui, GtkWidget *entry, const char *title) {
+static void pick_file(Ui *ui, GtkWidget *entry, const char *title, const char *tls_name) {
     GtkWidget *dialog;
     PickTarget *pick = g_new0(PickTarget, 1);
     pick->entry = entry;
+    pick->ui = ui;
+    if (tls_name != NULL) {
+        sim_copy(pick->tls_name, sizeof pick->tls_name, tls_name);
+    }
     G_GNUC_BEGIN_IGNORE_DEPRECATIONS
     dialog = gtk_file_chooser_dialog_new(title, GTK_WINDOW(ui->main_window), GTK_FILE_CHOOSER_ACTION_OPEN, "_Cancel",
                                          GTK_RESPONSE_CANCEL, "_Open", GTK_RESPONSE_ACCEPT, NULL);
@@ -537,7 +755,14 @@ static void pick_file(Ui *ui, GtkWidget *entry, const char *title) {
 static void on_pick_clicked(GtkButton *button, gpointer user) {
     Ui *ui = user;
     GtkWidget *entry = g_object_get_data(G_OBJECT(button), "entry");
-    pick_file(ui, entry, "Choose a file");
+    pick_file(ui, entry, "Choose a file", NULL);
+}
+
+static void on_tls_choose(GtkButton *button, gpointer user) {
+    Ui *ui = user;
+    GtkWidget *entry = g_object_get_data(G_OBJECT(button), "entry");
+    const char *tls_name = g_object_get_data(G_OBJECT(button), "tls");
+    pick_file(ui, entry, "Choose a file", tls_name);
 }
 
 static GtkWidget *path_row(Ui *ui, const char *name, GtkWidget **entry_out) {
@@ -676,7 +901,7 @@ static void on_about(GSimpleAction *action, GVariant *param, gpointer user) {
     gtk_show_about_dialog(GTK_WINDOW(ui->main_window), "program-name", "SIM7600 Messenger", "version", SIM_APP_VERSION,
                           "comments", "This is not an emergency telephone.", "license-type", GTK_LICENSE_MIT_X11,
                           "logo-icon-name", "sim7600-messenger", "website",
-                          "https://github.com/JaredSLT/SIM7600A-H-Controller", NULL);
+                          "https://github.com/ThorneResearchGroup/SIM7600A-H-Controller", NULL);
 }
 
 static void mark_seen(Ui *ui, const char *peer, int call_focused) {
@@ -1119,8 +1344,15 @@ static void on_puk_cancel(GtkButton *button, gpointer user) {
     gtk_widget_set_visible(ui->puk_window, FALSE);
 }
 
-static void show_puk(Ui *ui) {
+static void show_puk(Ui *ui, int attempts) {
+    char line[64];
     GtkWidget *box;
+    ui->puk_left_ui = attempts;
+    if (attempts >= 0) {
+        sim_fmt(line, sizeof line, "Attempts left: %d", attempts);
+    } else {
+        sim_copy(line, sizeof line, "Attempts left: unknown");
+    }
     if (ui->puk_window == NULL) {
         GtkWidget *ok = gtk_button_new_with_label("OK");
         GtkWidget *cancel = gtk_button_new_with_label("Cancel");
@@ -1129,6 +1361,7 @@ static void show_puk(Ui *ui) {
         gtk_window_set_modal(GTK_WINDOW(ui->puk_window), TRUE);
         gtk_window_set_transient_for(GTK_WINDOW(ui->puk_window), GTK_WINDOW(ui->main_window));
         box = vbox_new();
+        ui->puk_attempts = gtk_label_new(line);
         ui->puk_entry = gtk_entry_new();
         ui->puk_new_entry = gtk_entry_new();
         gtk_entry_set_visibility(GTK_ENTRY(ui->puk_entry), FALSE);
@@ -1136,6 +1369,7 @@ static void show_puk(Ui *ui) {
         gtk_entry_set_placeholder_text(GTK_ENTRY(ui->puk_entry), "PUK");
         gtk_entry_set_placeholder_text(GTK_ENTRY(ui->puk_new_entry), "New PIN");
         gtk_box_append(GTK_BOX(box), gtk_label_new("Another wrong PUK blocks the SIM."));
+        gtk_box_append(GTK_BOX(box), ui->puk_attempts);
         gtk_box_append(GTK_BOX(box), ui->puk_entry);
         gtk_box_append(GTK_BOX(box), ui->puk_new_entry);
         gtk_box_append(GTK_BOX(box), ok);
@@ -1145,6 +1379,7 @@ static void show_puk(Ui *ui) {
         g_signal_connect(cancel, "clicked", G_CALLBACK(on_puk_cancel), ui);
         g_signal_connect(ui->puk_window, "close-request", G_CALLBACK(hide_on_close), NULL);
     }
+    gtk_label_set_text(GTK_LABEL(ui->puk_attempts), line);
     gtk_widget_set_visible(ui->puk_window, TRUE);
     gtk_window_present(GTK_WINDOW(ui->puk_window));
 }
@@ -1195,6 +1430,201 @@ static unsigned contact_signature(const store_contact *rows, int n, const char *
     return h;
 }
 
+enum { CONTACT_RENAME = 1, CONTACT_DELETE_SIM = 2, CONTACT_DELETE_MODEM = 3 };
+
+typedef struct {
+    Ui *ui;
+    int kind;
+    char number[SIM_NUM_MAX];
+    char name[SIM_NAME_MAX];
+    GtkWidget *input;
+    GtkWidget *window;
+} ContactPrompt;
+
+typedef struct {
+    Ui *ui;
+    char number[SIM_NUM_MAX];
+    char name[SIM_NAME_MAX];
+} ContactRef;
+
+static void on_contact_prompt_ok(GtkButton *button, gpointer user) {
+    ContactPrompt *prompt = user;
+    (void)button;
+    if (prompt->kind == CONTACT_RENAME) {
+        sim_request req = req_kind(REQ_SAVE_CONTACT);
+        sim_copy(req.text, sizeof req.text, prompt->number);
+        sim_copy(req.name, sizeof req.name, editable_text(prompt->input));
+        push_req(prompt->ui, &req);
+        gtk_window_destroy(GTK_WINDOW(prompt->window));
+        return;
+    }
+    {
+        int index = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(prompt->input));
+        sim_request req = req_kind(REQ_DELETE_PB);
+        req.n1 = index;
+        req.n2 = prompt->kind == CONTACT_DELETE_SIM ? 0 : 1;
+        if (req.n1 <= 0) {
+            show_notice(prompt->ui, "Phonebook index is missing");
+            return;
+        }
+        confirm_req(prompt->ui, GTK_WINDOW(prompt->ui->main_window),
+                    "Delete this entry from the modem phonebook? The local contact stays.", &req);
+        gtk_window_destroy(GTK_WINDOW(prompt->window));
+    }
+}
+
+static void on_contact_prompt_cancel(GtkButton *button, gpointer user) {
+    ContactPrompt *prompt = user;
+    (void)button;
+    gtk_window_destroy(GTK_WINDOW(prompt->window));
+}
+
+static void on_contact_prompt_destroy(GtkWidget *widget, gpointer user) {
+    (void)widget;
+    g_free(user);
+}
+
+static void ask_contact_prompt(Ui *ui, int kind, const char *number, const char *name) {
+    ContactPrompt *prompt = g_new0(ContactPrompt, 1);
+    GtkWidget *box = vbox_new();
+    GtkWidget *ok = gtk_button_new_with_label("OK");
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    prompt->ui = ui;
+    prompt->kind = kind;
+    sim_copy(prompt->number, sizeof prompt->number, number != NULL ? number : "");
+    sim_copy(prompt->name, sizeof prompt->name, name != NULL ? name : "");
+    prompt->window = gtk_window_new();
+    gtk_window_set_modal(GTK_WINDOW(prompt->window), TRUE);
+    gtk_window_set_transient_for(GTK_WINDOW(prompt->window), GTK_WINDOW(ui->main_window));
+    if (kind == CONTACT_RENAME) {
+        gtk_window_set_title(GTK_WINDOW(prompt->window), "Rename");
+        prompt->input = gtk_entry_new();
+        gtk_entry_set_placeholder_text(GTK_ENTRY(prompt->input), "Name");
+        gtk_editable_set_text(GTK_EDITABLE(prompt->input), prompt->name);
+        gtk_box_append(GTK_BOX(box), gtk_label_new("New name"));
+    } else {
+        gtk_window_set_title(GTK_WINDOW(prompt->window), kind == CONTACT_DELETE_SIM ? "Delete from SIM" : "Delete from modem");
+        prompt->input = gtk_spin_button_new_with_range(0, 65535, 1);
+        gtk_box_append(GTK_BOX(box), gtk_label_new("Slot index"));
+    }
+    gtk_box_append(GTK_BOX(box), prompt->input);
+    gtk_box_append(GTK_BOX(box), ok);
+    gtk_box_append(GTK_BOX(box), cancel);
+    gtk_window_set_child(GTK_WINDOW(prompt->window), box);
+    g_signal_connect(ok, "clicked", G_CALLBACK(on_contact_prompt_ok), prompt);
+    g_signal_connect(cancel, "clicked", G_CALLBACK(on_contact_prompt_cancel), prompt);
+    g_signal_connect(prompt->window, "destroy", G_CALLBACK(on_contact_prompt_destroy), prompt);
+    gtk_window_present(GTK_WINDOW(prompt->window));
+}
+
+static void contact_write_pb(Ui *ui, const char *number, const char *name, int memory) {
+    sim_request req = req_kind(REQ_WRITE_PB);
+    req.n1 = 0;
+    req.n2 = memory;
+    sim_copy(req.text, sizeof req.text, number != NULL ? number : "");
+    sim_copy(req.name, sizeof req.name, name != NULL ? name : "");
+    push_req(ui, &req);
+}
+
+static void contact_delete_messages(Ui *ui, const char *number) {
+    sim_request req = req_kind(REQ_DELETE_MESSAGES);
+    sim_copy(req.text, sizeof req.text, number != NULL ? number : "");
+    confirm_req(ui, GTK_WINDOW(ui->main_window), "Delete messages with this contact? The contact and call history stay.",
+                &req);
+}
+
+static void contact_dial(Ui *ui, const char *number) {
+    sim_request req = req_kind(REQ_DIAL);
+    sim_copy(req.text, sizeof req.text, number != NULL ? number : "");
+    push_req(ui, &req);
+    present_call(ui);
+}
+
+static void on_contact_menu(GtkButton *button, gpointer user) {
+    ContactRef *ref = user;
+    const char *act = g_object_get_data(G_OBJECT(button), "act");
+    GtkWidget *pop = g_object_get_data(G_OBJECT(button), "pop");
+    if (pop != NULL) {
+        gtk_popover_popdown(GTK_POPOVER(pop));
+    }
+    if (act == NULL || ref == NULL) {
+        return;
+    }
+    if (sim_eq(act, "Message")) {
+        open_chat(ref->ui, ref->number);
+    } else if (sim_eq(act, "Call")) {
+        contact_dial(ref->ui, ref->number);
+    } else if (sim_eq(act, "Rename")) {
+        ask_contact_prompt(ref->ui, CONTACT_RENAME, ref->number, ref->name);
+    } else if (sim_eq(act, "Delete messages")) {
+        contact_delete_messages(ref->ui, ref->number);
+    } else if (sim_eq(act, "Save to SIM")) {
+        contact_write_pb(ref->ui, ref->number, ref->name, 0);
+    } else if (sim_eq(act, "Save to modem")) {
+        contact_write_pb(ref->ui, ref->number, ref->name, 1);
+    } else if (sim_eq(act, "Delete from SIM")) {
+        ask_contact_prompt(ref->ui, CONTACT_DELETE_SIM, ref->number, ref->name);
+    } else if (sim_eq(act, "Delete from modem")) {
+        ask_contact_prompt(ref->ui, CONTACT_DELETE_MODEM, ref->number, ref->name);
+    }
+}
+
+static void show_contact_menu(Ui *ui, GtkWidget *row, const char *number, const char *name) {
+    static const char *labels[] = {"Message", "Call", "Rename", "Delete messages", "Save to SIM", "Save to modem",
+                                   "Delete from SIM", "Delete from modem"};
+    GtkWidget *pop = g_object_get_data(G_OBJECT(row), "menu");
+    ContactRef *ref;
+    GtkWidget *box;
+    int i;
+    if (pop != NULL) {
+        ref = g_object_get_data(G_OBJECT(pop), "ref");
+        if (ref != NULL) {
+            ref->ui = ui;
+            sim_copy(ref->number, sizeof ref->number, number != NULL ? number : "");
+            sim_copy(ref->name, sizeof ref->name, name != NULL ? name : "");
+        }
+        gtk_popover_popup(GTK_POPOVER(pop));
+        return;
+    }
+    ref = g_new0(ContactRef, 1);
+    ref->ui = ui;
+    sim_copy(ref->number, sizeof ref->number, number != NULL ? number : "");
+    sim_copy(ref->name, sizeof ref->name, name != NULL ? name : "");
+    pop = gtk_popover_new();
+    box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    g_object_set_data_full(G_OBJECT(pop), "ref", ref, g_free);
+    for (i = 0; i < 8; i++) {
+        GtkWidget *item = gtk_button_new_with_label(labels[i]);
+        gtk_widget_add_css_class(item, "flat");
+        gtk_widget_set_hexpand(item, TRUE);
+        g_object_set_data(G_OBJECT(item), "act", (gpointer)labels[i]);
+        g_object_set_data(G_OBJECT(item), "pop", pop);
+        g_signal_connect(item, "clicked", G_CALLBACK(on_contact_menu), ref);
+        gtk_box_append(GTK_BOX(box), item);
+    }
+    gtk_popover_set_child(GTK_POPOVER(pop), box);
+    gtk_widget_set_parent(pop, row);
+    g_object_set_data(G_OBJECT(row), "menu", pop);
+    gtk_popover_popup(GTK_POPOVER(pop));
+}
+
+static void on_contact_pressed(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user) {
+    GtkWidget *row = user;
+    Ui *ui = g_object_get_data(G_OBJECT(row), "ui");
+    const char *number = g_object_get_data(G_OBJECT(row), "number");
+    const char *name = g_object_get_data(G_OBJECT(row), "name");
+    (void)n_press;
+    (void)x;
+    (void)y;
+    if (ui == NULL || number == NULL) {
+        return;
+    }
+    if (gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture)) != 3) {
+        return;
+    }
+    show_contact_menu(ui, row, number, name != NULL ? name : "");
+}
+
 static void rebuild_contacts(Ui *ui, const store_contact *rows, int n) {
     unsigned sig = contact_signature(rows, n, ui->filter);
     int i;
@@ -1223,6 +1653,14 @@ static void rebuild_contacts(Ui *ui, const store_contact *rows, int n) {
         gtk_label_set_wrap(GTK_LABEL(lab), TRUE);
         gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), lab);
         g_object_set_data_full(G_OBJECT(row), "number", g_strdup(rows[i].number), g_free);
+        g_object_set_data_full(G_OBJECT(row), "name", g_strdup(rows[i].name), g_free);
+        g_object_set_data(G_OBJECT(row), "ui", ui);
+        {
+            GtkGesture *click = gtk_gesture_click_new();
+            gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), 3);
+            g_signal_connect(click, "pressed", G_CALLBACK(on_contact_pressed), row);
+            gtk_widget_add_controller(row, GTK_EVENT_CONTROLLER(click));
+        }
         gtk_list_box_append(GTK_LIST_BOX(ui->contacts_list), row);
     }
 }
@@ -1342,7 +1780,7 @@ static void on_pin_button(GtkButton *button, gpointer user) {
     Ui *ui = user;
     (void)button;
     if (ui->need_puk) {
-        show_puk(ui);
+        show_puk(ui, ui->puk_left_ui);
     } else {
         show_pin(ui, ui->pin_left_ui);
     }
@@ -1990,8 +2428,20 @@ static void on_apply_settings(GtkButton *button, gpointer user) {
         return;
     }
     g_mutex_lock(&ui->req_mu);
-    ui->cfg->baud = spin_value(ui->set_baud);
-    copy_entry(ui->cfg->port, sizeof ui->cfg->port, ui->set_port);
+    {
+        char new_port[64];
+        int new_baud = spin_value(ui->set_baud);
+        sim_copy(new_port, sizeof new_port, editable_text(ui->set_port));
+        if (!g_have_file_modem || !sim_eq(new_port, g_file_port)) {
+            sim_copy(ui->cfg->port, sizeof ui->cfg->port, new_port);
+        }
+        if (!g_have_file_modem || new_baud != g_file_baud) {
+            ui->cfg->baud = new_baud;
+        }
+        sim_copy(g_file_port, sizeof g_file_port, new_port);
+        g_file_baud = new_baud;
+        g_have_file_modem = 1;
+    }
     copy_entry(ui->cfg->gnss_port, sizeof ui->cfg->gnss_port, ui->set_gnss);
     copy_entry(ui->cfg->pcm_port, sizeof ui->cfg->pcm_port, ui->set_pcm);
     copy_entry(ui->cfg->apn, sizeof ui->cfg->apn, ui->set_apn);
@@ -2026,6 +2476,27 @@ static GtkWidget *secret_entry(void) {
     GtkWidget *entry = gtk_entry_new();
     gtk_entry_set_visibility(GTK_ENTRY(entry), FALSE);
     return entry;
+}
+
+static GtkWidget *section_frame(const char *title, GtkWidget **body) {
+    GtkWidget *frame = gtk_frame_new(title);
+    GtkWidget *box = vbox_new();
+    gtk_frame_set_child(GTK_FRAME(frame), box);
+    *body = box;
+    return frame;
+}
+
+static GtkWidget *tls_row(Ui *ui, const char *name, GtkWidget *entry, const char *tls_name) {
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *button = gtk_button_new_with_label("Choose");
+    gtk_widget_set_hexpand(entry, TRUE);
+    g_object_set_data(G_OBJECT(button), "entry", entry);
+    g_object_set_data_full(G_OBJECT(button), "tls", g_strdup(tls_name), g_free);
+    g_signal_connect(button, "clicked", G_CALLBACK(on_tls_choose), ui);
+    gtk_box_append(GTK_BOX(row), gtk_label_new(name));
+    gtk_box_append(GTK_BOX(row), entry);
+    gtk_box_append(GTK_BOX(row), button);
+    return row;
 }
 
 static void show_settings(GSimpleAction *action, GVariant *param, gpointer user) {
@@ -2069,8 +2540,8 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
         ui->set_key = gtk_entry_new();
         gtk_check_button_set_group(GTK_CHECK_BUTTON(ui->set_audio_pi), GTK_CHECK_BUTTON(ui->set_audio_hat));
         gtk_scale_set_digits(GTK_SCALE(ui->set_volume), 0);
-        gtk_spin_button_set_value(GTK_SPIN_BUTTON(ui->set_baud), ui->cfg->baud);
-        gtk_editable_set_text(GTK_EDITABLE(ui->set_port), ui->cfg->port);
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(ui->set_baud), g_have_file_modem ? g_file_baud : ui->cfg->baud);
+        gtk_editable_set_text(GTK_EDITABLE(ui->set_port), g_have_file_modem ? g_file_port : ui->cfg->port);
         gtk_editable_set_text(GTK_EDITABLE(ui->set_gnss), ui->cfg->gnss_port);
         gtk_editable_set_text(GTK_EDITABLE(ui->set_pcm), ui->cfg->pcm_port);
         gtk_check_button_set_active(GTK_CHECK_BUTTON(ui->cfg->audio_pi ? ui->set_audio_pi : ui->set_audio_hat), TRUE);
@@ -2101,35 +2572,49 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
         g_signal_connect(ui->set_audio_hat, "toggled", G_CALLBACK(on_audio), ui);
         g_signal_connect(ui->set_audio_pi, "toggled", G_CALLBACK(on_audio), ui);
         g_signal_connect(apply, "clicked", G_CALLBACK(on_apply_settings), ui);
-        gtk_box_append(GTK_BOX(box), gtk_label_new("Port changes apply on the next connection."));
-        gtk_box_append(GTK_BOX(box), labeled("Baud", ui->set_baud));
-        gtk_box_append(GTK_BOX(box), labeled("AT port", ui->set_port));
-        gtk_box_append(GTK_BOX(box), labeled("GNSS port", ui->set_gnss));
-        gtk_box_append(GTK_BOX(box), labeled("PCM port", ui->set_pcm));
-        gtk_box_append(GTK_BOX(box), ui->set_audio_hat);
-        gtk_box_append(GTK_BOX(box), ui->set_audio_pi);
-        gtk_box_append(GTK_BOX(box), labeled("Volume", ui->set_volume));
-        gtk_box_append(GTK_BOX(box), labeled("APN", ui->set_apn));
-        gtk_box_append(GTK_BOX(box), labeled("APN user", ui->set_apn_user));
-        gtk_box_append(GTK_BOX(box), labeled("APN password", ui->set_apn_password));
-        gtk_box_append(GTK_BOX(box), labeled("Auth", ui->set_auth));
-        gtk_box_append(GTK_BOX(box), labeled("Route", ui->set_route));
-        gtk_box_append(GTK_BOX(box), labeled("On quit", ui->set_quit));
-        gtk_box_append(GTK_BOX(box), labeled("FTP host", ui->set_ftp_host));
-        gtk_box_append(GTK_BOX(box), labeled("FTP user", ui->set_ftp_user));
-        gtk_box_append(GTK_BOX(box), labeled("FTP password", ui->set_ftp_password));
-        gtk_box_append(GTK_BOX(box), labeled("FTP port", ui->set_ftp_port));
-        gtk_box_append(GTK_BOX(box), labeled("SMTP", ui->set_smtp));
-        gtk_box_append(GTK_BOX(box), labeled("SMTP port", ui->set_smtp_port));
-        gtk_box_append(GTK_BOX(box), labeled("Mail user", ui->set_mail_user));
-        gtk_box_append(GTK_BOX(box), labeled("Mail password", ui->set_mail_password));
-        gtk_box_append(GTK_BOX(box), labeled("From", ui->set_from));
-        gtk_box_append(GTK_BOX(box), labeled("POP3", ui->set_pop));
-        gtk_box_append(GTK_BOX(box), labeled("POP3 port", ui->set_pop_port));
-        gtk_box_append(GTK_BOX(box), labeled("Mail SSL", ui->set_ssl));
-        gtk_box_append(GTK_BOX(box), labeled("TLS CA", ui->set_ca));
-        gtk_box_append(GTK_BOX(box), labeled("TLS cert", ui->set_cert));
-        gtk_box_append(GTK_BOX(box), labeled("TLS key", ui->set_key));
+        {
+            GtkWidget *modem_body;
+            GtkWidget *audio_body;
+            GtkWidget *data_body;
+            GtkWidget *accounts_body;
+            GtkWidget *modem = section_frame("Modem", &modem_body);
+            GtkWidget *audio = section_frame("Audio", &audio_body);
+            GtkWidget *data = section_frame("Data", &data_body);
+            GtkWidget *accounts = section_frame("Accounts", &accounts_body);
+            gtk_box_append(GTK_BOX(modem_body), gtk_label_new("Port changes apply on the next connection."));
+            gtk_box_append(GTK_BOX(modem_body), labeled("Baud", ui->set_baud));
+            gtk_box_append(GTK_BOX(modem_body), labeled("AT port", ui->set_port));
+            gtk_box_append(GTK_BOX(modem_body), labeled("GNSS port", ui->set_gnss));
+            gtk_box_append(GTK_BOX(modem_body), labeled("PCM port", ui->set_pcm));
+            gtk_box_append(GTK_BOX(audio_body), ui->set_audio_hat);
+            gtk_box_append(GTK_BOX(audio_body), ui->set_audio_pi);
+            gtk_box_append(GTK_BOX(audio_body), labeled("Volume", ui->set_volume));
+            gtk_box_append(GTK_BOX(data_body), labeled("APN", ui->set_apn));
+            gtk_box_append(GTK_BOX(data_body), labeled("APN user", ui->set_apn_user));
+            gtk_box_append(GTK_BOX(data_body), labeled("APN password", ui->set_apn_password));
+            gtk_box_append(GTK_BOX(data_body), labeled("Auth", ui->set_auth));
+            gtk_box_append(GTK_BOX(data_body), labeled("Route", ui->set_route));
+            gtk_box_append(GTK_BOX(data_body), labeled("On quit", ui->set_quit));
+            gtk_box_append(GTK_BOX(accounts_body), labeled("FTP host", ui->set_ftp_host));
+            gtk_box_append(GTK_BOX(accounts_body), labeled("FTP user", ui->set_ftp_user));
+            gtk_box_append(GTK_BOX(accounts_body), labeled("FTP password", ui->set_ftp_password));
+            gtk_box_append(GTK_BOX(accounts_body), labeled("FTP port", ui->set_ftp_port));
+            gtk_box_append(GTK_BOX(accounts_body), labeled("SMTP", ui->set_smtp));
+            gtk_box_append(GTK_BOX(accounts_body), labeled("SMTP port", ui->set_smtp_port));
+            gtk_box_append(GTK_BOX(accounts_body), labeled("Mail user", ui->set_mail_user));
+            gtk_box_append(GTK_BOX(accounts_body), labeled("Mail password", ui->set_mail_password));
+            gtk_box_append(GTK_BOX(accounts_body), labeled("From", ui->set_from));
+            gtk_box_append(GTK_BOX(accounts_body), labeled("POP3", ui->set_pop));
+            gtk_box_append(GTK_BOX(accounts_body), labeled("POP3 port", ui->set_pop_port));
+            gtk_box_append(GTK_BOX(accounts_body), labeled("Mail SSL", ui->set_ssl));
+            gtk_box_append(GTK_BOX(accounts_body), tls_row(ui, "TLS CA", ui->set_ca, "tls-ca.pem"));
+            gtk_box_append(GTK_BOX(accounts_body), tls_row(ui, "TLS cert", ui->set_cert, "tls-cert.pem"));
+            gtk_box_append(GTK_BOX(accounts_body), tls_row(ui, "TLS key", ui->set_key, "tls-key.pem"));
+            gtk_box_append(GTK_BOX(box), modem);
+            gtk_box_append(GTK_BOX(box), audio);
+            gtk_box_append(GTK_BOX(box), data);
+            gtk_box_append(GTK_BOX(box), accounts);
+        }
         gtk_box_append(GTK_BOX(box), apply);
         remember_tool(ui, &ui->settings_window, "Settings", scrolled(box), 520, 640);
         return;
@@ -2151,7 +2636,7 @@ static void handle_events(Ui *ui, const session_event *evs, int nev) {
         } else if (ev->kind == EV_PUK) {
             ui->need_pin = 0;
             ui->need_puk = 1;
-            show_puk(ui);
+            show_puk(ui, ev->n1);
         } else if (ev->kind == EV_READY) {
             ui->need_pin = 0;
             ui->need_puk = 0;
@@ -2774,6 +3259,7 @@ int app_run(int argc, char **argv, session *sess, app_config *cfg, const platfor
     ui->volume_sent = cfg->volume;
     ui->audio_sent = cfg->audio_pi;
     ui->pin_left_ui = -1;
+    ui->puk_left_ui = -1;
     g_mutex_init(&ui->req_mu);
     g_mutex_init(&ui->model_mu);
     ui->app = gtk_application_new("io.github.jaredslt.Sim7600Messenger", G_APPLICATION_DEFAULT_FLAGS);
@@ -2781,6 +3267,10 @@ int app_run(int argc, char **argv, session *sess, app_config *cfg, const platfor
     status = g_application_run(G_APPLICATION(ui->app), argc, argv);
     if (ui->worker != NULL) {
         g_thread_join(ui->worker);
+    }
+    if (g_have_file_modem) {
+        sim_copy(cfg->port, sizeof cfg->port, g_file_port);
+        cfg->baud = g_file_baud;
     }
     if (config_save(cfg, io) != SIM_OK) {
         fprintf(stderr, "Could not save the configuration\n");

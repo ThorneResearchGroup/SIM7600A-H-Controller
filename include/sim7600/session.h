@@ -124,6 +124,8 @@ void session_free(session *s);
 void session_set_config(session *s, const app_config *cfg);
 sim_status session_request(session *s, const sim_request *req);
 int session_poll(session *s, session_event *ev);
+void session_on_nmea(session *s, const char *sentence);
+void session_on_pcm(session *s, const void *frame, size_t n);
 const char *session_payload(const session *s, size_t *len);
 const char *session_socket_log(const session *s, size_t *len);
 int session_contacts(session *s, store_contact *out, int max);

@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct session;
+
 typedef struct platform platform;
 
 struct platform {
@@ -30,6 +32,10 @@ struct platform {
     int (*pcm_write)(void *ctx, const void *data, size_t n);
     int (*pcm_read)(void *ctx, void *data, size_t n);
     void (*pcm_close)(void *ctx);
+    int (*start_gnss)(void *ctx, struct session *sess, int fd);
+    void (*stop_gnss)(void *ctx);
+    int (*start_pcm)(void *ctx, struct session *sess, int fd);
+    void (*stop_pcm)(void *ctx);
 };
 
 typedef struct posix_state posix_state;

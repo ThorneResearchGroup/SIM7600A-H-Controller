@@ -74,6 +74,10 @@ static void test_files_and_process(void **state) {
     ps = posix_state_new();
     assert_non_null(ps);
     platform_posix_init(&io, ps);
+    assert_non_null(io.start_gnss);
+    assert_non_null(io.stop_gnss);
+    assert_non_null(io.start_pcm);
+    assert_non_null(io.stop_pcm);
     assert_true(io.mono_ms(io.ctx) > 0);
     io.iso_utc(io.ctx, utc, sizeof utc);
     assert_non_null(strchr(utc, 'T'));

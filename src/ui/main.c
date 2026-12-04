@@ -58,6 +58,7 @@ int main(int argc, char **argv) {
     }
     platform_posix_init(&io, state);
     log_bind(&io, cfg.log_path);
+    fprintf(stderr, "log %s\n", cfg.log_path);
     if (io.mkdirs == NULL || io.mkdirs(io.ctx, cfg.config_dir, 0700) != 0 ||
         io.mkdirs(io.ctx, cfg.data_dir, 0700) != 0) {
         fprintf(stderr, "Could not create the data directory\n");

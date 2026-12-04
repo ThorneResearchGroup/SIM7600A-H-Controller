@@ -3,6 +3,7 @@
 #include "sim7600/str.h"
 
 #include <ctype.h>
+#include <stdio.h>
 #include <string.h>
 
 static int is_key_char(char c) {
@@ -100,10 +101,17 @@ void log_bind(const platform *io, const char *path) {
 }
 
 void log_debug(const char *msg) {
+    char redacted[1024];
+    char line[1200];
     if (bound_io == NULL || bound_path[0] == '\0' || msg == NULL) {
         return;
     }
-    (void)log_append(bound_io, bound_path, "debug", msg);
+    log_redact(msg, redacted, sizeof redacted);
+    sim_fmt(line, sizeof line, "debug %s\n", redacted);
+    if (fputs(line, stderr) >= 0) {
+        fflush(stderr);
+    }
+    (void)log_append(bound_io, bound_path, "debug", redacted);
 }
 
 sim_status log_append(const platform *io, const char *path, const char *level, const char *msg) {

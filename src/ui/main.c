@@ -65,6 +65,7 @@ int main(int argc, char **argv) {
     if (config_load(&cfg, &io, cfg.config_path) != SIM_OK) {
         fprintf(stderr, "Could not read the configuration. Continuing with defaults.\n");
     }
+    app_note_file_modem(cfg.port, cfg.baud);
     if (opt.port[0] != '\0') {
         if (strlen(opt.port) >= sizeof cfg.port) {
             fprintf(stderr, "invalid port\n");

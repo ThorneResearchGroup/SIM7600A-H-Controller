@@ -4,8 +4,10 @@
 #include <cmocka.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "sim7600/platform.h"
@@ -147,9 +149,53 @@ static void test_files_and_process(void **state) {
     posix_state_free(ps);
 }
 
+static void test_platform_sysfs_attr(void **state) {
+    posix_state *ps;
+    platform io;
+    char buf[16];
+    char expect[64];
+    char dir[] = "/tmp/sim7600-posix-sysfs-XXXXXX";
+    char path[256];
+    char long_body[64];
+    struct stat st;
+    size_t got = 99;
+    int fd;
+    ssize_t nread;
+    (void)state;
+
+    assert_int_equal(stat("/sys/bus/usb/devices/usb1/idVendor", &st), 0);
+    assert_true(st.st_size > (off_t)sizeof buf);
+
+    fd = open("/sys/bus/usb/devices/usb1/idVendor", O_RDONLY | O_CLOEXEC);
+    assert_true(fd >= 0);
+    nread = read(fd, expect, sizeof expect - 1);
+    assert_true(nread > 0);
+    assert_true((size_t)nread < sizeof buf);
+    expect[nread] = '\0';
+    close(fd);
+
+    ps = posix_state_new();
+    assert_non_null(ps);
+    platform_posix_init(&io, ps);
+    memset(buf, 'x', sizeof buf);
+    assert_int_equal(io.read_file(io.ctx, "/sys/bus/usb/devices/usb1/idVendor", buf, sizeof buf, &got), 0);
+    assert_int_equal(got, (size_t)nread);
+    assert_string_equal(buf, expect);
+
+    assert_non_null(mkdtemp(dir));
+    snprintf(path, sizeof path, "%s/overlong.txt", dir);
+    memset(long_body, 'A', sizeof long_body);
+    assert_int_equal(io.write_file(io.ctx, path, long_body, sizeof long_body, 0600), 0);
+    got = 0;
+    assert_int_equal(io.read_file(io.ctx, path, buf, sizeof buf, &got), -1);
+
+    posix_state_free(ps);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_files_and_process),
+        cmocka_unit_test(test_platform_sysfs_attr),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

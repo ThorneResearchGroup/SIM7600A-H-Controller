@@ -179,6 +179,7 @@ static int posix_read_file(void *ctx, const char *path, char *buf, size_t n, siz
     int fd;
     struct stat st;
     ssize_t got;
+    char extra;
     (void)ctx;
     if (path == NULL || buf == NULL || out == NULL || n < 2) {
         return -1;
@@ -187,15 +188,24 @@ static int posix_read_file(void *ctx, const char *path, char *buf, size_t n, siz
     if (fd < 0) {
         return errno == ENOENT ? 1 : -1;
     }
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > (off_t)(n - 1)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         close(fd);
         return -1;
     }
     got = read(fd, buf, n - 1);
-    close(fd);
     if (got < 0) {
+        close(fd);
         return -1;
     }
+    /* Sysfs reports st_size as a page even when the attribute text is short. */
+    if ((size_t)got == n - 1) {
+        ssize_t more = read(fd, &extra, 1);
+        if (more != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    close(fd);
     buf[got] = '\0';
     *out = (size_t)got;
     return 0;

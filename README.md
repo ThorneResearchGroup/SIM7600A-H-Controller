@@ -1,70 +1,103 @@
 # SIM7600 Messenger
 
-A local terminal SMS/call client for the Waveshare SIM7600A-H 4G HAT. It uses the modem's AT serial interface and stores message history/contacts in SQLite.
+A GTK 4 desktop messenger for the Waveshare SIM7600A-H HAT. It owns the modem AT port, keeps SMS, contacts, and call history in SQLite, and inhibits ModemManager while it runs.
 
-## Install (Raspberry Pi OS Bookworm/Bullseye)
+This is not an emergency telephone. Keep another way to place an emergency call.
 
-```bash
-unzip sim7600-messenger.zip
-cd sim7600-messenger
-chmod +x install.sh
-./install.sh
-```
+Version 2.0.0. The license is MIT.
 
-Log out and back in if the installer added your account to `dialout`, then run:
+## What it does
 
-```bash
-.venv/bin/sim7600-messenger
-```
+The main window is a contact list. It shows the SIM number, operator, registration, and signal. Double-click a contact to open a chat in its own window. Enter sends. Shift+Enter inserts a newline. The composer shows the alphabet, units, and SMS part count.
 
-Optional explicit serial port:
+Search filters the contact list as you type. Enter in the search box searches message bodies.
 
-```bash
-.venv/bin/sim7600-messenger --port /dev/ttyUSB2
-```
+Tools open in their own windows: calls, the SIM phonebook, mobile data, GNSS, USSD, modem TCP/UDP sockets, HTTP, FTP, and email. SMS uses PDU mode (GSM 7-bit, or UCS-2 when the text needs it), including multipart messages and delivery reports.
 
-## Hardware prerequisites
+Audio can stay on the HAT 3.5 mm headset jack or move to the Pi as USB PCM through the default ALSA device. Choose that in Settings.
 
-1. Insert an activated SIM with SMS and voice service; disable its SIM PIN or unlock it before using this app.
-2. Attach the LTE MAIN antenna. Connect the HAT's USB data port to the Pi (recommended for its modem serial interfaces).
-3. Power the HAT with an adequate stable 5 V supply. A marginal Pi/HAT supply can cause modem resets during transmission.
-4. Set the HAT's UART selection jumper for the intended control interface. The app auto-detects a responsive AT port; if it cannot, inspect `python -m serial.tools.list_ports -v` and pass the AT port using `--port`.
-5. For calls, plug a compatible headset with microphone into the HAT's 3.5 mm audio jack. The application controls call setup/answer/hangup; the HAT's codec/jack carries the voice audio. The app does not route call audio through the Pi's HDMI/USB sound card.
+## Build
 
-## Keys
+Debian, Ubuntu, or Raspberry Pi OS Bookworm. The code stays on the GTK 4.8 API.
 
-- Up/down: choose conversation
-- Enter: open conversation
-- `n`: start conversation (enter phone number)
-- `r` or `m`: compose SMS in selected conversation
-- `c`: call selected conversation
-- `a`: answer incoming call
-- `h`: hang up
-- `s`: synchronize modem-stored SMS
-- `k`: set a contact name for the selected number
-- `q`: quit
+Packages:
 
-## Data and logs
-
-- Messages/contacts/call-related state: `~/.local/share/sim7600-messenger/messages.sqlite3`
-- Application log: `~/.local/share/sim7600-messenger/app.log`
-
-## Important operational notes
-
-- Only one program can own the modem's AT port at a time. Stop ModemManager, minicom, gammu, or other serial clients if they have claimed the same port.
-- Do not run this app as root. Use the `dialout` group.
-- Incoming SMS notifications are processed while the app is running. On startup and with `s`, the app imports messages still stored on the modem. It deletes a modem-stored SMS after importing it to avoid repeated imports.
-- SMS text mode is selected. GSM character-set compatibility varies by carrier/modem firmware; Unicode multipart SMS is not guaranteed by this first release.
-- The modem's supported bands/service compatibility depend on the exact HAT variant and carrier. Confirm coverage and voice-over-LTE support with your carrier. The SIM7600A-H product page lists LTE bands B2/B4/B12 and UMTS B2/B5; it does not list 2G.
-- Emergency calling is not supported as a safety-critical function. Keep another reliable means of emergency communication.
-- This is a hardware-dependent first release. Validate incoming/outgoing SMS, caller ID, headset microphone/speaker, and call behavior with your carrier before relying on it.
-
-## Troubleshooting
+- `build-essential`, `cmake`, `pkg-config`, `gcc`
+- `libgtk-4-dev`, `libsqlite3-dev`, `libasound2-dev`, `libcmocka-dev`
+- `network-manager` (used when a data session should become the Pi's default route)
 
 ```bash
-python3 -m serial.tools.list_ports -v
-groups
-ls -l /dev/ttyUSB*
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+sudo cmake --install build
 ```
 
-If permissions were changed, log out/in. If the port is busy, check `sudo fuser -v /dev/ttyUSB*`. Do not kill system services blindly; identify which process owns the AT port first.
+`install.sh` installs those packages, adds your user to `dialout` when needed, builds Release, and installs to `/usr/local`. It does not start the modem. Log out and back in if your account was just added to `dialout`.
+
+The installed names are `sim7600-messenger` and `sim7600-messenger.desktop`.
+
+## Run
+
+```bash
+sim7600-messenger
+sim7600-messenger --port /dev/ttyUSB2 --baud 115200
+sim7600-messenger --help
+sim7600-messenger --version
+```
+
+Do not run it as root. A second launch raises the existing window.
+
+If the modem is missing, or ModemManager still owns it, the window stays open and Retry tries again. The app inhibits ModemManager with `mmcli` and, if that fails, `sudo -n mmcli`. It does not share the AT port.
+
+`--port` and `--baud` override the saved configuration for one launch. The port string must fit in the saved port field.
+
+## Files
+
+- Configuration: `~/.config/sim7600-messenger/config` (directory `0700`, file `0600`)
+- Database: `~/.local/share/sim7600-messenger/messenger.sqlite3`
+- Log: `~/.local/share/sim7600-messenger/app.log` (rotated at 1 MiB, one backup)
+
+`XDG_CONFIG_HOME` and `XDG_DATA_HOME` replace those roots when they are set. The log records an SMS peer and length only. It does not record message bodies, PIN, PUK, or passwords.
+
+Settings can store the APN, FTP login, and mail login. A SIM PIN is asked in a dialog and is not saved.
+
+## Data, sockets, and files
+
+Pi internet and the modem's own IP stack are mutually exclusive. Switching asks for confirmation. Without NetworkManager the app tries `dhcpcd`, then `udhcpc`, for IPv4 only.
+
+A TCP listener and active FTP use the modem's address. Carrier NAT often blocks inbound connections. Transparent socket mode seizes the AT port until you send `+++`.
+
+HTTP responses larger than 1 MiB are saved through a file chooser and are not shown in the window. FTP and mail attachments are staged on the modem and capped at 5 MiB.
+
+## Tests
+
+```bash
+CC=gcc-14 cmake -S . -B /tmp/sim7600-build -DSIM7600_SANITIZERS=ON
+cmake --build /tmp/sim7600-build
+ctest --test-dir /tmp/sim7600-build --output-on-failure
+```
+
+Use `gcc-14` on machines whose default `cc` cannot link the address sanitizer. Coverage is a separate build without sanitizers. `cmake/coverage.sh` prints a report and does not fail the build. CI runs the sanitizer tests with gcc and clang, plus a gcc coverage build. GTK code under `src/ui/` is outside the coverage gate.
+
+## Hardware checklist
+
+Confirm these on a real HAT before relying on the app:
+
+- GSM and UCS-2 SMS, a multipart message, and a delivery report
+- Answer, decline, headset-jack audio, and Pi PCM audio
+- Unplug and reconnect
+- LTE data with Wi-Fi left preferred, then an internal-stack HTTPS GET
+- FTP directory listing and one mail message
+- A GNSS fix, a USSD session, and a phonebook write
+- PIN cancel
+- A second launch raises the existing window
+
+The modem's bands depend on the HAT variant and the carrier. The SIM7600A-H product page lists LTE B2/B4/B12 and UMTS B2/B5.
+
+## Notes
+
+Only one program can use the AT port. Quit other serial clients before Retry if the port is busy.
+
+Incoming multipart SMS is held in memory until the set is complete. A restart drops an incomplete set. Sync imports the modem inbox and the SIM inbox, then deletes the modem copy.
+
+Deleting a conversation removes its messages. The contact and the call history stay.

@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  gcc:
+    runs-on: ubuntu-latest
+    container: debian:12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build packages
+        run: |
+          apt-get update
+          apt-get install -y build-essential cmake pkg-config gcc libgtk-4-dev libsqlite3-dev libcmocka-dev libasound2-dev
+      - name: Sanitizers
+        run: |
+          cmake -S . -B build-san -DSIM7600_SANITIZERS=ON -DSIM7600_COVERAGE=OFF
+          cmake --build build-san
+          ctest --test-dir build-san --output-on-failure
+      - name: Coverage build
+        run: |
+          cmake -S . -B build-cov -DSIM7600_COVERAGE=ON -DSIM7600_SANITIZERS=OFF
+          cmake --build build-cov
+          ctest --test-dir build-cov --output-on-failure
+
+  clang:
+    runs-on: ubuntu-latest
+    container: debian:12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build packages
+        run: |
+          apt-get update
+          apt-get install -y build-essential cmake pkg-config clang libgtk-4-dev libsqlite3-dev libcmocka-dev libasound2-dev
+      - name: Sanitizers
+        run: |
+          CC=clang cmake -S . -B build-clang -DSIM7600_SANITIZERS=ON -DSIM7600_COVERAGE=OFF
+          cmake --build build-clang
+          ctest --test-dir build-clang --output-on-failure

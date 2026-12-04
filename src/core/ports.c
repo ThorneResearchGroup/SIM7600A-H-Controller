@@ -1,0 +1,372 @@
+#include "sim7600/ports.h"
+
+#include "sim7600/str.h"
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int field_is(const char *text, const char *want) {
+    size_t n;
+    size_t i;
+    n = strlen(want);
+    for (i = 0; i < n; i++) {
+        char c = text[i];
+        if (c >= 'A' && c <= 'Z') {
+            c = (char)(c - 'A' + 'a');
+        }
+        if (c != want[i]) {
+            return 0;
+        }
+    }
+    return text[n] == '\0' || text[n] == '\n' || text[n] == '\r';
+}
+
+static int parse_iface(const char *text) {
+    char *end = NULL;
+    long value;
+    if (text[0] == '\0') {
+        return -1;
+    }
+    errno = 0;
+    value = strtol(text, &end, 16);
+    if (errno != 0) {
+        return -1;
+    }
+    if (end == text) {
+        return -1;
+    }
+    if (value < 0 || value > 255) {
+        return -1;
+    }
+    if (*end != '\0' && *end != '\n' && *end != '\r') {
+        return -1;
+    }
+    return (int)value;
+}
+
+static int join_path(char *out, size_t n, const char *a, const char *b, const char *c) {
+    size_t la;
+    size_t lb;
+    size_t lc;
+    size_t need;
+    la = strlen(a);
+    lb = strlen(b);
+    lc = c == NULL ? 0 : strlen(c);
+    need = la + 1 + lb + 1;
+    if (c != NULL) {
+        need += lc + 1;
+    }
+    if (need > n) {
+        return -1;
+    }
+    memcpy(out, a, la);
+    out[la] = '/';
+    memcpy(out + la + 1, b, lb);
+    if (c == NULL) {
+        out[la + 1 + lb] = '\0';
+        return 0;
+    }
+    out[la + 1 + lb] = '/';
+    memcpy(out + la + 1 + lb + 1, c, lc);
+    out[la + 1 + lb + 1 + lc] = '\0';
+    return 0;
+}
+
+static void add_node(port_scan *out, const char *dev, int iface, const char *usb) {
+    char path[SIM_PATH_MAX];
+    if (out->n >= PORT_SLOTS) {
+        return;
+    }
+    join_path(path, sizeof path, "/dev", dev, NULL);
+    sim_copy(out->nodes[out->n].path, SIM_PATH_MAX, path);
+    sim_copy(out->nodes[out->n].usb, sizeof out->nodes[out->n].usb, usb);
+    out->nodes[out->n].iface = iface;
+    out->n++;
+}
+
+static int read_text(const platform *io, const char *path, char *buf, size_t n) {
+    size_t got = 0;
+    if (io->read_file == NULL) {
+        return -1;
+    }
+    if (io->read_file(io->ctx, path, buf, n, &got) != 0) {
+        return -1;
+    }
+    if (got >= n) {
+        return -1;
+    }
+    buf[got] = '\0';
+    return 0;
+}
+
+static void take_tty_or_net(const platform *io, port_scan *out, const char *iface_path, int iface, const char *usb) {
+    char names[32][64];
+    char nested[32][64];
+    char child[SIM_PATH_MAX];
+    int count = 0;
+    int i;
+    if (io->list_dir(io->ctx, iface_path, names, 32, &count) != 0) {
+        return;
+    }
+    for (i = 0; i < count; i++) {
+        int subcount = 0;
+        int s;
+        if (sim_eq(names[i], "tty") || sim_eq(names[i], "net")) {
+            if (join_path(child, sizeof child, iface_path, names[i], NULL) != 0) {
+                continue;
+            }
+            if (io->list_dir(io->ctx, child, nested, 32, &subcount) != 0) {
+                continue;
+            }
+            for (s = 0; s < subcount; s++) {
+                if (sim_eq(names[i], "net")) {
+                    if (out->netdev[0] == '\0') {
+                        sim_copy(out->netdev, sizeof out->netdev, nested[s]);
+                    }
+                } else if (strncmp(nested[s], "tty", 3) == 0) {
+                    add_node(out, nested[s], iface, usb);
+                }
+            }
+        } else if (strncmp(names[i], "tty", 3) == 0) {
+            add_node(out, names[i], iface, usb);
+        }
+    }
+}
+
+sim_status ports_scan(const platform *io, const char *sysfs, port_scan *out) {
+    char devices[32][64];
+    int count = 0;
+    int i;
+    if (out == NULL) {
+        return SIM_ERR;
+    }
+    memset(out, 0, sizeof *out);
+    if (io == NULL || sysfs == NULL || sysfs[0] == '\0' || io->list_dir == NULL) {
+        return SIM_ERR;
+    }
+    if (io->list_dir(io->ctx, sysfs, devices, 32, &count) != 0) {
+        return SIM_ERR;
+    }
+    for (i = 0; i < count; i++) {
+        char vendor_path[SIM_PATH_MAX];
+        char product_path[SIM_PATH_MAX];
+        char dev_path[SIM_PATH_MAX];
+        char vendor[32];
+        char product[32];
+        char children[32][64];
+        int children_n = 0;
+        int c;
+        if (strchr(devices[i], ':') != NULL) {
+            continue;
+        }
+        if (join_path(vendor_path, sizeof vendor_path, sysfs, devices[i], "idVendor") != 0) {
+            continue;
+        }
+        if (join_path(product_path, sizeof product_path, sysfs, devices[i], "idProduct") != 0) {
+            continue;
+        }
+        if (read_text(io, vendor_path, vendor, sizeof vendor) != 0) {
+            continue;
+        }
+        if (read_text(io, product_path, product, sizeof product) != 0) {
+            continue;
+        }
+        if (!field_is(vendor, "1e0e") || !field_is(product, "9001")) {
+            continue;
+        }
+        if (out->usb[0] != '\0') {
+            continue;
+        }
+        sim_copy(out->usb, sizeof out->usb, devices[i]);
+        dev_path[0] = '\0';
+        join_path(dev_path, sizeof dev_path, sysfs, devices[i], NULL);
+        if (io->list_dir(io->ctx, dev_path, children, 32, &children_n) != 0) {
+            continue;
+        }
+        for (c = 0; c < children_n; c++) {
+            char iface_path[SIM_PATH_MAX];
+            char iface_file[SIM_PATH_MAX];
+            char iface_text[32];
+            int iface = -1;
+            if (strchr(children[c], ':') == NULL) {
+                continue;
+            }
+            if (join_path(iface_path, sizeof iface_path, dev_path, children[c], NULL) != 0) {
+                continue;
+            }
+            if (join_path(iface_file, sizeof iface_file, iface_path, "bInterfaceNumber", NULL) == 0 &&
+                read_text(io, iface_file, iface_text, sizeof iface_text) == 0) {
+                iface = parse_iface(iface_text);
+            }
+            take_tty_or_net(io, out, iface_path, iface, devices[i]);
+        }
+    }
+    return SIM_OK;
+}
+
+static void copy_slot(port_choice *out, char *dest, const port_probe *row) {
+    sim_copy(dest, SIM_PATH_MAX, row->path);
+    if (out->usb[0] == '\0') {
+        sim_copy(out->usb, sizeof out->usb, row->usb);
+    }
+}
+
+void ports_choose(const port_probe *rows, int n, port_choice *out) {
+    int at = -1;
+    int gnss = -1;
+    int leftovers[PORT_SLOTS];
+    int left_n = 0;
+    int pcm_i = -1;
+    int i;
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof *out);
+    if (rows == NULL || n <= 0) {
+        return;
+    }
+    for (i = 0; i < n && i < PORT_SLOTS; i++) {
+        if (rows[i].path[0] == '\0' || !rows[i].at_ok) {
+            continue;
+        }
+        if (at < 0) {
+            at = i;
+        }
+        if (rows[i].sim7600) {
+            at = i;
+            break;
+        }
+    }
+    for (i = 0; i < n && i < PORT_SLOTS; i++) {
+        if (rows[i].path[0] == '\0' || i == at || !rows[i].nmea) {
+            continue;
+        }
+        gnss = i;
+        break;
+    }
+    for (i = 0; i < n && i < PORT_SLOTS; i++) {
+        if (rows[i].path[0] == '\0' || i == at || i == gnss) {
+            continue;
+        }
+        leftovers[left_n++] = i;
+    }
+    for (i = 0; i < left_n; i++) {
+        if (rows[leftovers[i]].iface == 4) {
+            pcm_i = i;
+            break;
+        }
+    }
+    if (pcm_i < 0 && left_n > 0) {
+        pcm_i = 0;
+    }
+    if (at >= 0) {
+        copy_slot(out, out->at, &rows[at]);
+    }
+    if (gnss >= 0) {
+        copy_slot(out, out->gnss, &rows[gnss]);
+    }
+    if (pcm_i >= 0) {
+        copy_slot(out, out->pcm, &rows[leftovers[pcm_i]]);
+        for (i = 0; i < left_n; i++) {
+            if (i == pcm_i) {
+                continue;
+            }
+            copy_slot(out, out->diag, &rows[leftovers[i]]);
+            break;
+        }
+    }
+}
+
+static int saw_nmea(const char *text) {
+    if (sim_has(text, "$GP")) {
+        return 1;
+    }
+    if (sim_has(text, "$GN")) {
+        return 1;
+    }
+    if (sim_has(text, "$GL")) {
+        return 1;
+    }
+    if (sim_has(text, "$BD")) {
+        return 1;
+    }
+    return 0;
+}
+
+static sim_status write_all(const platform *io, int fd, const char *data) {
+    size_t len = strlen(data);
+    size_t off = 0;
+    while (off < len) {
+        int wrote = io->serial_write(io->ctx, fd, data + off, len - off);
+        if (wrote < 0 || (size_t)wrote > len - off) {
+            return SIM_ERR;
+        }
+        if (wrote == 0) {
+            return SIM_ERR;
+        }
+        off += (size_t)wrote;
+    }
+    return SIM_OK;
+}
+
+static int read_some(const platform *io, int fd, char *buf, size_t n) {
+    int got = io->serial_read(io->ctx, fd, buf, n - 1, 50);
+    if (got < 0 || (size_t)got >= n) {
+        return -1;
+    }
+    buf[got] = '\0';
+    return got;
+}
+
+sim_status ports_classify(const platform *io, const port_node *nodes, int n, int baud, port_choice *out) {
+    port_probe probes[PORT_SLOTS];
+    int limit;
+    int i;
+    if (out == NULL) {
+        return SIM_ERR;
+    }
+    memset(out, 0, sizeof *out);
+    if (io == NULL || baud <= 0) {
+        return SIM_ERR;
+    }
+    if (n < 0) {
+        return SIM_ERR;
+    }
+    if (n == 0 || nodes == NULL) {
+        return SIM_OK;
+    }
+    if (io->serial_open == NULL || io->serial_close == NULL || io->serial_read == NULL || io->serial_write == NULL) {
+        return SIM_ERR;
+    }
+    limit = n > PORT_SLOTS ? PORT_SLOTS : n;
+    memset(probes, 0, sizeof probes);
+    for (i = 0; i < limit; i++) {
+        char buf[128];
+        int fd = -1;
+        sim_copy(probes[i].path, sizeof probes[i].path, nodes[i].path);
+        sim_copy(probes[i].usb, sizeof probes[i].usb, nodes[i].usb);
+        probes[i].iface = nodes[i].iface;
+        if (nodes[i].path[0] == '\0') {
+            continue;
+        }
+        if (io->serial_open(io->ctx, nodes[i].path, baud, &fd) != 0 || fd < 0) {
+            continue;
+        }
+        if (read_some(io, fd, buf, sizeof buf) > 0 && saw_nmea(buf)) {
+            probes[i].nmea = 1;
+            io->serial_close(io->ctx, fd);
+            continue;
+        }
+        if (write_all(io, fd, "AT\r") == SIM_OK && read_some(io, fd, buf, sizeof buf) > 0 && sim_has(buf, "OK")) {
+            probes[i].at_ok = 1;
+            if (write_all(io, fd, "AT+CGMM\r") == SIM_OK && read_some(io, fd, buf, sizeof buf) > 0 &&
+                sim_has(buf, "SIM7600")) {
+                probes[i].sim7600 = 1;
+            }
+        }
+        io->serial_close(io->ctx, fd);
+    }
+    ports_choose(probes, limit, out);
+    return SIM_OK;
+}

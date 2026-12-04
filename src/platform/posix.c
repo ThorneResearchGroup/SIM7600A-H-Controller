@@ -1,0 +1,595 @@
+#define _GNU_SOURCE
+
+#include "sim7600/platform.h"
+
+#include "sim7600/str.h"
+#include "sim7600/types.h"
+
+#include <alsa/asoundlib.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+struct posix_state {
+    snd_pcm_t *play;
+    snd_pcm_t *cap;
+};
+
+static int64_t posix_mono(void *ctx) {
+    struct timespec ts;
+    (void)ctx;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)ts.tv_nsec / 1000000;
+}
+
+static void posix_iso(void *ctx, char *buf, size_t n) {
+    time_t now;
+    struct tm gm;
+    (void)ctx;
+    if (buf == NULL || n == 0) {
+        return;
+    }
+    now = time(NULL);
+    if (gmtime_r(&now, &gm) == NULL) {
+        buf[0] = '\0';
+        return;
+    }
+    if (strftime(buf, n, "%Y-%m-%dT%H:%M:%SZ", &gm) == 0) {
+        buf[0] = '\0';
+    }
+}
+
+static speed_t baud_speed(int baud) {
+    switch (baud) {
+    case 9600:
+        return B9600;
+    case 19200:
+        return B19200;
+    case 38400:
+        return B38400;
+    case 57600:
+        return B57600;
+    case 115200:
+        return B115200;
+    case 230400:
+        return B230400;
+    case 460800:
+        return B460800;
+    case 921600:
+        return B921600;
+    default:
+        return 0;
+    }
+}
+
+static int posix_serial_open(void *ctx, const char *path, int baud, int *fd_out) {
+    speed_t speed;
+    int fd;
+    struct termios tio;
+    (void)ctx;
+    if (path == NULL || path[0] == '\0' || fd_out == NULL) {
+        return -1;
+    }
+    speed = baud_speed(baud);
+    if (speed == 0) {
+        return -1;
+    }
+    fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    if (tcgetattr(fd, &tio) != 0) {
+        close(fd);
+        return -1;
+    }
+    cfmakeraw(&tio);
+    cfsetispeed(&tio, speed);
+    cfsetospeed(&tio, speed);
+    tio.c_cflag |= (tcflag_t)(CLOCAL | CREAD);
+    if (tcsetattr(fd, TCSANOW, &tio) != 0) {
+        close(fd);
+        return -1;
+    }
+    *fd_out = fd;
+    return 0;
+}
+
+static void posix_serial_close(void *ctx, int fd) {
+    (void)ctx;
+    if (fd >= 0) {
+        close(fd);
+    }
+}
+
+static int posix_serial_write(void *ctx, int fd, const void *data, size_t n) {
+    ssize_t wrote;
+    (void)ctx;
+    if (fd < 0 || (data == NULL && n > 0)) {
+        return -1;
+    }
+    if (n == 0) {
+        return 0;
+    }
+    wrote = write(fd, data, n);
+    if (wrote < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        return -1;
+    }
+    return (int)wrote;
+}
+
+static int posix_serial_read(void *ctx, int fd, void *data, size_t n, int timeout_ms) {
+    struct pollfd pfd;
+    int pr;
+    ssize_t got;
+    (void)ctx;
+    if (fd < 0 || data == NULL || n == 0) {
+        return -1;
+    }
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pr = poll(&pfd, 1, timeout_ms);
+    if (pr == 0) {
+        return 0;
+    }
+    if (pr < 0) {
+        if (errno == EINTR) {
+            return 0;
+        }
+        return -1;
+    }
+    got = read(fd, data, n);
+    if (got < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        return -1;
+    }
+    return (int)got;
+}
+
+static int posix_read_file(void *ctx, const char *path, char *buf, size_t n, size_t *out) {
+    int fd;
+    struct stat st;
+    ssize_t got;
+    (void)ctx;
+    if (path == NULL || buf == NULL || out == NULL || n < 2) {
+        return -1;
+    }
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return errno == ENOENT ? 1 : -1;
+    }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > (off_t)(n - 1)) {
+        close(fd);
+        return -1;
+    }
+    got = read(fd, buf, n - 1);
+    close(fd);
+    if (got < 0) {
+        return -1;
+    }
+    buf[got] = '\0';
+    *out = (size_t)got;
+    return 0;
+}
+
+static int write_all_fd(int fd, const void *data, size_t n) {
+    const char *bytes = data;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t wrote = write(fd, bytes + off, n - off);
+        if (wrote < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (wrote == 0) {
+            return -1;
+        }
+        off += (size_t)wrote;
+    }
+    return 0;
+}
+
+static int posix_write_file(void *ctx, const char *path, const void *data, size_t n, int mode) {
+    int fd;
+    (void)ctx;
+    if (path == NULL || (data == NULL && n > 0)) {
+        return -1;
+    }
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return -1;
+    }
+    if (fchmod(fd, (mode_t)mode) != 0 || write_all_fd(fd, data, n) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (close(fd) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int posix_append_file(void *ctx, const char *path, const void *data, size_t n, int mode) {
+    int fd;
+    (void)ctx;
+    if (path == NULL || (data == NULL && n > 0)) {
+        return -1;
+    }
+    fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return -1;
+    }
+    if (fchmod(fd, (mode_t)mode) != 0 || write_all_fd(fd, data, n) != 0) {
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    return 0;
+}
+
+static int ensure_dir(const char *path, int mode) {
+    struct stat st;
+    if (mkdir(path, (mode_t)mode) == 0) {
+        return 0;
+    }
+    if (errno != EEXIST) {
+        return -1;
+    }
+    if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return -1;
+    }
+    return 0;
+}
+
+static int posix_mkdirs(void *ctx, const char *path, int mode) {
+    char tmp[SIM_PATH_MAX];
+    size_t i;
+    size_t len;
+    (void)ctx;
+    if (path == NULL || path[0] == '\0') {
+        return -1;
+    }
+    len = strlen(path);
+    if (len >= sizeof tmp) {
+        return -1;
+    }
+    memcpy(tmp, path, len + 1);
+    for (i = 1; tmp[i] != '\0'; i++) {
+        if (tmp[i] != '/') {
+            continue;
+        }
+        tmp[i] = '\0';
+        if (tmp[0] != '\0' && ensure_dir(tmp, mode) != 0) {
+            return -1;
+        }
+        tmp[i] = '/';
+    }
+    return ensure_dir(tmp, mode);
+}
+
+static int posix_rename(void *ctx, const char *from, const char *to) {
+    (void)ctx;
+    if (from == NULL || to == NULL) {
+        return -1;
+    }
+    return rename(from, to) == 0 ? 0 : -1;
+}
+
+static int posix_file_size(void *ctx, const char *path, int64_t *out) {
+    struct stat st;
+    (void)ctx;
+    if (path == NULL || out == NULL) {
+        return -1;
+    }
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return -1;
+    }
+    *out = (int64_t)st.st_size;
+    return 0;
+}
+
+static int posix_list_dir(void *ctx, const char *path, char names[][64], int max, int *count) {
+    DIR *dir;
+    struct dirent *ent;
+    (void)ctx;
+    if (path == NULL || names == NULL || count == NULL || max <= 0) {
+        return -1;
+    }
+    *count = 0;
+    dir = opendir(path);
+    if (dir == NULL) {
+        return -1;
+    }
+    while ((ent = readdir(dir)) != NULL) {
+        size_t n;
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        n = strlen(ent->d_name);
+        if (n == 0 || n >= 64) {
+            continue;
+        }
+        if (*count >= max) {
+            break;
+        }
+        memcpy(names[*count], ent->d_name, n + 1);
+        (*count)++;
+    }
+    closedir(dir);
+    return 0;
+}
+
+static int executable(const char *path) {
+    return path != NULL && path[0] != '\0' && access(path, X_OK) == 0;
+}
+
+static int find_exec(const char *name, char *out, size_t n) {
+    const char *path;
+    if (name == NULL || name[0] == '\0' || out == NULL) {
+        return -1;
+    }
+    if (strchr(name, '/') != NULL) {
+        if (!executable(name)) {
+            return -1;
+        }
+        sim_copy(out, n, name);
+        return out[0] != '\0' ? 0 : -1;
+    }
+    path = getenv("PATH");
+    if (path == NULL || path[0] == '\0') {
+        path = "/usr/bin:/bin";
+    }
+    while (*path != '\0') {
+        const char *colon = strchr(path, ':');
+        size_t len = colon != NULL ? (size_t)(colon - path) : strlen(path);
+        const char *dir = path;
+        size_t dir_len = len;
+        if (len == 0) {
+            dir = ".";
+            dir_len = 1;
+        }
+        if (dir_len + 1 + strlen(name) + 1 < n) {
+            memcpy(out, dir, dir_len);
+            out[dir_len] = '/';
+            memcpy(out + dir_len + 1, name, strlen(name) + 1);
+            if (executable(out)) {
+                return 0;
+            }
+        }
+        if (colon == NULL) {
+            break;
+        }
+        path = colon + 1;
+    }
+    return -1;
+}
+
+static int posix_spawn(void *ctx, char *const argv[], int *pid, int *out_fd) {
+    char full[SIM_PATH_MAX];
+    int pipes[2];
+    pid_t child;
+    (void)ctx;
+    if (argv == NULL || argv[0] == NULL || pid == NULL || out_fd == NULL) {
+        return -1;
+    }
+    if (find_exec(argv[0], full, sizeof full) != 0) {
+        return -1;
+    }
+    if (pipe2(pipes, O_CLOEXEC) != 0) {
+        return -1;
+    }
+    child = fork();
+    if (child < 0) {
+        close(pipes[0]);
+        close(pipes[1]);
+        return -1;
+    }
+    if (child == 0) {
+        dup2(pipes[1], STDOUT_FILENO);
+        close(pipes[0]);
+        close(pipes[1]);
+        execv(full, argv);
+        _exit(127);
+    }
+    close(pipes[1]);
+    *pid = (int)child;
+    *out_fd = pipes[0];
+    return 0;
+}
+
+static int posix_read_fd(void *ctx, int fd, char *buf, size_t n) {
+    struct pollfd pfd;
+    int pr;
+    ssize_t got;
+    (void)ctx;
+    if (fd < 0 || buf == NULL || n == 0) {
+        return -1;
+    }
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pr = poll(&pfd, 1, 4000);
+    if (pr <= 0) {
+        return 0;
+    }
+    got = read(fd, buf, n);
+    if (got < 0) {
+        if (errno == EINTR || errno == EAGAIN) {
+            return 0;
+        }
+        return -1;
+    }
+    return (int)got;
+}
+
+static int posix_signal(void *ctx, int pid, int sig) {
+    (void)ctx;
+    if (pid <= 0) {
+        return -1;
+    }
+    return kill(pid, sig) == 0 ? 0 : -1;
+}
+
+static int posix_wait(void *ctx, int pid, int timeout_ms, int *status) {
+    int64_t start;
+    int local = 0;
+    (void)ctx;
+    if (pid <= 0) {
+        return -1;
+    }
+    if (status == NULL) {
+        status = &local;
+    }
+    start = posix_mono(NULL);
+    for (;;) {
+        int rc = waitpid(pid, status, WNOHANG);
+        if (rc == pid) {
+            if (WIFEXITED(*status)) {
+                *status = WEXITSTATUS(*status);
+            } else {
+                *status = 1;
+            }
+            return 0;
+        }
+        if (rc < 0 && errno != EINTR) {
+            return -1;
+        }
+        if (posix_mono(NULL) - start >= timeout_ms) {
+            return -1;
+        }
+        usleep(10000);
+    }
+}
+
+static void posix_close_fd(void *ctx, int fd) {
+    (void)ctx;
+    if (fd >= 0) {
+        close(fd);
+    }
+}
+
+static void pcm_shutdown(posix_state *st) {
+    if (st == NULL) {
+        return;
+    }
+    if (st->play != NULL) {
+        snd_pcm_close(st->play);
+        st->play = NULL;
+    }
+    if (st->cap != NULL) {
+        snd_pcm_close(st->cap);
+        st->cap = NULL;
+    }
+}
+
+static int posix_pcm_open(void *ctx, const char *device) {
+    posix_state *st = ctx;
+    const char *name = (device != NULL && device[0] != '\0') ? device : "default";
+    if (st == NULL) {
+        return -1;
+    }
+    pcm_shutdown(st);
+    if (snd_pcm_open(&st->play, name, SND_PCM_STREAM_PLAYBACK, 0) < 0) {
+        st->play = NULL;
+        return -1;
+    }
+    if (snd_pcm_open(&st->cap, name, SND_PCM_STREAM_CAPTURE, 0) < 0) {
+        pcm_shutdown(st);
+        return -1;
+    }
+    if (snd_pcm_set_params(st->play, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, 8000, 1, 20000) < 0 ||
+        snd_pcm_set_params(st->cap, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, 8000, 1, 20000) < 0) {
+        pcm_shutdown(st);
+        return -1;
+    }
+    return 0;
+}
+
+static int posix_pcm_write(void *ctx, const void *data, size_t n) {
+    posix_state *st = ctx;
+    snd_pcm_sframes_t frames;
+    if (st == NULL || st->play == NULL || data == NULL || n < 2) {
+        return -1;
+    }
+    frames = snd_pcm_writei(st->play, data, n / 2);
+    if (frames < 0) {
+        return -1;
+    }
+    return (int)(frames * 2);
+}
+
+static int posix_pcm_read(void *ctx, void *data, size_t n) {
+    posix_state *st = ctx;
+    snd_pcm_sframes_t frames;
+    if (st == NULL || st->cap == NULL || data == NULL || n < 2) {
+        return -1;
+    }
+    frames = snd_pcm_readi(st->cap, data, n / 2);
+    if (frames < 0) {
+        return -1;
+    }
+    return (int)(frames * 2);
+}
+
+static void posix_pcm_close(void *ctx) {
+    pcm_shutdown(ctx);
+}
+
+void platform_posix_init(platform *out, posix_state *state) {
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof *out);
+    out->ctx = state;
+    out->mono_ms = posix_mono;
+    out->iso_utc = posix_iso;
+    out->serial_open = posix_serial_open;
+    out->serial_close = posix_serial_close;
+    out->serial_write = posix_serial_write;
+    out->serial_read = posix_serial_read;
+    out->read_file = posix_read_file;
+    out->write_file = posix_write_file;
+    out->append_file = posix_append_file;
+    out->mkdirs = posix_mkdirs;
+    out->rename_path = posix_rename;
+    out->file_size = posix_file_size;
+    out->list_dir = posix_list_dir;
+    out->spawn = posix_spawn;
+    out->read_fd = posix_read_fd;
+    out->signal_pid = posix_signal;
+    out->wait_pid = posix_wait;
+    out->close_fd = posix_close_fd;
+    out->pcm_open = posix_pcm_open;
+    out->pcm_write = posix_pcm_write;
+    out->pcm_read = posix_pcm_read;
+    out->pcm_close = posix_pcm_close;
+}
+
+posix_state *posix_state_new(void) {
+    return calloc(1, sizeof(posix_state));
+}
+
+void posix_state_free(posix_state *state) {
+    if (state == NULL) {
+        return;
+    }
+    pcm_shutdown(state);
+    free(state);
+}

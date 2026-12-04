@@ -1,0 +1,1301 @@
+#include "sim7600/modem.h"
+
+#include "sim7600/str.h"
+#include "sim7600/text.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+static const char *after_colon(const char *line) {
+    const char *p;
+    if (line == NULL) {
+        return NULL;
+    }
+    p = strchr(line, ':');
+    if (p == NULL) {
+        return NULL;
+    }
+    p++;
+    while (*p == ' ') {
+        p++;
+    }
+    return p;
+}
+
+static int next_field(const char **cursor, char *out, size_t n) {
+    const char *s;
+    size_t o = 0;
+    int quoted = 0;
+    if (cursor == NULL || *cursor == NULL || out == NULL || n == 0) {
+        return 0;
+    }
+    s = *cursor;
+    if (*s == '\0') {
+        out[0] = '\0';
+        return 0;
+    }
+    if (*s == '"') {
+        quoted = 1;
+        s++;
+    }
+    while (*s != '\0') {
+        if (quoted && *s == '"') {
+            break;
+        }
+        if (!quoted && *s == ',') {
+            break;
+        }
+        if (o + 1 < n) {
+            out[o++] = *s;
+        }
+        s++;
+    }
+    out[o] = '\0';
+    if (quoted && *s == '"') {
+        s++;
+    }
+    if (*s == ',') {
+        s++;
+    }
+    *cursor = s;
+    return 1;
+}
+
+static int quoted_copy(const char *in, char *out, size_t n) {
+    char q[SIM_CMD_LEN];
+    if (at_quote(in == NULL ? "" : in, q, sizeof q) != SIM_OK) {
+        return -1;
+    }
+    if (strlen(q) >= n) {
+        return -1;
+    }
+    sim_copy(out, n, q);
+    return 0;
+}
+
+void caps_init(modem_caps *caps) {
+    if (caps == NULL) {
+        return;
+    }
+    memset(caps, 0, sizeof *caps);
+    caps->links = MODEM_LINKS_DEFAULT;
+}
+
+void caps_apply(modem_caps *caps, const char *command, int ok) {
+    if (caps == NULL || command == NULL || !ok) {
+        return;
+    }
+    if (sim_has(command, "CGPS")) {
+        caps->gps = 1;
+    }
+    if (sim_has(command, "HTTP")) {
+        caps->http = 1;
+    }
+    if (sim_has(command, "CFTP") || sim_has(command, "FTP")) {
+        caps->ftp = 1;
+    }
+    if (sim_has(command, "SMTP") || sim_has(command, "POP3")) {
+        caps->mail = 1;
+    }
+    if (sim_has(command, "QCRMCALL")) {
+        caps->data = 1;
+    }
+    if (sim_has(command, "CIP")) {
+        caps->socket = 1;
+    }
+}
+
+sim_status pin_command(const char *pin, char *out, size_t n) {
+    char q[32];
+    if (pin == NULL || out == NULL) {
+        return SIM_ERR;
+    }
+    if (strlen(pin) < 4 || strlen(pin) > 8) {
+        return SIM_DENIED;
+    }
+    if (at_number(pin, q, sizeof q) != SIM_OK && pin[0] != '\0') {
+        size_t i;
+        for (i = 0; pin[i] != '\0'; i++) {
+            if (pin[i] < '0' || pin[i] > '9') {
+                return SIM_DENIED;
+            }
+        }
+    }
+    {
+        size_t i;
+        for (i = 0; pin[i] != '\0'; i++) {
+            if (pin[i] < '0' || pin[i] > '9') {
+                return SIM_DENIED;
+            }
+        }
+    }
+    if (quoted_copy(pin, q, sizeof q) != 0) {
+        return SIM_DENIED;
+    }
+    sim_fmt(out, n, "AT+CPIN=%s", q);
+    return SIM_OK;
+}
+
+sim_status puk_command(const char *puk, const char *next_pin, char *out, size_t n) {
+    char qp[32];
+    char qn[32];
+    size_t i;
+    if (puk == NULL || next_pin == NULL || out == NULL) {
+        return SIM_ERR;
+    }
+    if (strlen(puk) != 8 || strlen(next_pin) < 4 || strlen(next_pin) > 8) {
+        return SIM_DENIED;
+    }
+    for (i = 0; puk[i] != '\0'; i++) {
+        if (puk[i] < '0' || puk[i] > '9') {
+            return SIM_DENIED;
+        }
+    }
+    for (i = 0; next_pin[i] != '\0'; i++) {
+        if (next_pin[i] < '0' || next_pin[i] > '9') {
+            return SIM_DENIED;
+        }
+    }
+    if (quoted_copy(puk, qp, sizeof qp) != 0 || quoted_copy(next_pin, qn, sizeof qn) != 0) {
+        return SIM_DENIED;
+    }
+    sim_fmt(out, n, "AT+CPIN=%s,%s", qp, qn);
+    return SIM_OK;
+}
+
+int pin_kind(const char *line) {
+    if (line == NULL) {
+        return SIM_ERR;
+    }
+    if (sim_has(line, "READY")) {
+        return SIM_OK;
+    }
+    if (sim_has(line, "SIM PUK")) {
+        return SIM_PUK;
+    }
+    if (sim_has(line, "SIM PIN")) {
+        return SIM_PIN;
+    }
+    return SIM_ERR;
+}
+
+sim_status pin_attempts(const char *line, int *pin_left, int *puk_left) {
+    const char *p;
+    char a[16];
+    char b[16];
+    char *end = NULL;
+    long first;
+    long second;
+    if (line == NULL || pin_left == NULL || puk_left == NULL) {
+        return SIM_ERR;
+    }
+    p = after_colon(line);
+    if (p == NULL) {
+        return SIM_ERR;
+    }
+    if (!next_field(&p, a, sizeof a) || !next_field(&p, b, sizeof b)) {
+        return SIM_ERR;
+    }
+    first = strtol(a, &end, 10);
+    if (end == a || *end != '\0' || first < 0 || first > 10) {
+        return SIM_ERR;
+    }
+    end = NULL;
+    second = strtol(b, &end, 10);
+    if (end == b || *end != '\0' || second < 0 || second > 10) {
+        return SIM_ERR;
+    }
+    *pin_left = (int)first;
+    *puk_left = (int)second;
+    return SIM_OK;
+}
+
+sim_status dial_command(const char *number, char *out, size_t n) {
+    char norm[SIM_NUM_MAX];
+    if (at_number(number, norm, sizeof norm) != SIM_OK) {
+        return SIM_DENIED;
+    }
+    sim_fmt(out, n, "ATD%s;", norm);
+    return SIM_OK;
+}
+
+sim_status answer_command(char *out, size_t n) {
+    if (out == NULL || n < 4) {
+        return SIM_ERR;
+    }
+    sim_copy(out, n, "ATA");
+    return SIM_OK;
+}
+
+sim_status hangup_command(char *out, size_t n) {
+    if (out == NULL || n < 8) {
+        return SIM_ERR;
+    }
+    sim_copy(out, n, "AT+CHUP");
+    return SIM_OK;
+}
+
+int call_is_ring(const char *line) {
+    if (line == NULL) {
+        return 0;
+    }
+    if (sim_eq(line, "RING")) {
+        return 1;
+    }
+    if (sim_has(line, "+CRING:")) {
+        return 1;
+    }
+    return 0;
+}
+
+sim_status call_clip(const char *line, char *number, size_t n) {
+    const char *p;
+    char field[SIM_NUM_MAX];
+    if (!sim_has(line, "+CLIP:")) {
+        return SIM_ERR;
+    }
+    p = after_colon(line);
+    if (p == NULL || !next_field(&p, field, sizeof field)) {
+        return SIM_ERR;
+    }
+    return number_normalize(field, number, n);
+}
+
+int call_result(const char *line, char *result, size_t n) {
+    const char *name = NULL;
+    if (line == NULL || result == NULL) {
+        return 0;
+    }
+    if (sim_eq(line, "BUSY")) {
+        name = "busy";
+    } else if (sim_eq(line, "NO ANSWER")) {
+        name = "no-answer";
+    } else if (sim_eq(line, "NO CARRIER")) {
+        name = "ended";
+    } else if (sim_eq(line, "NO DIALTONE")) {
+        name = "failed";
+    }
+    if (name == NULL) {
+        return 0;
+    }
+    sim_copy(result, n, name);
+    return 1;
+}
+
+sim_status pb_select_command(const char *memory, char *out, size_t n) {
+    if (!sim_eq(memory, "SM") && !sim_eq(memory, "ME")) {
+        return SIM_DENIED;
+    }
+    sim_fmt(out, n, "AT+CPBS=\"%s\"", memory);
+    return SIM_OK;
+}
+
+sim_status pb_read_command(char *out, size_t n) {
+    if (out == NULL || n < 14) {
+        return SIM_ERR;
+    }
+    sim_copy(out, n, "AT+CPBR=1,250");
+    return SIM_OK;
+}
+
+sim_status pb_write_command(int index, const char *number, const char *name, int *truncated, char *out, size_t n) {
+    char norm[SIM_NUM_MAX];
+    char shown[MODEM_NAME_MODEM + 1];
+    char qn[SIM_NAME_MAX * 2];
+    int type;
+    if (truncated != NULL) {
+        *truncated = 0;
+    }
+    if (at_number(number, norm, sizeof norm) != SIM_OK || name == NULL || out == NULL) {
+        return SIM_DENIED;
+    }
+    sim_copy(shown, sizeof shown, name);
+    if (strlen(name) > MODEM_NAME_MODEM) {
+        shown[MODEM_NAME_MODEM] = '\0';
+        if (truncated != NULL) {
+            *truncated = 1;
+        }
+    }
+    if (quoted_copy(shown, qn, sizeof qn) != 0) {
+        return SIM_DENIED;
+    }
+    type = norm[0] == '+' ? 145 : 129;
+    if (index > 0) {
+        sim_fmt(out, n, "AT+CPBW=%d,\"%s\",%d,%s", index, norm, type, qn);
+    } else {
+        sim_fmt(out, n, "AT+CPBW=,\"%s\",%d,%s", norm, type, qn);
+    }
+    return SIM_OK;
+}
+
+sim_status pb_delete_command(int index, char *out, size_t n) {
+    if (index <= 0 || out == NULL) {
+        return SIM_ERR;
+    }
+    sim_fmt(out, n, "AT+CPBW=%d", index);
+    return SIM_OK;
+}
+
+sim_status pb_parse(const char *line, int *index, char *number, size_t number_n, char *name, size_t name_n) {
+    const char *p;
+    char idx[16];
+    char raw[SIM_NUM_MAX];
+    char type[8];
+    char who[SIM_NAME_MAX];
+    char *end = NULL;
+    long value;
+    if (!sim_has(line, "+CPBR:")) {
+        return SIM_ERR;
+    }
+    p = after_colon(line);
+    if (p == NULL) {
+        return SIM_ERR;
+    }
+    if (!next_field(&p, idx, sizeof idx) || !next_field(&p, raw, sizeof raw) || !next_field(&p, type, sizeof type) ||
+        !next_field(&p, who, sizeof who)) {
+        return SIM_ERR;
+    }
+    value = strtol(idx, &end, 10);
+    if (end == idx || *end != '\0' || value <= 0 || value > 500) {
+        return SIM_ERR;
+    }
+    if (number_normalize(raw, number, number_n) != SIM_OK) {
+        return SIM_ERR;
+    }
+    sim_copy(name, name_n, who);
+    *index = (int)value;
+    (void)type;
+    return SIM_OK;
+}
+
+int notify_should(int related_focused) {
+    if (related_focused) {
+        return 0;
+    }
+    return 1;
+}
+
+sim_status audio_plan(int use_pi, int have_pcm, int volume, cmd_list *out, char *note, size_t note_n) {
+    char level[32];
+    if (out == NULL) {
+        return SIM_ERR;
+    }
+    cmd_list_init(out);
+    if (note != NULL && note_n > 0) {
+        note[0] = '\0';
+    }
+    if (volume < 0 || volume > 5) {
+        return SIM_DENIED;
+    }
+    if (use_pi && !have_pcm) {
+        if (note != NULL) {
+            sim_copy(note, note_n, "PCM node is missing; leaving the headset jack");
+        }
+        use_pi = 0;
+    }
+    if (use_pi) {
+        if (cmd_add(out, "AT+CPCMREG=1") != SIM_OK) {
+            return SIM_ERR;
+        }
+    } else if (cmd_add(out, "AT+CSDVC=1") != SIM_OK) {
+        return SIM_ERR;
+    }
+    sim_fmt(level, sizeof level, "AT+CLVL=%d", volume);
+    return cmd_add(out, level);
+}
+
+sim_status data_up_plan(const app_config *cfg, int internal, cmd_list *out) {
+    char qapn[160];
+    char quser[160];
+    char qpass[160];
+    char line[SIM_CMD_LEN];
+    if (cfg == NULL || out == NULL) {
+        return SIM_ERR;
+    }
+    cmd_list_init(out);
+    if (quoted_copy(cfg->apn, qapn, sizeof qapn) != 0) {
+        return SIM_DENIED;
+    }
+    sim_fmt(line, sizeof line, "AT+CGDCONT=1,\"IPV4V6\",%s", qapn);
+    if (cmd_add(out, line) != SIM_OK) {
+        return SIM_ERR;
+    }
+    if (cfg->apn_auth != 0) {
+        if (quoted_copy(cfg->apn_user, quser, sizeof quser) != 0 || quoted_copy(cfg->apn_password, qpass, sizeof qpass) != 0) {
+            return SIM_DENIED;
+        }
+        sim_fmt(line, sizeof line, "AT+CGAUTH=1,%d,%s,%s", cfg->apn_auth, quser, qpass);
+        if (cmd_add(out, line) != SIM_OK) {
+            return SIM_ERR;
+        }
+    }
+    if (internal) {
+        if (cmd_add(out, "AT+NETOPEN") != SIM_OK) {
+            return SIM_ERR;
+        }
+        return cmd_add(out, "AT+CGPADDR=1");
+    }
+    return cmd_add(out, "AT$QCRMCALL=1,1");
+}
+
+sim_status data_down_plan(int internal, cmd_list *out) {
+    if (out == NULL) {
+        return SIM_ERR;
+    }
+    cmd_list_init(out);
+    if (internal) {
+        return cmd_add(out, "AT+NETCLOSE");
+    }
+    return cmd_add(out, "AT$QCRMCALL=0,1");
+}
+
+static int push_arg(host_argv *argv, const char *text) {
+    if (argv->argc >= 16 || text == NULL) {
+        return -1;
+    }
+    sim_copy(argv->arg[argv->argc], sizeof argv->arg[argv->argc], text);
+    argv->argc++;
+    return 0;
+}
+
+sim_status data_host_plan(const char *iface, int route, host_plan *out) {
+    char metric[16];
+    if (iface == NULL || iface[0] == '\0' || out == NULL) {
+        return SIM_ERR;
+    }
+    if (route < 0 || route > 2) {
+        return SIM_DENIED;
+    }
+    memset(out, 0, sizeof *out);
+    out->metric = route == 1 ? 50 : 700;
+    out->never_default = route == 2;
+    if (push_arg(&out->step[0], "nmcli") || push_arg(&out->step[0], "connection") || push_arg(&out->step[0], "delete") ||
+        push_arg(&out->step[0], "sim7600-lte")) {
+        return SIM_ERR;
+    }
+    if (push_arg(&out->step[1], "nmcli") || push_arg(&out->step[1], "connection") || push_arg(&out->step[1], "add") ||
+        push_arg(&out->step[1], "type") || push_arg(&out->step[1], "ethernet") || push_arg(&out->step[1], "ifname") ||
+        push_arg(&out->step[1], iface) || push_arg(&out->step[1], "con-name") || push_arg(&out->step[1], "sim7600-lte") ||
+        push_arg(&out->step[1], "ipv4.method") || push_arg(&out->step[1], "auto") || push_arg(&out->step[1], "ipv6.method") ||
+        push_arg(&out->step[1], "auto")) {
+        return SIM_ERR;
+    }
+    sim_fmt(metric, sizeof metric, "%d", out->metric);
+    if (out->never_default) {
+        if (push_arg(&out->step[2], "nmcli") || push_arg(&out->step[2], "connection") || push_arg(&out->step[2], "modify") ||
+            push_arg(&out->step[2], "sim7600-lte") || push_arg(&out->step[2], "ipv4.never-default") ||
+            push_arg(&out->step[2], "yes") || push_arg(&out->step[2], "ipv6.never-default") || push_arg(&out->step[2], "yes")) {
+            return SIM_ERR;
+        }
+    } else if (push_arg(&out->step[2], "nmcli") || push_arg(&out->step[2], "connection") || push_arg(&out->step[2], "modify") ||
+               push_arg(&out->step[2], "sim7600-lte") || push_arg(&out->step[2], "ipv4.route-metric") ||
+               push_arg(&out->step[2], metric) || push_arg(&out->step[2], "ipv6.route-metric") ||
+               push_arg(&out->step[2], metric)) {
+        return SIM_ERR;
+    }
+    if (push_arg(&out->step[3], "nmcli") || push_arg(&out->step[3], "connection") || push_arg(&out->step[3], "up") ||
+        push_arg(&out->step[3], "sim7600-lte")) {
+        return SIM_ERR;
+    }
+    out->n = 4;
+    return SIM_OK;
+}
+
+sim_status data_dhcp_plan(const char *iface, int which, host_argv *out) {
+    if (iface == NULL || iface[0] == '\0' || out == NULL) {
+        return SIM_ERR;
+    }
+    memset(out, 0, sizeof *out);
+    if (which == 0) {
+        if (push_arg(out, "dhcpcd") || push_arg(out, iface)) {
+            return SIM_ERR;
+        }
+        return SIM_OK;
+    }
+    if (which == 1) {
+        if (push_arg(out, "udhcpc") || push_arg(out, "-i") || push_arg(out, iface) || push_arg(out, "-q")) {
+            return SIM_ERR;
+        }
+        return SIM_OK;
+    }
+    return SIM_DENIED;
+}
+
+int data_registered(int stat) {
+    if (stat == 1 || stat == 5) {
+        return 1;
+    }
+    return 0;
+}
+
+const char *data_ipv6_note(void) {
+    return "IPv6 was not configured";
+}
+
+sim_status gps_power_command(int on, char *out, size_t n) {
+    if (out == NULL) {
+        return SIM_ERR;
+    }
+    if (on) {
+        sim_copy(out, n, "AT+CGPS=1");
+        return SIM_OK;
+    }
+    sim_copy(out, n, "AT+CGPS=0");
+    return SIM_OK;
+}
+
+sim_status gps_query_command(char *out, size_t n) {
+    if (out == NULL) {
+        return SIM_ERR;
+    }
+    sim_copy(out, n, "AT+CGPSINFO");
+    return SIM_OK;
+}
+
+static double nmea_degrees(const char *field, int deg_digits) {
+    double value;
+    double deg;
+    double minutes;
+    if (field == NULL || field[0] == '\0' || deg_digits < 2) {
+        return 0;
+    }
+    value = strtod(field, NULL);
+    deg = (double)((int)(value / 100.0));
+    minutes = value - deg * 100.0;
+    (void)deg_digits;
+    return deg + minutes / 60.0;
+}
+
+static void apply_hemi(double *value, const char *hemi, char neg) {
+    if (value == NULL || hemi == NULL) {
+        return;
+    }
+    if (hemi[0] == neg) {
+        *value = -*value;
+    }
+}
+
+sim_status gps_parse_info(const char *line, gps_fix *out) {
+    const char *p;
+    char lat[32];
+    char ns[8];
+    char lon[32];
+    char ew[8];
+    char date[16];
+    char tim[24];
+    char alt[24];
+    char speed[24];
+    char course[24];
+    if (out == NULL || !sim_has(line, "+CGPSINFO:")) {
+        return SIM_ERR;
+    }
+    memset(out, 0, sizeof *out);
+    p = after_colon(line);
+    if (p == NULL) {
+        return SIM_ERR;
+    }
+    next_field(&p, lat, sizeof lat);
+    next_field(&p, ns, sizeof ns);
+    next_field(&p, lon, sizeof lon);
+    next_field(&p, ew, sizeof ew);
+    next_field(&p, date, sizeof date);
+    next_field(&p, tim, sizeof tim);
+    next_field(&p, alt, sizeof alt);
+    next_field(&p, speed, sizeof speed);
+    next_field(&p, course, sizeof course);
+    if (lat[0] == '\0' || lon[0] == '\0') {
+        return SIM_OK;
+    }
+    out->valid = 1;
+    out->fix = 1;
+    out->lat = nmea_degrees(lat, 2);
+    out->lon = nmea_degrees(lon, 3);
+    apply_hemi(&out->lat, ns, 'S');
+    apply_hemi(&out->lon, ew, 'W');
+    out->alt = strtod(alt, NULL);
+    out->speed = strtod(speed, NULL);
+    out->course = strtod(course, NULL);
+    sim_fmt(out->utc, sizeof out->utc, "%s %s", date, tim);
+    return SIM_OK;
+}
+
+static int nmea_checksum(const char *sentence) {
+    const char *star;
+    const char *p;
+    unsigned got = 0;
+    unsigned calc = 0;
+    char *end = NULL;
+    if (sentence == NULL || sentence[0] != '$') {
+        return 0;
+    }
+    star = strchr(sentence, '*');
+    if (star == NULL || star[1] == '\0') {
+        return 0;
+    }
+    for (p = sentence + 1; p < star; p++) {
+        calc ^= (unsigned char)*p;
+    }
+    got = (unsigned)strtoul(star + 1, &end, 16);
+    if (end == star + 1) {
+        return 0;
+    }
+    return calc == got;
+}
+
+sim_status nmea_parse(const char *sentence, gps_fix *out) {
+    char body[128];
+    char lat[32];
+    char ns[8];
+    char lon[32];
+    char ew[8];
+    char fix[8];
+    char sats[8];
+    char alt[24];
+    char speed[24];
+    char course[24];
+    char tim[24];
+    char date[16];
+    const char *p;
+    int gga;
+    if (out == NULL || sentence == NULL) {
+        return SIM_ERR;
+    }
+    memset(out, 0, sizeof *out);
+    if (!nmea_checksum(sentence)) {
+        return SIM_ERR;
+    }
+    gga = sim_has(sentence, "GGA,");
+    if (!gga && !sim_has(sentence, "RMC,")) {
+        return SIM_UNSUPPORTED;
+    }
+    sim_copy(body, sizeof body, sentence + 1);
+    p = strchr(body, '*');
+    if (p != NULL) {
+        body[p - body] = '\0';
+    }
+    p = body;
+    next_field(&p, tim, sizeof tim);
+    if (gga) {
+        next_field(&p, tim, sizeof tim);
+        next_field(&p, lat, sizeof lat);
+        next_field(&p, ns, sizeof ns);
+        next_field(&p, lon, sizeof lon);
+        next_field(&p, ew, sizeof ew);
+        next_field(&p, fix, sizeof fix);
+        next_field(&p, sats, sizeof sats);
+        next_field(&p, alt, sizeof alt);
+        next_field(&p, alt, sizeof alt);
+        out->fix = (int)strtol(fix, NULL, 10);
+        out->sats = (int)strtol(sats, NULL, 10);
+        out->alt = strtod(alt, NULL);
+        out->valid = out->fix > 0;
+    } else {
+        char status[8];
+        next_field(&p, tim, sizeof tim);
+        next_field(&p, status, sizeof status);
+        next_field(&p, lat, sizeof lat);
+        next_field(&p, ns, sizeof ns);
+        next_field(&p, lon, sizeof lon);
+        next_field(&p, ew, sizeof ew);
+        next_field(&p, speed, sizeof speed);
+        next_field(&p, course, sizeof course);
+        next_field(&p, date, sizeof date);
+        out->valid = status[0] == 'A';
+        out->fix = out->valid;
+        out->speed = strtod(speed, NULL);
+        out->course = strtod(course, NULL);
+        sim_fmt(out->utc, sizeof out->utc, "%s %s", date, tim);
+    }
+    if (lat[0] == '\0') {
+        out->valid = 0;
+        return SIM_OK;
+    }
+    out->lat = nmea_degrees(lat, 2);
+    out->lon = nmea_degrees(lon, 3);
+    apply_hemi(&out->lat, ns, 'S');
+    apply_hemi(&out->lon, ew, 'W');
+    if (gga) {
+        sim_copy(out->utc, sizeof out->utc, tim);
+    }
+    return SIM_OK;
+}
+
+sim_status ussd_command(const char *text, char *out, size_t n) {
+    char cleaned[64];
+    char q[96];
+    if (ussd_text(text, cleaned, sizeof cleaned) != SIM_OK) {
+        return SIM_DENIED;
+    }
+    if (quoted_copy(cleaned, q, sizeof q) != 0) {
+        return SIM_DENIED;
+    }
+    sim_fmt(out, n, "AT+CUSD=1,%s,15", q);
+    return SIM_OK;
+}
+
+sim_status ussd_cancel_command(char *out, size_t n) {
+    if (out == NULL) {
+        return SIM_ERR;
+    }
+    sim_copy(out, n, "AT+CUSD=2");
+    return SIM_OK;
+}
+
+sim_status ussd_parse(const char *line, char *text, size_t n, int *status) {
+    const char *p;
+    char st[8];
+    char payload[512];
+    char dcs[8];
+    char *end = NULL;
+    long code;
+    long alphabet;
+    if (text == NULL || n == 0 || !sim_has(line, "+CUSD:")) {
+        return SIM_ERR;
+    }
+    p = after_colon(line);
+    if (p == NULL || !next_field(&p, st, sizeof st)) {
+        return SIM_ERR;
+    }
+    code = strtol(st, &end, 10);
+    if (end == st || *end != '\0') {
+        return SIM_ERR;
+    }
+    if (status != NULL) {
+        *status = (int)code;
+    }
+    if (!next_field(&p, payload, sizeof payload)) {
+        text[0] = '\0';
+        return SIM_OK;
+    }
+    alphabet = 15;
+    if (next_field(&p, dcs, sizeof dcs)) {
+        alphabet = strtol(dcs, NULL, 10);
+    }
+    if (alphabet == 72 || alphabet == 8) {
+        uint8_t raw[256];
+        size_t got = 0;
+        if (hex_decode(payload, raw, sizeof raw, &got) != SIM_OK) {
+            return SIM_DENIED;
+        }
+        return utf8_from_utf16be(raw, got, text, n);
+    }
+    sim_copy(text, n, payload);
+    return SIM_OK;
+}
+
+static const char *http_verbs[] = {
+    "HTTPINIT", "HTTPPARA", "HTTPDATA", "HTTPACTION", "HTTPREAD", "HTTPHEAD", "HTTPTERM", "CSSLCFG", "SHSSL", NULL
+};
+
+int http_allowed(const char *command) {
+    char verb[32];
+    size_t i;
+    size_t o = 0;
+    const char *p;
+    if (command == NULL) {
+        return 0;
+    }
+    if (strchr(command, '\r') != NULL || strchr(command, '\n') != NULL) {
+        return 0;
+    }
+    p = command;
+    if (sim_has(p, "AT+")) {
+        p += 3;
+    } else if (p[0] == '+') {
+        p++;
+    }
+    while (p[o] != '\0' && p[o] != '=' && p[o] != '?' && o + 1 < sizeof verb) {
+        if (p[o] < 'A' || p[o] > 'Z') {
+            return 0;
+        }
+        verb[o] = p[o];
+        o++;
+    }
+    verb[o] = '\0';
+    if (o == 0) {
+        return 0;
+    }
+    for (i = 0; http_verbs[i] != NULL; i++) {
+        if (sim_eq(verb, http_verbs[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+sim_status http_form(const char *method, const char *url, const char *headers, const char *body, cmd_list *out) {
+    char q[SIM_CMD_LEN];
+    char line[SIM_CMD_LEN];
+    int action = 0;
+    if (out == NULL || url == NULL || url[0] == '\0') {
+        return SIM_ERR;
+    }
+    cmd_list_init(out);
+    if (sim_eq(method, "GET")) {
+        action = 0;
+    } else if (sim_eq(method, "POST")) {
+        action = 1;
+    } else if (sim_eq(method, "HEAD")) {
+        action = 2;
+    } else {
+        return SIM_DENIED;
+    }
+    if (cmd_add(out, "AT+HTTPINIT") != SIM_OK) {
+        return SIM_ERR;
+    }
+    if (quoted_copy(url, q, sizeof q) != 0) {
+        return SIM_DENIED;
+    }
+    sim_fmt(line, sizeof line, "AT+HTTPPARA=\"URL\",%s", q);
+    if (cmd_add(out, line) != SIM_OK) {
+        return SIM_ERR;
+    }
+    if (headers != NULL && headers[0] != '\0') {
+        if (quoted_copy(headers, q, sizeof q) != 0) {
+            return SIM_DENIED;
+        }
+        sim_fmt(line, sizeof line, "AT+HTTPPARA=\"USERDATA\",%s", q);
+        if (cmd_add(out, line) != SIM_OK) {
+            return SIM_ERR;
+        }
+    }
+    if (action == 1) {
+        size_t len = body == NULL ? 0 : strlen(body);
+        if (len >= sizeof out->payload) {
+            return SIM_TRUNCATED;
+        }
+        if (cmd_add(out, "AT+HTTPPARA=\"CONTENT\",\"text/plain\"") != SIM_OK) {
+            return SIM_ERR;
+        }
+        sim_fmt(line, sizeof line, "AT+HTTPDATA=%d,10000", (int)len);
+        out->prompt = out->n;
+        if (cmd_add(out, line) != SIM_OK) {
+            return SIM_ERR;
+        }
+        if (body != NULL) {
+            memcpy(out->payload, body, len);
+        }
+        out->payload_len = (int)len;
+    }
+    sim_fmt(line, sizeof line, "AT+HTTPACTION=%d", action);
+    if (cmd_add(out, line) != SIM_OK || cmd_add(out, "AT+HTTPREAD") != SIM_OK || cmd_add(out, "AT+HTTPTERM") != SIM_OK) {
+        return SIM_ERR;
+    }
+    return SIM_OK;
+}
+
+int cmgs_tpdu_len(const char *hex) {
+    size_t n;
+    if (hex == NULL) {
+        return -1;
+    }
+    n = strlen(hex);
+    if (n < 4 || (n % 2) != 0) {
+        return -1;
+    }
+    return (int)(n / 2) - 1;
+}
+
+const char *ftp_active_note(void) {
+    return "Active mode asks the server to connect back to the modem. Carrier NAT often blocks that.";
+}
+
+sim_status ftp_plan(const app_config *cfg, int action, int active, int resume, const char *remote, cmd_list *out) {
+    char host[160];
+    char user[160];
+    char pass[160];
+    char path[SIM_CMD_LEN];
+    char line[SIM_CMD_LEN];
+    if (cfg == NULL || out == NULL || cfg->ftp_host[0] == '\0') {
+        return SIM_ERR;
+    }
+    if (action < FTP_LIST || action > FTP_PUT) {
+        return SIM_DENIED;
+    }
+    cmd_list_init(out);
+    if (quoted_copy(cfg->ftp_host, host, sizeof host) != 0 || quoted_copy(cfg->ftp_user, user, sizeof user) != 0 ||
+        quoted_copy(cfg->ftp_password, pass, sizeof pass) != 0) {
+        return SIM_DENIED;
+    }
+    if (cmd_add(out, "AT+CFTPSSTART") != SIM_OK) {
+        return SIM_ERR;
+    }
+    sim_fmt(line, sizeof line, "AT+CFTPSLOGIN=%s,%d,%s,%s,%d", host, cfg->ftp_port, user, pass, active ? 1 : 0);
+    if (cmd_add(out, line) != SIM_OK) {
+        return SIM_ERR;
+    }
+    if (action == FTP_LIST) {
+        if (cmd_add(out, "AT+CFTPSLIST") != SIM_OK) {
+            return SIM_ERR;
+        }
+    } else {
+        if (remote == NULL || remote[0] == '\0' || quoted_copy(remote, path, sizeof path) != 0) {
+            return SIM_DENIED;
+        }
+        if (action == FTP_GET) {
+            sim_fmt(line, sizeof line, "AT+CFTPSGETFILE=%s,%d", path, resume ? 1 : 0);
+        } else {
+            sim_fmt(line, sizeof line, "AT+CFTPSPUTFILE=%s,%d", path, resume ? 1 : 0);
+        }
+        if (cmd_add(out, line) != SIM_OK) {
+            return SIM_ERR;
+        }
+    }
+    if (cmd_add(out, "AT+CFTPSLOGOUT") != SIM_OK || cmd_add(out, "AT+CFTPSSTOP") != SIM_OK) {
+        return SIM_ERR;
+    }
+    return SIM_OK;
+}
+
+static sim_status mail_login(const app_config *cfg, cmd_list *out) {
+    char host[160];
+    char user[160];
+    char pass[160];
+    char from[160];
+    char line[SIM_CMD_LEN];
+    if (cfg->mail_smtp[0] == '\0') {
+        return SIM_ERR;
+    }
+    if (quoted_copy(cfg->mail_smtp, host, sizeof host) != 0 || quoted_copy(cfg->mail_user, user, sizeof user) != 0 ||
+        quoted_copy(cfg->mail_password, pass, sizeof pass) != 0 || quoted_copy(cfg->mail_from, from, sizeof from) != 0) {
+        return SIM_DENIED;
+    }
+    if (cmd_add(out, cfg->mail_ssl ? "AT+EMAILSSL=1" : "AT+EMAILSSL=2") != SIM_OK) {
+        return SIM_ERR;
+    }
+    sim_fmt(line, sizeof line, "AT+SMTPSRV=%s,%d", host, cfg->mail_smtp_port);
+    if (cmd_add(out, line) != SIM_OK) {
+        return SIM_ERR;
+    }
+    sim_fmt(line, sizeof line, "AT+SMTPAUTH=1,%s,%s", user, pass);
+    if (cmd_add(out, line) != SIM_OK) {
+        return SIM_ERR;
+    }
+    sim_fmt(line, sizeof line, "AT+SMTPFROM=%s,%s", from, from);
+    return cmd_add(out, line);
+}
+
+sim_status mail_send_plan(const app_config *cfg, const char *to, const char *subject, const char *body,
+                          const char *attach, cmd_list *out) {
+    char qto[160];
+    char qsub[160];
+    char line[SIM_CMD_LEN];
+    size_t len;
+    sim_status st;
+    if (cfg == NULL || out == NULL || to == NULL || to[0] == '\0' || body == NULL) {
+        return SIM_ERR;
+    }
+    cmd_list_init(out);
+    st = mail_login(cfg, out);
+    if (st != SIM_OK) {
+        return st;
+    }
+    if (quoted_copy(to, qto, sizeof qto) != 0 || quoted_copy(subject == NULL ? "" : subject, qsub, sizeof qsub) != 0) {
+        return SIM_DENIED;
+    }
+    sim_fmt(line, sizeof line, "AT+SMTPRCPT=0,0,%s,%s", qto, qto);
+    if (cmd_add(out, line) != SIM_OK) {
+        return SIM_ERR;
+    }
+    sim_fmt(line, sizeof line, "AT+SMTPSUB=%s", qsub);
+    if (cmd_add(out, line) != SIM_OK) {
+        return SIM_ERR;
+    }
+    len = strlen(body);
+    if (len >= sizeof out->payload) {
+        return SIM_TRUNCATED;
+    }
+    sim_fmt(line, sizeof line, "AT+SMTPBODY=%d", (int)len);
+    out->prompt = out->n;
+    if (cmd_add(out, line) != SIM_OK) {
+        return SIM_ERR;
+    }
+    memcpy(out->payload, body, len);
+    out->payload_len = (int)len;
+    if (attach != NULL && attach[0] != '\0') {
+        char qf[160];
+        if (quoted_copy(attach, qf, sizeof qf) != 0) {
+            return SIM_DENIED;
+        }
+        sim_fmt(line, sizeof line, "AT+SMTPFILE=1,%s,1", qf);
+        if (cmd_add(out, line) != SIM_OK) {
+            return SIM_ERR;
+        }
+    }
+    return cmd_add(out, "AT+SMTPSEND");
+}
+
+static sim_status pop_login(const app_config *cfg, cmd_list *out) {
+    char host[160];
+    char user[160];
+    char pass[160];
+    char line[SIM_CMD_LEN];
+    if (cfg == NULL || cfg->mail_pop[0] == '\0') {
+        return SIM_ERR;
+    }
+    if (quoted_copy(cfg->mail_pop, host, sizeof host) != 0 || quoted_copy(cfg->mail_user, user, sizeof user) != 0 ||
+        quoted_copy(cfg->mail_password, pass, sizeof pass) != 0) {
+        return SIM_DENIED;
+    }
+    sim_fmt(line, sizeof line, "AT+POP3SRV=%s,%s,%s,%d", host, user, pass, cfg->mail_pop_port);
+    if (cmd_add(out, line) != SIM_OK) {
+        return SIM_ERR;
+    }
+    return cmd_add(out, "AT+POP3IN");
+}
+
+sim_status mail_list_plan(const app_config *cfg, cmd_list *out) {
+    sim_status st;
+    if (out == NULL) {
+        return SIM_ERR;
+    }
+    cmd_list_init(out);
+    st = pop_login(cfg, out);
+    if (st != SIM_OK) {
+        return st;
+    }
+    if (cmd_add(out, "AT+POP3LIST") != SIM_OK) {
+        return SIM_ERR;
+    }
+    return cmd_add(out, "AT+POP3OUT");
+}
+
+sim_status mail_read_plan(const app_config *cfg, int index, cmd_list *out) {
+    char line[SIM_CMD_LEN];
+    sim_status st;
+    if (out == NULL || index <= 0) {
+        return SIM_ERR;
+    }
+    cmd_list_init(out);
+    st = pop_login(cfg, out);
+    if (st != SIM_OK) {
+        return st;
+    }
+    sim_fmt(line, sizeof line, "AT+POP3CMD=4,%d", index);
+    if (cmd_add(out, line) != SIM_OK) {
+        return SIM_ERR;
+    }
+    return cmd_add(out, "AT+POP3OUT");
+}
+
+sim_status mail_delete_plan(const app_config *cfg, int index, cmd_list *out) {
+    char line[SIM_CMD_LEN];
+    sim_status st;
+    if (out == NULL || index <= 0) {
+        return SIM_ERR;
+    }
+    cmd_list_init(out);
+    st = pop_login(cfg, out);
+    if (st != SIM_OK) {
+        return st;
+    }
+    sim_fmt(line, sizeof line, "AT+POP3DEL=%d", index);
+    if (cmd_add(out, line) != SIM_OK) {
+        return SIM_ERR;
+    }
+    return cmd_add(out, "AT+POP3OUT");
+}
+
+const char *sock_cgnat_note(void) {
+    return "This listens on the modem address. Carrier NAT often blocks inbound connections.";
+}
+
+sim_status sock_open_plan(const sock_request *req, cmd_list *out) {
+    char host[160];
+    char line[SIM_CMD_LEN];
+    const char *proto;
+    if (req == NULL || out == NULL) {
+        return SIM_ERR;
+    }
+    if (req->link < 0 || req->link >= MODEM_LINKS_DEFAULT) {
+        return SIM_DENIED;
+    }
+    cmd_list_init(out);
+    if (req->tls) {
+        sim_fmt(line, sizeof line, "AT+CSSLCFG=\"authmode\",%d,%d", req->link, req->verify ? 2 : 0);
+        if (cmd_add(out, line) != SIM_OK) {
+            return SIM_ERR;
+        }
+        if (req->ca[0] != '\0') {
+            if (quoted_copy(req->ca, host, sizeof host) != 0) {
+                return SIM_DENIED;
+            }
+            sim_fmt(line, sizeof line, "AT+CSSLCFG=\"cacert\",%d,%s", req->link, host);
+            if (cmd_add(out, line) != SIM_OK) {
+                return SIM_ERR;
+            }
+        }
+        if (req->cert[0] != '\0') {
+            if (quoted_copy(req->cert, host, sizeof host) != 0) {
+                return SIM_DENIED;
+            }
+            sim_fmt(line, sizeof line, "AT+CSSLCFG=\"clientcert\",%d,%s", req->link, host);
+            if (cmd_add(out, line) != SIM_OK) {
+                return SIM_ERR;
+            }
+        }
+    }
+    if (req->transparent) {
+        if (cmd_add(out, "AT+CIPMODE=1") != SIM_OK) {
+            return SIM_ERR;
+        }
+    } else if (cmd_add(out, "AT+CIPMODE=0") != SIM_OK) {
+        return SIM_ERR;
+    }
+    if (req->listen) {
+        sim_fmt(line, sizeof line, "AT+CIPSERVER=1,%d", req->port);
+        return cmd_add(out, line);
+    }
+    if (req->host[0] == '\0' || req->port <= 0 || req->port > 65535) {
+        return SIM_DENIED;
+    }
+    if (quoted_copy(req->host, host, sizeof host) != 0) {
+        return SIM_DENIED;
+    }
+    proto = req->udp ? "UDP" : "TCP";
+    if (req->tls) {
+        sim_fmt(line, sizeof line, "AT+CCHOPEN=%d,%s,%d,2", req->link, host, req->port);
+    } else {
+        sim_fmt(line, sizeof line, "AT+CIPOPEN=%d,\"%s\",%s,%d", req->link, proto, host, req->port);
+    }
+    return cmd_add(out, line);
+}
+
+sim_status sock_send_plan(int link, int nbytes, cmd_list *out) {
+    char line[SIM_CMD_LEN];
+    if (out == NULL || link < 0 || nbytes <= 0) {
+        return SIM_ERR;
+    }
+    cmd_list_init(out);
+    sim_fmt(line, sizeof line, "AT+CIPSEND=%d,%d", link, nbytes);
+    out->prompt = 0;
+    return cmd_add(out, line);
+}
+
+sim_status sock_close_plan(int link, cmd_list *out) {
+    char line[SIM_CMD_LEN];
+    if (out == NULL || link < 0) {
+        return SIM_ERR;
+    }
+    cmd_list_init(out);
+    sim_fmt(line, sizeof line, "AT+CIPCLOSE=%d", link);
+    return cmd_add(out, line);
+}
+
+sim_status parse_csq(const char *line, int *rssi) {
+    const char *p;
+    char field[16];
+    char *end = NULL;
+    long value;
+    if (!sim_has(line, "+CSQ:") || rssi == NULL) {
+        return SIM_ERR;
+    }
+    p = after_colon(line);
+    if (p == NULL || !next_field(&p, field, sizeof field)) {
+        return SIM_ERR;
+    }
+    value = strtol(field, &end, 10);
+    if (end == field || *end != '\0' || value < 0 || value > 99) {
+        return SIM_ERR;
+    }
+    *rssi = (int)value;
+    return SIM_OK;
+}
+
+sim_status parse_cops(const char *line, char *name, size_t n) {
+    const char *p;
+    char mode[8];
+    char format[8];
+    char op[64];
+    if (!sim_has(line, "+COPS:") || name == NULL) {
+        return SIM_ERR;
+    }
+    p = after_colon(line);
+    if (p == NULL) {
+        return SIM_ERR;
+    }
+    next_field(&p, mode, sizeof mode);
+    next_field(&p, format, sizeof format);
+    if (!next_field(&p, op, sizeof op)) {
+        name[0] = '\0';
+        return SIM_OK;
+    }
+    sim_copy(name, n, op);
+    return SIM_OK;
+}
+
+sim_status parse_reg(const char *line, int *stat) {
+    const char *p;
+    char fields[4][16];
+    int nfields = 0;
+    char *end = NULL;
+    long value;
+    int i;
+    if (stat == NULL || line == NULL) {
+        return SIM_ERR;
+    }
+    if (!sim_has(line, "+CEREG:") && !sim_has(line, "+CREG:")) {
+        return SIM_ERR;
+    }
+    p = after_colon(line);
+    if (p == NULL) {
+        return SIM_ERR;
+    }
+    while (nfields < 4 && next_field(&p, fields[nfields], sizeof fields[nfields])) {
+        if (fields[nfields][0] != '\0') {
+            nfields++;
+        }
+    }
+    if (nfields == 0) {
+        return SIM_ERR;
+    }
+    i = nfields == 1 ? 0 : 1;
+    value = strtol(fields[i], &end, 10);
+    if (end == fields[i] || *end != '\0' || value < 0 || value > 11) {
+        return SIM_ERR;
+    }
+    *stat = (int)value;
+    return SIM_OK;
+}
+
+sim_status parse_cnum(const char *line, char *number, size_t n) {
+    const char *p;
+    char alpha[32];
+    char raw[SIM_NUM_MAX];
+    if (!sim_has(line, "+CNUM:") || number == NULL) {
+        return SIM_ERR;
+    }
+    p = after_colon(line);
+    if (p == NULL || !next_field(&p, alpha, sizeof alpha) || !next_field(&p, raw, sizeof raw)) {
+        return SIM_ERR;
+    }
+    if (raw[0] == '\0') {
+        number[0] = '\0';
+        return SIM_OK;
+    }
+    return number_normalize(raw, number, n);
+}
+
+sim_status parse_cgpaddr(const char *line, char *ip, size_t n) {
+    const char *p;
+    char cid[8];
+    char addr[64];
+    if (!sim_has(line, "+CGPADDR:") && !sim_has(line, "+IPADDR:")) {
+        return SIM_ERR;
+    }
+    p = after_colon(line);
+    if (p == NULL || ip == NULL) {
+        return SIM_ERR;
+    }
+    if (sim_has(line, "+CGPADDR:")) {
+        if (!next_field(&p, cid, sizeof cid)) {
+            return SIM_ERR;
+        }
+    }
+    if (!next_field(&p, addr, sizeof addr)) {
+        ip[0] = '\0';
+        return SIM_OK;
+    }
+    sim_copy(ip, n, addr);
+    return SIM_OK;
+}

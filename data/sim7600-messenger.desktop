@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SIM7600 Messenger
+Comment=SMS, calls, and modem tools for the SIM7600A-H
+Exec=sim7600-messenger
+Icon=sim7600-messenger
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupNotify=true
+StartupWMClass=sim7600-messenger

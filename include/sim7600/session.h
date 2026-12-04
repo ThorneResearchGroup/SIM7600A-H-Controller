@@ -1,0 +1,136 @@
+#ifndef SIM7600_SESSION_H
+#define SIM7600_SESSION_H
+
+#include "sim7600/modem.h"
+#include "sim7600/store.h"
+
+#define SOCKF_UDP 1
+#define SOCKF_LISTEN 2
+#define SOCKF_TLS 4
+#define SOCKF_VERIFY_OFF 8
+#define SOCKF_TRANSPARENT 16
+
+enum {
+    EV_REFRESH = 1,
+    EV_PIN,
+    EV_PUK,
+    EV_CALL,
+    EV_NOTIFY,
+    EV_ERROR,
+    EV_DISCONNECTED,
+    EV_READY,
+    EV_GPS,
+    EV_USSD,
+    EV_DATA,
+    EV_HTTP,
+    EV_FTP,
+    EV_MAIL,
+    EV_SOCKET,
+    EV_PAUSED,
+    EV_QUIT
+};
+
+enum {
+    REQ_START = 1,
+    REQ_RETRY,
+    REQ_TICK,
+    REQ_PIN,
+    REQ_PUK,
+    REQ_SEND_SMS,
+    REQ_SYNC_SMS,
+    REQ_DELETE_MESSAGES,
+    REQ_SAVE_CONTACT,
+    REQ_SEEN,
+    REQ_DIAL,
+    REQ_ANSWER,
+    REQ_HANGUP,
+    REQ_DECLINE,
+    REQ_IMPORT_PB,
+    REQ_WRITE_PB,
+    REQ_DELETE_PB,
+    REQ_DATA_UP,
+    REQ_DATA_DOWN,
+    REQ_GPS_START,
+    REQ_GPS_STOP,
+    REQ_USSD,
+    REQ_USSD_CANCEL,
+    REQ_SOCKET_OPEN,
+    REQ_SOCKET_SEND,
+    REQ_SOCKET_CLOSE,
+    REQ_SOCKET_LISTEN,
+    REQ_SOCKET_ESCAPE,
+    REQ_HTTP,
+    REQ_HTTP_CONSOLE,
+    REQ_FTP,
+    REQ_MAIL_SEND,
+    REQ_MAIL_LIST,
+    REQ_MAIL_READ,
+    REQ_MAIL_DELETE,
+    REQ_AUDIO,
+    REQ_VOLUME,
+    REQ_SEARCH,
+    REQ_QUIT
+};
+
+typedef struct {
+    int kind;
+    char text[512];
+    char extra[256];
+    int code;
+    int n1;
+    int64_t id;
+} session_event;
+
+typedef struct {
+    int kind;
+    char text[SIM_BODY_MAX];
+    char extra[256];
+    char name[128];
+    char path[SIM_PATH_MAX];
+    int n1;
+    int n2;
+    int n3;
+} sim_request;
+
+typedef struct {
+    int connected;
+    int paused;
+    int gps_on;
+    int data_up;
+    int data_internal;
+    char own_number[SIM_NUM_MAX];
+    char operator_name[64];
+    int rssi;
+    int registered;
+    char error[160];
+    modem_caps caps;
+    gps_fix gps;
+    char ussd[512];
+    char last_tool[1024];
+    int pin_left;
+    int puk_left;
+    char call_peer[SIM_NUM_MAX];
+    int call_state;
+    int64_t call_id;
+    int call_answered;
+    char data_ip[64];
+    char unsupported[256];
+} session_info;
+
+typedef struct session session;
+
+session *session_new(const platform *io, const app_config *cfg, store *db);
+void session_free(session *s);
+void session_set_config(session *s, const app_config *cfg);
+sim_status session_request(session *s, const sim_request *req);
+int session_poll(session *s, session_event *ev);
+const char *session_payload(const session *s, size_t *len);
+const char *session_socket_log(const session *s, size_t *len);
+int session_contacts(session *s, store_contact *out, int max);
+int session_messages(session *s, const char *peer, store_message *out, int max);
+int session_calls(session *s, store_call *out, int max);
+int session_search_results(session *s, store_message *out, int max);
+void session_info_copy(const session *s, session_info *out);
+store *session_db(session *s);
+
+#endif

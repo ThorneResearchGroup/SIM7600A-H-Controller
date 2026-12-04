@@ -1,0 +1,2536 @@
+#include "sim7600/session.h"
+
+#include "sim7600/alloc.h"
+#include "sim7600/at.h"
+#include "sim7600/log.h"
+#include "sim7600/mm.h"
+#include "sim7600/pdu.h"
+#include "sim7600/ports.h"
+#include "sim7600/sms.h"
+#include "sim7600/str.h"
+#include "sim7600/text.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#define SCRIPT_MAX 24
+#define REQ_Q 8
+#define EV_Q 16
+#define INBOX_MAX 16
+#define MAINT_MAX 16
+
+enum {
+    PH_DOWN = 0,
+    PH_READY,
+    PH_WAIT,
+    PH_BACKOFF
+};
+
+enum {
+    ACT_NONE = 0,
+    ACT_INIT,
+    ACT_STATUS,
+    ACT_SMS_SEND,
+    ACT_SMS_SYNC,
+    ACT_CALL,
+    ACT_PIN,
+    ACT_PUK,
+    ACT_PB,
+    ACT_DATA,
+    ACT_GPS,
+    ACT_USSD,
+    ACT_HTTP,
+    ACT_FTP,
+    ACT_MAIL,
+    ACT_SOCK,
+    ACT_QUIT,
+    ACT_USER,
+    ACT_MAINT
+};
+
+enum {
+    TAG_NONE = 0,
+    TAG_PROBE,
+    TAG_CPIN,
+    TAG_CNUM,
+    TAG_CSQ,
+    TAG_COPS,
+    TAG_CEREG,
+    TAG_CREG,
+    TAG_CGPS,
+    TAG_CUSD,
+    TAG_CGPADDR,
+    TAG_CMGS,
+    TAG_CMGR,
+    TAG_CMGL,
+    TAG_CPBR,
+    TAG_PROMPT,
+    TAG_HTTPREAD
+};
+
+typedef struct {
+    char cmd[SIM_CMD_LEN];
+    int tag;
+    int timeout_ms;
+} script_step;
+
+typedef struct {
+    int64_t id;
+    char refs[64];
+    int live;
+} report_slot;
+
+struct session {
+    platform io;
+    app_config cfg;
+    store *db;
+    at_engine *at;
+    mm_lease lease;
+    int fd;
+    int gnss_fd;
+    int pcm_fd;
+    int pcm_on;
+    int phase;
+    int act;
+    script_step script[SCRIPT_MAX];
+    script_step saved[SCRIPT_MAX];
+    int script_n;
+    int script_i;
+    int saved_n;
+    int saved_i;
+    int has_saved;
+    int pin_wait;
+    char payload[SIM_BODY_MAX];
+    int payload_len;
+    int payload_sent;
+    uint8_t *stage;
+    size_t stage_len;
+    int stage_at;
+    sim_request reqs[REQ_Q];
+    int req_head;
+    int req_tail;
+    int req_count;
+    session_event evs[EV_Q];
+    int ev_head;
+    int ev_tail;
+    int ev_count;
+    int ev_dropped;
+    session_info info;
+    sms_assembly assembly;
+    int inbox[INBOX_MAX];
+    int inbox_n;
+    int delq[MAINT_MAX];
+    int del_n;
+    report_slot reports[8];
+    char at_path[SIM_PATH_MAX];
+    char gnss_path[SIM_PATH_MAX];
+    char pcm_path[SIM_PATH_MAX];
+    char netdev[32];
+    char inhibit[SIM_PATH_MAX];
+    char gnss_acc[256];
+    size_t gnss_len;
+    char focus_peer[SIM_NUM_MAX];
+    int call_focused;
+    int call_ok_active;
+    char call_result_pending[16];
+    char sms_hex[SIM_PARTS_MAX][400];
+    int sms_mrs[SIM_PARTS_MAX];
+    int sms_parts;
+    int sms_part;
+    int sms_mr_cur;
+    int sms_failed;
+    int64_t sms_id;
+    char sms_peer[SIM_NUM_MAX];
+    int modem_index;
+    int expect_pdu;
+    int sync_step;
+    int sync_mem;
+    store_contact *snap;
+    int snap_n;
+    int data_goal;
+    int data_internal_goal;
+    int gps_goal;
+    int want_transparent;
+    int listen_note;
+    char *http;
+    size_t http_len;
+    int http_overflow;
+    char *sock_log;
+    size_t sock_len;
+    int64_t backoff_until;
+    int backoff_step;
+    int64_t next_status;
+    int64_t next_gps;
+    int search_on;
+    char search_pat[256];
+};
+
+static const int k_backoff[] = {1000, 2000, 4000, 8000, 15000};
+
+static const char *k_pause =
+    "Transparent mode seizes the AT port. Send +++ to leave it. "
+    "SMS, calls, data-mode changes, GNSS, USSD, HTTP, FTP, and mail stay paused until then.";
+
+static void emit(session *s, int kind, const char *text, const char *extra, int code, int n1, int64_t id);
+static void go_ready(session *s);
+static void drop_link(session *s, const char *msg);
+static sim_status send_step(session *s);
+static void begin_connect(session *s);
+static void finish_sms(session *s);
+static void script_finished(session *s);
+
+static void emit(session *s, int kind, const char *text, const char *extra, int code, int n1, int64_t id) {
+    session_event *ev;
+    if (s->ev_count >= EV_Q) {
+        s->ev_dropped++;
+        return;
+    }
+    ev = &s->evs[s->ev_tail];
+    memset(ev, 0, sizeof *ev);
+    ev->kind = kind;
+    if (text != NULL) {
+        sim_copy(ev->text, sizeof ev->text, text);
+    }
+    if (extra != NULL) {
+        sim_copy(ev->extra, sizeof ev->extra, extra);
+    }
+    ev->code = code;
+    ev->n1 = n1;
+    ev->id = id;
+    s->ev_tail = (s->ev_tail + 1) % EV_Q;
+    s->ev_count++;
+}
+
+static int pop_event(session *s, session_event *ev) {
+    if (s->ev_count <= 0) {
+        return 0;
+    }
+    *ev = s->evs[s->ev_head];
+    s->ev_head = (s->ev_head + 1) % EV_Q;
+    s->ev_count--;
+    return 1;
+}
+
+static void iso_now(session *s, char *buf, size_t n) {
+    if (s->io.iso_utc != NULL) {
+        s->io.iso_utc(s->io.ctx, buf, n);
+        return;
+    }
+    sim_copy(buf, n, "");
+}
+
+static void log_msg(session *s, const char *msg) {
+    if (s->cfg.log_path[0] == '\0' || s->io.append_file == NULL) {
+        return;
+    }
+    log_append(&s->io, s->cfg.log_path, "info", msg);
+}
+
+static void tool_clear(session *s) {
+    s->info.last_tool[0] = '\0';
+}
+
+static void tool_line(session *s, const char *text) {
+    size_t used;
+    size_t add;
+    if (text == NULL || text[0] == '\0') {
+        return;
+    }
+    used = strlen(s->info.last_tool);
+    add = strlen(text);
+    if (used + add + 2 >= sizeof s->info.last_tool) {
+        return;
+    }
+    if (used > 0) {
+        s->info.last_tool[used++] = '\n';
+    }
+    memcpy(s->info.last_tool + used, text, add + 1);
+}
+
+static void remember_unsupported(session *s, const char *cmd) {
+    size_t used = strlen(s->info.unsupported);
+    size_t add;
+    if (cmd == NULL) {
+        return;
+    }
+    add = strlen(cmd);
+    if (used == 0) {
+        sim_copy(s->info.unsupported, sizeof s->info.unsupported, cmd);
+        return;
+    }
+    if (used + add + 2 >= sizeof s->info.unsupported) {
+        return;
+    }
+    s->info.unsupported[used++] = ' ';
+    memcpy(s->info.unsupported + used, cmd, add + 1);
+}
+
+static int tag_of(const char *cmd) {
+    if (sim_has(cmd, "HTTPREAD")) {
+        return TAG_HTTPREAD;
+    }
+    if (sim_has(cmd, "CGPADDR") || sim_has(cmd, "IPADDR")) {
+        return TAG_CGPADDR;
+    }
+    if (sim_has(cmd, "CGPSINFO")) {
+        return TAG_CGPS;
+    }
+    if (sim_has(cmd, "CUSD")) {
+        return TAG_CUSD;
+    }
+    if (sim_has(cmd, "CPBR")) {
+        return TAG_CPBR;
+    }
+    if (sim_has(cmd, "CMGR")) {
+        return TAG_CMGR;
+    }
+    if (sim_has(cmd, "CMGL")) {
+        return TAG_CMGL;
+    }
+    if (sim_has(cmd, "CMGS")) {
+        return TAG_CMGS;
+    }
+    if (sim_has(cmd, "CPIN")) {
+        return TAG_CPIN;
+    }
+    if (sim_has(cmd, "CNUM")) {
+        return TAG_CNUM;
+    }
+    if (sim_has(cmd, "=?")) {
+        return TAG_PROBE;
+    }
+    return TAG_NONE;
+}
+
+static int current_tag(const session *s) {
+    if (s->script_i < 0 || s->script_i >= s->script_n) {
+        return TAG_NONE;
+    }
+    return s->script[s->script_i].tag;
+}
+
+static void free_stage(session *s) {
+    sim_free(s->stage);
+    s->stage = NULL;
+    s->stage_len = 0;
+    s->stage_at = -1;
+}
+
+static void free_snap(session *s) {
+    sim_free(s->snap);
+    s->snap = NULL;
+    s->snap_n = 0;
+}
+
+static void commands_reset(session *s) {
+    if (s->pin_wait && !s->has_saved && s->script_i < s->script_n) {
+        memcpy(s->saved, s->script, sizeof s->saved);
+        s->saved_n = s->script_n;
+        s->saved_i = s->script_i;
+        s->has_saved = 1;
+    }
+    s->script_n = 0;
+    s->script_i = 0;
+    s->payload_len = 0;
+    s->payload_sent = 0;
+    s->stage_at = -1;
+}
+
+static int script_add(session *s, const char *cmd, int tag, int timeout_ms) {
+    script_step *step;
+    if (cmd == NULL || cmd[0] == '\0' || s->script_n >= SCRIPT_MAX) {
+        return -1;
+    }
+    if (strlen(cmd) >= SIM_CMD_LEN) {
+        return -1;
+    }
+    step = &s->script[s->script_n];
+    memset(step, 0, sizeof *step);
+    sim_copy(step->cmd, sizeof step->cmd, cmd);
+    step->tag = tag;
+    step->timeout_ms = timeout_ms;
+    s->script_n++;
+    return 0;
+}
+
+static int script_add_auto(session *s, const char *cmd, int timeout_ms) {
+    return script_add(s, cmd, tag_of(cmd), timeout_ms);
+}
+
+static void go_ready(session *s) {
+    s->phase = PH_READY;
+    s->act = ACT_NONE;
+    s->script_n = 0;
+    s->script_i = 0;
+    s->payload_len = 0;
+    s->payload_sent = 0;
+    s->call_ok_active = 0;
+}
+
+static void close_quiet(session *s) {
+    if (s->fd >= 0 && s->io.serial_close != NULL) {
+        s->io.serial_close(s->io.ctx, s->fd);
+    }
+    s->fd = -1;
+    if (s->gnss_fd >= 0 && s->io.serial_close != NULL) {
+        s->io.serial_close(s->io.ctx, s->gnss_fd);
+    }
+    s->gnss_fd = -1;
+    if (s->pcm_fd >= 0 && s->io.serial_close != NULL) {
+        s->io.serial_close(s->io.ctx, s->pcm_fd);
+    }
+    s->pcm_fd = -1;
+    if (s->pcm_on && s->io.pcm_close != NULL) {
+        s->io.pcm_close(s->io.ctx);
+    }
+    s->pcm_on = 0;
+    if (s->at != NULL) {
+        at_set_transparent(s->at, 0);
+        at_bind(s->at, -1);
+    }
+    mm_release(&s->io, &s->lease);
+    s->info.paused = 0;
+    s->want_transparent = 0;
+}
+
+static void arm_backoff(session *s) {
+    int step = s->backoff_step;
+    int64_t now = 0;
+    if (step > 4) {
+        step = 4;
+    }
+    if (step < 0) {
+        step = 0;
+    }
+    if (s->io.mono_ms != NULL) {
+        now = s->io.mono_ms(s->io.ctx);
+    }
+    s->backoff_until = now + k_backoff[step];
+    if (s->backoff_step < 4) {
+        s->backoff_step++;
+    }
+    s->phase = PH_BACKOFF;
+    s->act = ACT_NONE;
+    s->script_n = 0;
+    s->script_i = 0;
+}
+
+static void drop_link(session *s, const char *msg) {
+    const char *text = (msg != NULL && msg[0] != '\0') ? msg : "Modem disconnected";
+    close_quiet(s);
+    s->info.connected = 0;
+    s->info.data_up = 0;
+    s->info.data_internal = 0;
+    s->info.gps_on = 0;
+    s->pin_wait = 0;
+    s->has_saved = 0;
+    s->sync_step = 0;
+    s->expect_pdu = 0;
+    s->inbox_n = 0;
+    s->del_n = 0;
+    sms_assembly_clear(&s->assembly);
+    free_stage(s);
+    free_snap(s);
+    sim_copy(s->info.error, sizeof s->info.error, text);
+    arm_backoff(s);
+    emit(s, EV_DISCONNECTED, text, NULL, 0, 0, 0);
+}
+
+static void fail_action(session *s, const char *msg) {
+    int init = s->act == ACT_INIT || !s->info.connected;
+    free_stage(s);
+    free_snap(s);
+    s->sync_step = 0;
+    if (s->act == ACT_SMS_SEND) {
+        s->sms_failed = 1;
+        finish_sms(s);
+        return;
+    }
+    if (init && s->act == ACT_INIT) {
+        drop_link(s, msg);
+        return;
+    }
+    if (!s->info.connected && s->phase != PH_READY) {
+        drop_link(s, msg);
+        return;
+    }
+    emit(s, EV_ERROR, msg != NULL ? msg : "Modem command failed", NULL, 0, 0, 0);
+    go_ready(s);
+}
+
+static sim_status write_raw(session *s, const void *data, size_t n) {
+    const char *bytes = data;
+    size_t off = 0;
+    if (s->io.serial_write == NULL || s->fd < 0) {
+        return SIM_ERR;
+    }
+    while (off < n) {
+        int wrote = s->io.serial_write(s->io.ctx, s->fd, bytes + off, n - off);
+        if (wrote < 0 || (size_t)wrote > n - off || wrote == 0) {
+            return SIM_ERR;
+        }
+        off += (size_t)wrote;
+    }
+    return SIM_OK;
+}
+
+static sim_status send_step(session *s) {
+    script_step *step;
+    sim_status st;
+    if (s->script_i >= s->script_n) {
+        script_finished(s);
+        return SIM_OK;
+    }
+    step = &s->script[s->script_i];
+    s->phase = PH_WAIT;
+    s->payload_sent = 0;
+    st = at_command(s->at, step->cmd, step->timeout_ms);
+    if (st != SIM_OK) {
+        fail_action(s, "AT command was rejected");
+        return st;
+    }
+    return SIM_OK;
+}
+
+static void advance(session *s) {
+    s->script_i++;
+    send_step(s);
+}
+
+static void restore_saved(session *s) {
+    if (!s->has_saved) {
+        return;
+    }
+    memcpy(s->script, s->saved, sizeof s->script);
+    s->script_n = s->saved_n;
+    s->script_i = s->saved_i;
+    s->has_saved = 0;
+}
+
+static int queue_push(int *q, int *n, int max, int value) {
+    if (value < 0 || *n >= max) {
+        return -1;
+    }
+    q[*n] = value;
+    (*n)++;
+    return 0;
+}
+
+static int queue_pop(int *q, int *n) {
+    int value;
+    int i;
+    if (*n <= 0) {
+        return -1;
+    }
+    value = q[0];
+    for (i = 1; i < *n; i++) {
+        q[i - 1] = q[i];
+    }
+    (*n)--;
+    return value;
+}
+
+static int refs_have(const char *refs, int mr) {
+    const char *p = refs;
+    if (refs == NULL) {
+        return 0;
+    }
+    while (*p != '\0') {
+        char *end = NULL;
+        long value = strtol(p, &end, 10);
+        if (end == p) {
+            return 0;
+        }
+        if (value == mr) {
+            return 1;
+        }
+        if (*end == ',') {
+            p = end + 1;
+            continue;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static void contact_label(session *s, const char *number, char *out, size_t n) {
+    store_contact *rows;
+    int count;
+    int i;
+    sim_copy(out, n, number != NULL ? number : "");
+    if (s->db == NULL || number == NULL) {
+        return;
+    }
+    rows = sim_alloc(sizeof(store_contact) * 64);
+    if (rows == NULL) {
+        return;
+    }
+    count = store_contacts(s->db, rows, 64);
+    for (i = 0; i < count; i++) {
+        if (sim_eq(rows[i].number, number) && rows[i].name[0] != '\0') {
+            sim_copy(out, n, rows[i].name);
+            break;
+        }
+    }
+    sim_free(rows);
+}
+
+static void http_reset(session *s) {
+    s->http_len = 0;
+    s->http_overflow = 0;
+    if (s->http != NULL) {
+        s->http[0] = '\0';
+    }
+}
+
+static void http_append(session *s, const char *text) {
+    size_t add;
+    if (text == NULL || sim_has(text, "+HTTPREAD:")) {
+        return;
+    }
+    if (s->http == NULL) {
+        s->http = sim_alloc((size_t)SIM_HTTP_SHOW + 1);
+        if (s->http == NULL) {
+            return;
+        }
+        s->http[0] = '\0';
+    }
+    add = strlen(text);
+    if (s->http_len + add + 1 > (size_t)SIM_HTTP_SHOW) {
+        s->http_overflow = 1;
+        return;
+    }
+    memcpy(s->http + s->http_len, text, add);
+    s->http_len += add;
+    s->http[s->http_len++] = '\n';
+    s->http[s->http_len] = '\0';
+}
+
+static void transcript_add(session *s, const char *text, size_t n) {
+    size_t keep;
+    if (text == NULL || n == 0) {
+        return;
+    }
+    if (s->sock_log == NULL) {
+        s->sock_log = sim_alloc(65536);
+        if (s->sock_log == NULL) {
+            return;
+        }
+        s->sock_len = 0;
+    }
+    if (n >= 65535) {
+        text += n - 65535;
+        n = 65535;
+        s->sock_len = 0;
+    }
+    if (s->sock_len + n >= 65535) {
+        keep = 65535 - n - 1;
+        memmove(s->sock_log, s->sock_log + (s->sock_len - keep), keep);
+        s->sock_len = keep;
+    }
+    memcpy(s->sock_log + s->sock_len, text, n);
+    s->sock_len += n;
+    s->sock_log[s->sock_len] = '\0';
+}
+
+static void finish_call(session *s, const char *result) {
+    char when[40];
+    if (s->info.call_id <= 0 && s->db != NULL) {
+        int64_t id = 0;
+        iso_now(s, when, sizeof when);
+        if (store_add_call(s->db, s->info.call_peer, s->info.call_state == 3 ? "out" : "in", "ringing", when, &id) ==
+            SIM_OK) {
+            s->info.call_id = id;
+        }
+    }
+    iso_now(s, when, sizeof when);
+    if (s->db != NULL && s->info.call_id > 0) {
+        store_finish_call(s->db, s->info.call_id, result, when);
+    }
+    if (s->pcm_fd >= 0 && s->io.serial_close != NULL) {
+        s->io.serial_close(s->io.ctx, s->pcm_fd);
+    }
+    s->pcm_fd = -1;
+    if (s->pcm_on && s->io.pcm_close != NULL) {
+        s->io.pcm_close(s->io.ctx);
+    }
+    s->pcm_on = 0;
+    s->info.call_state = 0;
+    s->info.call_answered = 0;
+    s->info.call_id = 0;
+    emit(s, EV_CALL, s->info.call_peer, result, 0, 0, 0);
+    emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
+}
+
+static void open_pcm(session *s) {
+    int fd = -1;
+    if (!s->cfg.audio_pi || s->pcm_path[0] == '\0') {
+        return;
+    }
+    if (s->io.serial_open == NULL || s->io.serial_open(s->io.ctx, s->pcm_path, s->cfg.baud, &fd) != 0 || fd < 0) {
+        emit(s, EV_ERROR, "PCM node is missing; leaving the headset jack", NULL, 0, 0, 0);
+        return;
+    }
+    s->pcm_fd = fd;
+    if (s->io.pcm_open != NULL && s->io.pcm_open(s->io.ctx, "default") == 0) {
+        s->pcm_on = 1;
+    }
+}
+
+static void call_active(session *s) {
+    s->info.call_state = 2;
+    s->info.call_answered = 1;
+    open_pcm(s);
+    emit(s, EV_CALL, s->info.call_peer, NULL, 0, 2, s->info.call_id);
+}
+
+static void on_status_report(session *s, const pdu_message *msg) {
+    int i;
+    for (i = 0; i < 8; i++) {
+        char status[16];
+        if (!s->reports[i].live || !refs_have(s->reports[i].refs, msg->mr)) {
+            continue;
+        }
+        if (sms_refs_apply(s->reports[i].refs, sizeof s->reports[i].refs, msg->mr, msg->status_ok, status,
+                           sizeof status) != SIM_OK) {
+            continue;
+        }
+        if (s->db != NULL) {
+            store_update_message(s->db, s->reports[i].id, status, s->reports[i].refs);
+        }
+        if (sim_eq(status, "delivered") || sim_eq(status, "failed")) {
+            s->reports[i].live = 0;
+        }
+        emit(s, EV_REFRESH, NULL, NULL, 0, 0, s->reports[i].id);
+        return;
+    }
+}
+
+static void on_deliver(session *s, const pdu_message *msg) {
+    char text[SIM_BODY_MAX];
+    int indexes[SIM_PARTS_MAX];
+    int nindex = 0;
+    int assembled;
+    int i;
+    assembled = sms_assemble(&s->assembly, msg, s->modem_index, text, sizeof text, indexes, &nindex);
+    s->modem_index = -1;
+    if (assembled == SMS_NEED) {
+        return;
+    }
+    if (assembled != SMS_DONE) {
+        emit(s, EV_ERROR, "A multipart SMS was dropped", NULL, 0, 0, 0);
+        return;
+    }
+    if (s->db != NULL && msg->number[0] != '\0') {
+        char when[40];
+        char who[SIM_NAME_MAX];
+        char line[128];
+        int64_t id = 0;
+        int focused = sim_eq(s->focus_peer, msg->number);
+        iso_now(s, when, sizeof when);
+        if (store_add_message(s->db, msg->number, "in", text, when, "received", 1, "", &id) == SIM_OK) {
+            store_set_unread(s->db, msg->number, focused ? 0 : 1);
+            log_sms_line(msg->number, strlen(text), line, sizeof line);
+            log_msg(s, line);
+            if (notify_should(focused)) {
+                contact_label(s, msg->number, who, sizeof who);
+                emit(s, EV_NOTIFY, who, msg->number, 0, 0, id);
+            }
+        }
+    }
+    for (i = 0; i < nindex; i++) {
+        queue_push(s->delq, &s->del_n, MAINT_MAX, indexes[i]);
+    }
+    emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
+}
+
+static void on_pdu(session *s, const char *hex) {
+    pdu_message msg;
+    if (pdu_decode(hex, &msg) != SIM_OK) {
+        return;
+    }
+    if (msg.kind == 1) {
+        on_status_report(s, &msg);
+        return;
+    }
+    on_deliver(s, &msg);
+}
+
+static void on_ring(session *s) {
+    if (s->info.call_state != 0) {
+        return;
+    }
+    s->info.call_state = 1;
+    s->info.call_answered = 0;
+    s->info.call_id = 0;
+    s->info.call_peer[0] = '\0';
+    emit(s, EV_CALL, "", NULL, 0, 1, 0);
+    if (notify_should(s->call_focused)) {
+        emit(s, EV_NOTIFY, "Incoming call", NULL, 0, 0, 0);
+    }
+}
+
+static void on_clip(session *s, const char *line) {
+    char number[SIM_NUM_MAX];
+    if (call_clip(line, number, sizeof number) != SIM_OK) {
+        return;
+    }
+    sim_copy(s->info.call_peer, sizeof s->info.call_peer, number);
+    if (s->info.call_id == 0 && s->db != NULL && s->info.call_state != 0) {
+        char when[40];
+        int64_t id = 0;
+        const char *dir = s->info.call_state == 3 ? "out" : "in";
+        iso_now(s, when, sizeof when);
+        if (store_add_call(s->db, number, dir, "ringing", when, &id) == SIM_OK) {
+            s->info.call_id = id;
+        }
+    }
+    emit(s, EV_CALL, number, NULL, 0, s->info.call_state, s->info.call_id);
+}
+
+static void apply_unsolicited_call(session *s, const char *result) {
+    const char *stored = result;
+    if (sim_eq(result, "ended") && s->info.call_state == 1 && !s->info.call_answered) {
+        stored = "missed";
+    }
+    finish_call(s, stored);
+    if (s->phase == PH_WAIT) {
+        go_ready(s);
+    }
+}
+
+static void keep_name(session *s, const char *number, const char *modem_name, char *out, size_t n) {
+    int i;
+    sim_copy(out, n, modem_name != NULL ? modem_name : "");
+    if (s->snap == NULL || number == NULL) {
+        return;
+    }
+    for (i = 0; i < s->snap_n; i++) {
+        if (sim_eq(s->snap[i].number, number) && s->snap[i].name[0] != '\0') {
+            sim_copy(out, n, s->snap[i].name);
+            return;
+        }
+    }
+}
+
+static void on_line(session *s, const char *line) {
+    int tag;
+    if (s->expect_pdu) {
+        on_pdu(s, line);
+        s->expect_pdu = 0;
+        return;
+    }
+    tag = current_tag(s);
+    if (tag == TAG_CPIN) {
+        int kind = pin_kind(line);
+        int left = -1;
+        int puk = -1;
+        if (pin_attempts(line, &left, &puk) == SIM_OK) {
+            s->info.pin_left = left;
+            s->info.puk_left = puk;
+        }
+        if (kind == SIM_PIN || kind == SIM_PUK) {
+            s->pin_wait = 1;
+            s->info.pin_left = s->info.pin_left < 0 ? -1 : s->info.pin_left;
+            emit(s, kind == SIM_PUK ? EV_PUK : EV_PIN, kind == SIM_PUK ? "SIM PUK required" : "SIM PIN required", NULL, 0,
+                 s->info.pin_left, 0);
+        }
+        return;
+    }
+    if (tag == TAG_CNUM) {
+        parse_cnum(line, s->info.own_number, sizeof s->info.own_number);
+        return;
+    }
+    if (tag == TAG_CSQ) {
+        int rssi = -1;
+        if (parse_csq(line, &rssi) == SIM_OK) {
+            s->info.rssi = rssi;
+        }
+        return;
+    }
+    if (tag == TAG_COPS) {
+        parse_cops(line, s->info.operator_name, sizeof s->info.operator_name);
+        return;
+    }
+    if (tag == TAG_CEREG || tag == TAG_CREG) {
+        int stat = 0;
+        if (parse_reg(line, &stat) == SIM_OK) {
+            s->info.registered = data_registered(stat);
+        }
+        return;
+    }
+    if (tag == TAG_CGPS) {
+        if (gps_parse_info(line, &s->info.gps) == SIM_OK) {
+            emit(s, EV_GPS, NULL, NULL, 0, s->info.gps.valid, 0);
+        }
+        return;
+    }
+    if (tag == TAG_CUSD || sim_has(line, "+CUSD:")) {
+        int status = 0;
+        if (ussd_parse(line, s->info.ussd, sizeof s->info.ussd, &status) == SIM_OK) {
+            emit(s, EV_USSD, s->info.ussd, NULL, status, 0, 0);
+        }
+        return;
+    }
+    if (tag == TAG_CGPADDR) {
+        parse_cgpaddr(line, s->info.data_ip, sizeof s->info.data_ip);
+        return;
+    }
+    if (tag == TAG_CMGS) {
+        int mr = sms_parse_mr(line);
+        if (mr >= 0) {
+            s->sms_mr_cur = mr;
+        }
+        return;
+    }
+    if (tag == TAG_CMGR) {
+        if (sim_has(line, "+CMGR:")) {
+            s->expect_pdu = 1;
+        }
+        return;
+    }
+    if (tag == TAG_CMGL) {
+        int idx = sms_parse_cmgl_index(line);
+        queue_push(s->inbox, &s->inbox_n, INBOX_MAX, idx);
+        return;
+    }
+    if (tag == TAG_CPBR) {
+        int idx = 0;
+        char number[SIM_NUM_MAX];
+        char name[SIM_NAME_MAX];
+        char kept[SIM_NAME_MAX];
+        char when[40];
+        if (pb_parse(line, &idx, number, sizeof number, name, sizeof name) != SIM_OK) {
+            return;
+        }
+        keep_name(s, number, name, kept, sizeof kept);
+        iso_now(s, when, sizeof when);
+        if (s->db != NULL) {
+            store_save_contact(s->db, number, kept, when);
+        }
+        return;
+    }
+    if (tag == TAG_HTTPREAD || s->act == ACT_HTTP) {
+        http_append(s, line);
+        return;
+    }
+    if (s->act == ACT_FTP || s->act == ACT_MAIL || s->act == ACT_SOCK || s->act == ACT_USSD) {
+        tool_line(s, line);
+    }
+}
+
+static void on_urc(session *s, const char *line) {
+    char result[16];
+    if (s->expect_pdu) {
+        on_pdu(s, line);
+        s->expect_pdu = 0;
+        return;
+    }
+    if (call_is_ring(line)) {
+        on_ring(s);
+        return;
+    }
+    if (sim_has(line, "+CLIP:")) {
+        on_clip(s, line);
+        return;
+    }
+    if (sim_has(line, "+CMTI:")) {
+        queue_push(s->inbox, &s->inbox_n, INBOX_MAX, sms_parse_cmti(line));
+        return;
+    }
+    if (sim_has(line, "+CMT:") || sim_has(line, "+CDS:")) {
+        s->expect_pdu = 1;
+        s->modem_index = -1;
+        return;
+    }
+    if (sim_has(line, "+CUSD:")) {
+        int status = 0;
+        if (ussd_parse(line, s->info.ussd, sizeof s->info.ussd, &status) == SIM_OK) {
+            emit(s, EV_USSD, s->info.ussd, NULL, status, 0, 0);
+        }
+        return;
+    }
+    if (call_result(line, result, sizeof result)) {
+        apply_unsolicited_call(s, result);
+        return;
+    }
+    if (s->info.paused) {
+        transcript_add(s, line, strlen(line));
+        transcript_add(s, "\n", 1);
+        emit(s, EV_SOCKET, line, NULL, 0, 0, 0);
+    }
+}
+
+static void on_prompt(session *s) {
+    const void *data;
+    size_t n;
+    if (s->payload_sent) {
+        fail_action(s, "Unexpected modem prompt");
+        return;
+    }
+    if (s->stage != NULL && s->script_i == s->stage_at) {
+        data = s->stage;
+        n = s->stage_len;
+    } else {
+        data = s->payload;
+        n = (size_t)s->payload_len;
+    }
+    if (n == 0 || write_raw(s, data, n) != SIM_OK) {
+        fail_action(s, "Failed to write the modem payload");
+        return;
+    }
+    s->payload_sent = 1;
+    if (s->script_i == s->stage_at) {
+        sim_free(s->stage);
+        s->stage = NULL;
+        s->stage_len = 0;
+        s->stage_at = -1;
+    }
+}
+
+static void finish_sms(session *s) {
+    char refs[64];
+    const char *status = "sent";
+    int count = s->sms_part;
+    refs[0] = '\0';
+    if (s->sms_failed) {
+        status = "failed";
+    }
+    if (count > 0) {
+        sms_refs_set(refs, sizeof refs, s->sms_mrs, count);
+    }
+    if (!s->sms_failed && count > 0) {
+        int i;
+        for (i = 0; i < 8; i++) {
+            if (s->reports[i].live) {
+                continue;
+            }
+            s->reports[i].live = 1;
+            s->reports[i].id = s->sms_id;
+            sim_copy(s->reports[i].refs, sizeof s->reports[i].refs, refs);
+            break;
+        }
+    }
+    if (s->db != NULL && s->sms_id > 0) {
+        store_update_message(s->db, s->sms_id, status, refs);
+    }
+    emit(s, EV_REFRESH, NULL, NULL, 0, 0, s->sms_id);
+    go_ready(s);
+}
+
+static void on_ok(session *s) {
+    int tag = current_tag(s);
+    if (tag == TAG_PROBE) {
+        caps_apply(&s->info.caps, s->script[s->script_i].cmd, 1);
+    }
+    if (s->act == ACT_PIN || s->act == ACT_PUK) {
+        s->pin_wait = 0;
+        if (s->has_saved) {
+            memcpy(s->script, s->saved, sizeof s->script);
+            s->script_n = s->saved_n;
+            s->script_i = s->saved_i;
+            s->has_saved = 0;
+            s->act = ACT_INIT;
+            send_step(s);
+            return;
+        }
+        go_ready(s);
+        return;
+    }
+    if (s->act == ACT_SMS_SEND && tag == TAG_CMGS) {
+        if (s->sms_mr_cur >= 0 && s->sms_part < SIM_PARTS_MAX) {
+            s->sms_mrs[s->sms_part] = s->sms_mr_cur;
+        } else {
+            s->sms_failed = 1;
+        }
+        s->sms_part++;
+        if (s->sms_failed || s->sms_part >= s->sms_parts) {
+            finish_sms(s);
+            return;
+        }
+        {
+            char cmd[64];
+            int len = cmgs_tpdu_len(s->sms_hex[s->sms_part]);
+            size_t hexlen;
+            if (len < 0) {
+                s->sms_failed = 1;
+                finish_sms(s);
+                return;
+            }
+            sim_fmt(cmd, sizeof cmd, "AT+CMGS=%d", len);
+            hexlen = strlen(s->sms_hex[s->sms_part]);
+            memcpy(s->payload, s->sms_hex[s->sms_part], hexlen);
+            s->payload[hexlen] = 0x1a;
+            s->payload_len = (int)hexlen + 1;
+            s->script_n = 0;
+            s->script_i = 0;
+            s->sms_mr_cur = -1;
+            if (script_add(s, cmd, TAG_CMGS, 60000) != 0) {
+                s->sms_failed = 1;
+                finish_sms(s);
+                return;
+            }
+            s->act = ACT_SMS_SEND;
+            send_step(s);
+        }
+        return;
+    }
+    if (s->act == ACT_SMS_SYNC && s->sync_step == 1) {
+        s->sync_step = 2;
+        s->script_n = 0;
+        s->script_i = 0;
+        if (script_add(s, "AT+CMGL=4", TAG_CMGL, 30000) != 0) {
+            fail_action(s, "SMS sync failed");
+            return;
+        }
+        s->act = ACT_SMS_SYNC;
+        send_step(s);
+        return;
+    }
+    if (s->act == ACT_SMS_SYNC && s->sync_step == 2) {
+        s->sync_step = 3;
+        s->script_n = 0;
+        s->script_i = 0;
+        s->phase = PH_READY;
+        s->act = ACT_NONE;
+        return;
+    }
+    if (s->pin_wait && s->act == ACT_INIT) {
+        s->script_i++;
+        s->phase = PH_READY;
+        s->act = ACT_INIT;
+        return;
+    }
+    advance(s);
+}
+
+static int soft_tag(int tag) {
+    if (tag == TAG_PROBE || tag == TAG_CNUM || tag == TAG_CSQ || tag == TAG_COPS) {
+        return 1;
+    }
+    if (tag == TAG_CEREG || tag == TAG_CREG || tag == TAG_CGPS || tag == TAG_HTTPREAD) {
+        return 1;
+    }
+    return 0;
+}
+
+static void on_error(session *s, const at_event *ev) {
+    int tag = current_tag(s);
+    char result[16];
+    const char *text = ev->text[0] != '\0' ? ev->text : "Modem command failed";
+    if (sim_has(ev->text, "CONNECT")) {
+        on_ok(s);
+        return;
+    }
+    if (call_result(ev->text, result, sizeof result)) {
+        apply_unsolicited_call(s, result);
+        return;
+    }
+    if (tag == TAG_PROBE) {
+        remember_unsupported(s, s->script[s->script_i].cmd);
+        advance(s);
+        return;
+    }
+    if (soft_tag(tag)) {
+        advance(s);
+        return;
+    }
+    if (s->act == ACT_PIN || s->act == ACT_PUK) {
+        int kind = s->act == ACT_PUK ? EV_PUK : EV_PIN;
+        if (s->has_saved) {
+            restore_saved(s);
+        } else {
+            s->script_n = 0;
+            s->script_i = 0;
+        }
+        s->pin_wait = 1;
+        s->phase = PH_READY;
+        s->act = ACT_INIT;
+        emit(s, kind, text, NULL, 0, s->info.pin_left, 0);
+        return;
+    }
+    if (s->act == ACT_SMS_SEND) {
+        s->sms_failed = 1;
+        if (s->sms_part < SIM_PARTS_MAX && s->sms_mr_cur >= 0) {
+            s->sms_mrs[s->sms_part] = s->sms_mr_cur;
+            s->sms_part++;
+        }
+        finish_sms(s);
+        return;
+    }
+    if (s->act == ACT_INIT) {
+        drop_link(s, text);
+        return;
+    }
+    emit(s, EV_ERROR, text, NULL, ev->code, 0, 0);
+    free_stage(s);
+    free_snap(s);
+    s->sync_step = 0;
+    go_ready(s);
+}
+
+static void handle_at(session *s, const at_event *ev) {
+    if (ev->kind == AT_LINE) {
+        on_line(s, ev->text);
+        return;
+    }
+    if (ev->kind == AT_URC) {
+        on_urc(s, ev->text);
+        return;
+    }
+    if (ev->kind == AT_PROMPT) {
+        on_prompt(s);
+        return;
+    }
+    if (ev->kind == AT_OK) {
+        on_ok(s);
+        return;
+    }
+    if (ev->kind == AT_DATA || ev->kind == AT_PAYLOAD) {
+        if (s->act == ACT_HTTP && ev->raw_len > 0) {
+            char tmp[129];
+            size_t n = ev->raw_len < 128 ? ev->raw_len : 128;
+            memcpy(tmp, ev->raw, n);
+            tmp[n] = '\0';
+            http_append(s, tmp);
+        }
+        if (s->info.paused && ev->raw_len > 0) {
+            transcript_add(s, (const char *)ev->raw, ev->raw_len);
+            emit(s, EV_SOCKET, NULL, NULL, 0, (int)ev->raw_len, 0);
+        }
+        return;
+    }
+    if (ev->kind == AT_TIMEOUT) {
+        if (s->act == ACT_INIT || !s->info.connected) {
+            drop_link(s, "Modem timed out");
+            return;
+        }
+        on_error(s, ev);
+        return;
+    }
+    if (ev->kind == AT_IO) {
+        drop_link(s, "Modem link failed");
+        return;
+    }
+    if (ev->kind == AT_ERROR) {
+        on_error(s, ev);
+        return;
+    }
+}
+
+static void open_gnss(session *s) {
+    int fd = -1;
+    if (s->gnss_path[0] == '\0' || s->io.serial_open == NULL) {
+        return;
+    }
+    if (s->io.serial_open(s->io.ctx, s->gnss_path, s->cfg.baud, &fd) != 0 || fd < 0) {
+        return;
+    }
+    s->gnss_fd = fd;
+}
+
+static void script_finished(session *s) {
+    int act = s->act;
+    int64_t now = 0;
+    s->script_n = 0;
+    s->script_i = 0;
+    s->payload_len = 0;
+    if (s->io.mono_ms != NULL) {
+        now = s->io.mono_ms(s->io.ctx);
+    }
+    if (act == ACT_INIT) {
+        s->info.connected = 1;
+        s->info.error[0] = '\0';
+        s->info.caps.links = MODEM_LINKS_DEFAULT;
+        s->info.caps.socket = 1;
+        s->backoff_step = 0;
+        s->next_status = now <= 0 ? 15000 : now + 15000;
+        open_gnss(s);
+        log_msg(s, "modem ready");
+        emit(s, EV_READY, s->info.own_number, s->info.unsupported, 0, s->info.rssi, 0);
+        go_ready(s);
+        return;
+    }
+    if (act == ACT_QUIT) {
+        close_quiet(s);
+        s->info.connected = 0;
+        s->info.gps_on = 0;
+        s->phase = PH_DOWN;
+        s->act = ACT_NONE;
+        emit(s, EV_QUIT, NULL, NULL, 0, 0, 0);
+        return;
+    }
+    if (act == ACT_DATA) {
+        if (s->data_goal == 0) {
+            s->info.data_up = 0;
+            s->info.data_internal = 0;
+            s->info.data_ip[0] = '\0';
+            emit(s, EV_DATA, "Data link is down", NULL, 0, 0, 0);
+        } else if (s->data_internal_goal) {
+            s->info.data_up = 1;
+            s->info.data_internal = 1;
+            emit(s, EV_DATA, s->info.data_ip, NULL, 0, 1, 0);
+        } else {
+            s->act = ACT_NONE;
+            s->phase = PH_READY;
+            {
+                host_plan plan;
+                int brought = -2;
+                int i;
+                if (s->netdev[0] == '\0' || data_host_plan(s->netdev, s->cfg.route, &plan) != SIM_OK) {
+                    emit(s, EV_ERROR, "No network interface for the modem", NULL, 0, 0, 0);
+                } else {
+                    brought = 0;
+                    for (i = 0; i < plan.n; i++) {
+                        char *argv[17];
+                        int a;
+                        int pid = -1;
+                        int fd = -1;
+                        int status = 0;
+                        char dump[128];
+                        int rc;
+                        for (a = 0; a < plan.step[i].argc && a < 16; a++) {
+                            argv[a] = plan.step[i].arg[a];
+                        }
+                        argv[a] = NULL;
+                        if (s->io.spawn == NULL) {
+                            rc = -1;
+                        } else {
+                            rc = s->io.spawn(s->io.ctx, argv, &pid, &fd);
+                        }
+                        if (rc != 0) {
+                            brought = -1;
+                            break;
+                        }
+                        if (s->io.read_fd != NULL && fd >= 0) {
+                            s->io.read_fd(s->io.ctx, fd, dump, sizeof dump);
+                        }
+                        if (s->io.wait_pid != NULL && pid >= 0) {
+                            if (s->io.wait_pid(s->io.ctx, pid, 4000, &status) != 0) {
+                                status = 1;
+                            }
+                        }
+                        if (s->io.close_fd != NULL && fd >= 0) {
+                            s->io.close_fd(s->io.ctx, fd);
+                        }
+                        if (status != 0 && i != 0) {
+                            emit(s, EV_ERROR, "NetworkManager could not start the LTE link", NULL, 0, 0, 0);
+                            brought = -2;
+                            break;
+                        }
+                        brought = 1;
+                    }
+                }
+                if (brought == -1 && s->netdev[0] != '\0') {
+                    host_argv dhcp;
+                    int which;
+                    int ok = 0;
+                    for (which = 0; which < 2 && !ok; which++) {
+                        char *argv[8];
+                        int a;
+                        int pid = -1;
+                        int fd = -1;
+                        int status = 0;
+                        if (data_dhcp_plan(s->netdev, which, &dhcp) != SIM_OK || s->io.spawn == NULL) {
+                            continue;
+                        }
+                        for (a = 0; a < dhcp.argc && a < 7; a++) {
+                            argv[a] = dhcp.arg[a];
+                        }
+                        argv[a] = NULL;
+                        if (s->io.spawn(s->io.ctx, argv, &pid, &fd) != 0) {
+                            continue;
+                        }
+                        if (s->io.wait_pid != NULL) {
+                            s->io.wait_pid(s->io.ctx, pid, 4000, &status);
+                        }
+                        if (s->io.close_fd != NULL && fd >= 0) {
+                            s->io.close_fd(s->io.ctx, fd);
+                        }
+                        if (status == 0) {
+                            ok = 1;
+                        }
+                    }
+                    if (ok) {
+                        emit(s, EV_DATA, data_ipv6_note(), NULL, 0, 0, 0);
+                    } else if (brought == -1) {
+                        emit(s, EV_ERROR, "NetworkManager is unavailable", NULL, 0, 0, 0);
+                    }
+                }
+                s->info.data_up = 1;
+                s->info.data_internal = 0;
+                if (brought > 0) {
+                    emit(s, EV_DATA, "Pi internet is up", NULL, 0, 0, 0);
+                }
+            }
+            go_ready(s);
+            return;
+        }
+    } else if (act == ACT_GPS) {
+        s->info.gps_on = s->gps_goal;
+        if (s->info.gps_on) {
+            s->next_gps = now <= 0 ? 2000 : now + 2000;
+        }
+        emit(s, EV_GPS, NULL, NULL, 0, s->info.gps.valid, 0);
+    } else if (act == ACT_USSD) {
+        emit(s, EV_USSD, s->info.ussd, NULL, 0, 0, 0);
+    } else if (act == ACT_HTTP) {
+        if (s->http_overflow) {
+            emit(s, EV_HTTP, "Response is larger than 1 MiB. Choose a file. It is not shown here.", NULL, 0,
+                 (int)s->http_len, 0);
+        } else {
+            emit(s, EV_HTTP, "HTTP response", NULL, 0, (int)s->http_len, 0);
+        }
+    } else if (act == ACT_FTP) {
+        emit(s, EV_FTP, s->info.last_tool, s->listen_note ? ftp_active_note() : NULL, 0, 0, 0);
+        s->listen_note = 0;
+    } else if (act == ACT_MAIL) {
+        emit(s, EV_MAIL, s->info.last_tool, NULL, 0, 0, 0);
+    } else if (act == ACT_SOCK) {
+        if (s->want_transparent) {
+            at_set_transparent(s->at, 1);
+            s->info.paused = 1;
+            emit(s, EV_PAUSED, k_pause, NULL, 0, 0, 0);
+        }
+        emit(s, EV_SOCKET, s->listen_note ? sock_cgnat_note() : s->info.last_tool, NULL, 0, 0, 0);
+        s->listen_note = 0;
+    } else if (act == ACT_PB) {
+        free_snap(s);
+        emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
+    } else if (act == ACT_CALL) {
+        if (s->call_ok_active) {
+            call_active(s);
+        } else if (s->call_result_pending[0] != '\0') {
+            finish_call(s, s->call_result_pending);
+        }
+    } else if (act == ACT_STATUS || act == ACT_USER) {
+        emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
+    } else if (act == ACT_SMS_SYNC && s->sync_step == 0) {
+        emit(s, EV_REFRESH, "SMS sync finished", NULL, 0, 0, 0);
+    }
+    go_ready(s);
+}
+
+static sim_status load_stage(session *s, const char *path) {
+    int64_t sz = 0;
+    size_t got = 0;
+    free_stage(s);
+    if (path == NULL || path[0] == '\0') {
+        return SIM_OK;
+    }
+    if (s->io.file_size == NULL || s->io.read_file == NULL) {
+        return SIM_ERR;
+    }
+    if (s->io.file_size(s->io.ctx, path, &sz) != 0) {
+        return SIM_ERR;
+    }
+    if (sz < 0 || sz > SIM_STAGE_MAX) {
+        return SIM_TRUNCATED;
+    }
+    s->stage = sim_alloc((size_t)sz + 1);
+    if (s->stage == NULL) {
+        return SIM_ERR;
+    }
+    if (s->io.read_file(s->io.ctx, path, (char *)s->stage, (size_t)sz + 1, &got) != 0) {
+        free_stage(s);
+        return SIM_ERR;
+    }
+    s->stage_len = got;
+    return SIM_OK;
+}
+
+static int begin_filled(session *s, int act) {
+    s->act = act;
+    s->script_i = 0;
+    if (s->script_n <= 0) {
+        emit(s, EV_ERROR, "Nothing to send", NULL, 0, 0, 0);
+        go_ready(s);
+        return -1;
+    }
+    return send_step(s) == SIM_OK ? 0 : -1;
+}
+
+static void adopt_list(session *s, const cmd_list *list, int timeout_ms) {
+    int i;
+    for (i = 0; i < list->n; i++) {
+        int tag = tag_of(list->cmd[i]);
+        if (list->prompt == i) {
+            tag = TAG_PROMPT;
+        }
+        if (script_add(s, list->cmd[i], tag, timeout_ms) != 0) {
+            break;
+        }
+    }
+    if (list->payload_len > 0 && list->payload_len <= (int)sizeof s->payload) {
+        memcpy(s->payload, list->payload, (size_t)list->payload_len);
+        s->payload_len = list->payload_len;
+    }
+}
+
+static int need_link(session *s) {
+    if (s->info.connected && !s->pin_wait) {
+        return 1;
+    }
+    emit(s, EV_ERROR, s->pin_wait ? "SIM PIN required" : "Modem is not connected", NULL, 0, 0, 0);
+    return 0;
+}
+
+static int cap_on(session *s, int on, const char *command) {
+    if (on) {
+        return 1;
+    }
+    emit(s, EV_ERROR, "This modem does not support that tool", command, 0, 0, 0);
+    return 0;
+}
+
+static sim_status select_ports(session *s) {
+    port_scan scan;
+    port_choice choice;
+    memset(&scan, 0, sizeof scan);
+    memset(&choice, 0, sizeof choice);
+    if (s->io.list_dir != NULL) {
+        if (ports_scan(&s->io, "/sys/bus/usb/devices", &scan) != SIM_OK) {
+            memset(&scan, 0, sizeof scan);
+        }
+    }
+    if (s->cfg.port[0] == '\0') {
+        if (scan.n <= 0) {
+            return SIM_ERR;
+        }
+        if (ports_classify(&s->io, scan.nodes, scan.n, s->cfg.baud, &choice) != SIM_OK || choice.at[0] == '\0') {
+            return SIM_ERR;
+        }
+        sim_copy(choice.netdev, sizeof choice.netdev, scan.netdev);
+        if (choice.usb[0] == '\0') {
+            sim_copy(choice.usb, sizeof choice.usb, scan.usb);
+        }
+    } else {
+        sim_copy(choice.at, sizeof choice.at, s->cfg.port);
+        sim_copy(choice.usb, sizeof choice.usb, scan.usb);
+        sim_copy(choice.netdev, sizeof choice.netdev, scan.netdev);
+    }
+    if (s->cfg.gnss_port[0] != '\0') {
+        sim_copy(choice.gnss, sizeof choice.gnss, s->cfg.gnss_port);
+    }
+    if (s->cfg.pcm_port[0] != '\0') {
+        sim_copy(choice.pcm, sizeof choice.pcm, s->cfg.pcm_port);
+    }
+    if (choice.at[0] == '\0') {
+        return SIM_ERR;
+    }
+    sim_copy(s->at_path, sizeof s->at_path, choice.at);
+    sim_copy(s->gnss_path, sizeof s->gnss_path, choice.gnss);
+    sim_copy(s->pcm_path, sizeof s->pcm_path, choice.pcm);
+    sim_copy(s->netdev, sizeof s->netdev, choice.netdev);
+    if (choice.usb[0] != '\0') {
+        sim_fmt(s->inhibit, sizeof s->inhibit, "/sys/bus/usb/devices/%s", choice.usb);
+    } else {
+        sim_copy(s->inhibit, sizeof s->inhibit, choice.at);
+    }
+    return SIM_OK;
+}
+
+static void build_init(session *s) {
+    cmd_list audio;
+    char note[160];
+    char level_cmd[32];
+    commands_reset(s);
+    s->info.unsupported[0] = '\0';
+    caps_init(&s->info.caps);
+    script_add(s, "AT", TAG_NONE, 5000);
+    script_add(s, "ATE0", TAG_NONE, 5000);
+    script_add(s, "AT+CMEE=2", TAG_NONE, 5000);
+    script_add(s, "AT+CMGF=0", TAG_NONE, 5000);
+    script_add(s, "AT+CNMI=2,1,0,0,0", TAG_NONE, 5000);
+    script_add(s, "AT+CLIP=1", TAG_NONE, 5000);
+    script_add(s, "AT+CRC=1", TAG_NONE, 5000);
+    script_add(s, "AT+CPIN?", TAG_CPIN, 5000);
+    note[0] = '\0';
+    if (audio_plan(s->cfg.audio_pi, s->cfg.pcm_port[0] != '\0' || s->pcm_path[0] != '\0', s->cfg.volume, &audio, note,
+                   sizeof note) == SIM_OK) {
+        int i;
+        for (i = 0; i < audio.n; i++) {
+            script_add(s, audio.cmd[i], TAG_NONE, 5000);
+        }
+        if (note[0] != '\0') {
+            emit(s, EV_ERROR, note, NULL, 0, 0, 0);
+        }
+    } else {
+        sim_fmt(level_cmd, sizeof level_cmd, "AT+CLVL=%d", s->cfg.volume);
+        script_add(s, "AT+CSDVC=1", TAG_NONE, 5000);
+        script_add(s, level_cmd, TAG_NONE, 5000);
+    }
+    script_add(s, "AT+CGPS=?", TAG_PROBE, 5000);
+    script_add(s, "AT+HTTPINIT=?", TAG_PROBE, 5000);
+    script_add(s, "AT$QCRMCALL=?", TAG_PROBE, 5000);
+    script_add(s, "AT+CFTPSSTART=?", TAG_PROBE, 5000);
+    script_add(s, "AT+SMTPSRV=?", TAG_PROBE, 5000);
+    script_add(s, "AT+CIPMUX?", TAG_PROBE, 5000);
+    script_add(s, "AT+CNUM", TAG_CNUM, 5000);
+}
+
+static void begin_connect(session *s) {
+    int fd = -1;
+    close_quiet(s);
+    s->info.connected = 0;
+    s->pin_wait = 0;
+    s->has_saved = 0;
+    sms_assembly_clear(&s->assembly);
+    if (s->cfg.baud <= 0) {
+        s->cfg.baud = 115200;
+    }
+    if (select_ports(s) != SIM_OK) {
+        drop_link(s, "No AT port found");
+        return;
+    }
+    if (mm_claim(&s->io, s->inhibit, &s->lease) != SIM_OK) {
+        drop_link(s, "ModemManager still owns the modem");
+        return;
+    }
+    if (s->io.serial_open == NULL || s->io.serial_open(s->io.ctx, s->at_path, s->cfg.baud, &fd) != 0 || fd < 0) {
+        drop_link(s, "Could not open the AT port");
+        return;
+    }
+    s->fd = fd;
+    at_reset(s->at);
+    at_bind(s->at, fd);
+    build_init(s);
+    s->act = ACT_INIT;
+    s->script_i = 0;
+    send_step(s);
+}
+
+static void send_first_cmgs(session *s) {
+    char cmd[64];
+    int len;
+    size_t hexlen;
+    s->sms_part = 0;
+    s->sms_failed = 0;
+    s->sms_mr_cur = -1;
+    len = cmgs_tpdu_len(s->sms_hex[0]);
+    if (len < 0) {
+        s->sms_failed = 1;
+        finish_sms(s);
+        return;
+    }
+    sim_fmt(cmd, sizeof cmd, "AT+CMGS=%d", len);
+    hexlen = strlen(s->sms_hex[0]);
+    commands_reset(s);
+    memcpy(s->payload, s->sms_hex[0], hexlen);
+    s->payload[hexlen] = 0x1a;
+    s->payload_len = (int)hexlen + 1;
+    if (script_add(s, cmd, TAG_CMGS, 60000) != 0) {
+        s->sms_failed = 1;
+        finish_sms(s);
+        return;
+    }
+    s->act = ACT_SMS_SEND;
+    send_step(s);
+}
+
+static int norm_or_error(session *s, const char *in, char *out, size_t n) {
+    if (number_normalize(in, out, n) != SIM_OK) {
+        emit(s, EV_ERROR, "That number is not valid", NULL, 0, 0, 0);
+        return -1;
+    }
+    return 0;
+}
+
+static void start_one(session *s, const sim_request *req) {
+    char cmd[SIM_CMD_LEN];
+    char number[SIM_NUM_MAX];
+    cmd_list list;
+    if (req->kind == REQ_START) {
+        if (!s->info.connected) {
+            begin_connect(s);
+        }
+        return;
+    }
+    if (req->kind == REQ_RETRY) {
+        s->backoff_step = 0;
+        s->backoff_until = 0;
+        begin_connect(s);
+        return;
+    }
+    if (req->kind == REQ_TICK) {
+        return;
+    }
+    if (req->kind == REQ_QUIT) {
+        if (s->info.paused && s->at != NULL) {
+            at_set_transparent(s->at, 0);
+            s->info.paused = 0;
+        }
+        if (!s->info.connected) {
+            s->phase = PH_DOWN;
+            emit(s, EV_QUIT, NULL, NULL, 0, 0, 0);
+            return;
+        }
+        commands_reset(s);
+        if (s->info.gps_on) {
+            script_add(s, "AT+CGPS=0", TAG_NONE, 5000);
+        }
+        if (s->cfg.quit_hangup && s->info.data_up) {
+            if (s->info.data_internal) {
+                script_add(s, "AT+NETCLOSE", TAG_NONE, 15000);
+            } else {
+                script_add(s, "AT$QCRMCALL=0,1", TAG_NONE, 15000);
+            }
+        }
+        if (s->script_n == 0) {
+            close_quiet(s);
+            s->info.connected = 0;
+            s->phase = PH_DOWN;
+            emit(s, EV_QUIT, NULL, NULL, 0, 0, 0);
+            return;
+        }
+        begin_filled(s, ACT_QUIT);
+        return;
+    }
+    if (req->kind == REQ_SEARCH) {
+        if (req->text[0] == '\0') {
+            s->search_on = 0;
+            s->search_pat[0] = '\0';
+        } else {
+            search_like(req->text, s->search_pat, sizeof s->search_pat);
+            s->search_on = 1;
+        }
+        emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
+        return;
+    }
+    if (req->kind == REQ_DELETE_MESSAGES) {
+        if (s->db != NULL && norm_or_error(s, req->text, number, sizeof number) == 0) {
+            store_delete_messages(s->db, number);
+            emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
+        }
+        return;
+    }
+    if (req->kind == REQ_SAVE_CONTACT) {
+        char when[40];
+        if (s->db == NULL || norm_or_error(s, req->text, number, sizeof number) != 0) {
+            return;
+        }
+        iso_now(s, when, sizeof when);
+        store_save_contact(s->db, number, req->name, when);
+        emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
+        return;
+    }
+    if (req->kind == REQ_SEEN) {
+        if (req->text[0] != '\0' && norm_or_error(s, req->text, number, sizeof number) == 0) {
+            sim_copy(s->focus_peer, sizeof s->focus_peer, number);
+            if (s->db != NULL) {
+                store_set_unread(s->db, number, 0);
+            }
+        }
+        s->call_focused = req->n1 ? 1 : 0;
+        emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
+        return;
+    }
+    if (s->pin_wait && req->kind != REQ_PIN && req->kind != REQ_PUK) {
+        emit(s, s->info.puk_left >= 0 ? EV_PUK : EV_PIN, "SIM PIN required", NULL, 0, s->info.pin_left, 0);
+        return;
+    }
+    if (!s->info.connected && req->kind != REQ_PIN && req->kind != REQ_PUK) {
+        emit(s, EV_ERROR, "Modem is not connected", NULL, 0, 0, 0);
+        return;
+    }
+    if (req->kind == REQ_PIN || req->kind == REQ_PUK) {
+        sim_status st;
+        if (req->kind == REQ_PIN) {
+            st = pin_command(req->text, cmd, sizeof cmd);
+        } else {
+            st = puk_command(req->text, req->extra, cmd, sizeof cmd);
+        }
+        if (st != SIM_OK) {
+            emit(s, EV_ERROR, "PIN or PUK was rejected", NULL, 0, 0, 0);
+            return;
+        }
+        commands_reset(s);
+        script_add(s, cmd, TAG_CPIN, 15000);
+        begin_filled(s, req->kind == REQ_PIN ? ACT_PIN : ACT_PUK);
+        return;
+    }
+    if (!need_link(s)) {
+        return;
+    }
+    if (req->kind == REQ_SEND_SMS) {
+        char when[40];
+        char line[128];
+        int count = 0;
+        if (norm_or_error(s, req->extra, number, sizeof number) != 0) {
+            return;
+        }
+        if (pdu_build_submits(number, req->text, 1, s->sms_hex, &count) != SIM_OK || count <= 0) {
+            emit(s, EV_ERROR, "That message cannot be sent", NULL, 0, 0, 0);
+            return;
+        }
+        iso_now(s, when, sizeof when);
+        s->sms_id = 0;
+        s->sms_parts = count;
+        sim_copy(s->sms_peer, sizeof s->sms_peer, number);
+        if (s->db == NULL ||
+            store_add_message(s->db, number, "out", req->text, when, "sending", count, "", &s->sms_id) != SIM_OK) {
+            emit(s, EV_ERROR, "Could not store the outgoing SMS", NULL, 0, 0, 0);
+            return;
+        }
+        log_sms_line(number, strlen(req->text), line, sizeof line);
+        log_msg(s, line);
+        send_first_cmgs(s);
+        return;
+    }
+    if (req->kind == REQ_SYNC_SMS) {
+        s->sync_mem = 1;
+        s->sync_step = 1;
+        s->inbox_n = 0;
+        commands_reset(s);
+        script_add(s, "AT+CPMS=\"ME\",\"ME\",\"ME\"", TAG_NONE, 10000);
+        begin_filled(s, ACT_SMS_SYNC);
+        return;
+    }
+    if (req->kind == REQ_DIAL) {
+        char when[40];
+        int64_t id = 0;
+        if (norm_or_error(s, req->text, number, sizeof number) != 0) {
+            return;
+        }
+        if (dial_command(number, cmd, sizeof cmd) != SIM_OK) {
+            emit(s, EV_ERROR, "That number is not valid", NULL, 0, 0, 0);
+            return;
+        }
+        sim_copy(s->info.call_peer, sizeof s->info.call_peer, number);
+        s->info.call_state = 3;
+        s->info.call_answered = 0;
+        iso_now(s, when, sizeof when);
+        if (s->db != NULL && store_add_call(s->db, number, "out", "dialing", when, &id) == SIM_OK) {
+            s->info.call_id = id;
+        }
+        s->call_ok_active = 1;
+        s->call_result_pending[0] = '\0';
+        commands_reset(s);
+        script_add(s, cmd, TAG_NONE, 120000);
+        emit(s, EV_CALL, number, NULL, 0, 3, s->info.call_id);
+        begin_filled(s, ACT_CALL);
+        return;
+    }
+    if (req->kind == REQ_ANSWER) {
+        answer_command(cmd, sizeof cmd);
+        s->call_ok_active = 1;
+        s->call_result_pending[0] = '\0';
+        commands_reset(s);
+        script_add(s, cmd, TAG_NONE, 30000);
+        begin_filled(s, ACT_CALL);
+        return;
+    }
+    if (req->kind == REQ_HANGUP || req->kind == REQ_DECLINE) {
+        const char *result = "ended";
+        hangup_command(cmd, sizeof cmd);
+        if (req->kind == REQ_DECLINE || (s->info.call_state == 1 && !s->info.call_answered)) {
+            result = "declined";
+        }
+        sim_copy(s->call_result_pending, sizeof s->call_result_pending, result);
+        s->call_ok_active = 0;
+        commands_reset(s);
+        script_add(s, cmd, TAG_NONE, 15000);
+        begin_filled(s, ACT_CALL);
+        return;
+    }
+    if (req->kind == REQ_IMPORT_PB) {
+        s->snap = sim_alloc(sizeof(store_contact) * 256);
+        s->snap_n = 0;
+        if (s->snap != NULL && s->db != NULL) {
+            int n = store_contacts(s->db, s->snap, 256);
+            s->snap_n = n > 0 ? n : 0;
+        }
+        commands_reset(s);
+        script_add(s, "AT+CPBS=\"SM\"", TAG_NONE, 5000);
+        script_add(s, "AT+CPBR=1,250", TAG_CPBR, 30000);
+        script_add(s, "AT+CPBS=\"ME\"", TAG_NONE, 5000);
+        script_add(s, "AT+CPBR=1,250", TAG_CPBR, 30000);
+        begin_filled(s, ACT_PB);
+        return;
+    }
+    if (req->kind == REQ_WRITE_PB || req->kind == REQ_DELETE_PB) {
+        const char *memory = req->n2 == 1 ? "ME" : "SM";
+        int truncated = 0;
+        if (pb_select_command(memory, cmd, sizeof cmd) != SIM_OK) {
+            emit(s, EV_ERROR, "Choose SIM or ME memory", NULL, 0, 0, 0);
+            return;
+        }
+        commands_reset(s);
+        script_add(s, cmd, TAG_NONE, 5000);
+        if (req->kind == REQ_DELETE_PB) {
+            if (pb_delete_command(req->n1, cmd, sizeof cmd) != SIM_OK) {
+                emit(s, EV_ERROR, "Phonebook index is missing", NULL, 0, 0, 0);
+                return;
+            }
+        } else {
+            if (norm_or_error(s, req->text, number, sizeof number) != 0) {
+                return;
+            }
+            if (pb_write_command(req->n1, number, req->name, &truncated, cmd, sizeof cmd) != SIM_OK) {
+                emit(s, EV_ERROR, "Could not write that contact", NULL, 0, 0, 0);
+                return;
+            }
+            if (truncated) {
+                emit(s, EV_ERROR, "Name was truncated to 14 characters", NULL, 0, 0, 0);
+            }
+        }
+        script_add_auto(s, cmd, 10000);
+        begin_filled(s, ACT_PB);
+        return;
+    }
+    if (req->kind == REQ_DATA_UP) {
+        if (req->n1 == 0 && s->info.data_up && s->info.data_internal) {
+            emit(s, EV_ERROR, "Disconnect the modem data stack first", NULL, 0, 0, 0);
+            return;
+        }
+        if (req->n1 == 1 && s->info.data_up && !s->info.data_internal) {
+            emit(s, EV_ERROR, "Disconnect Pi internet first", NULL, 0, 0, 0);
+            return;
+        }
+        if (!cap_on(s, s->info.caps.data, "AT$QCRMCALL=?")) {
+            return;
+        }
+        if (data_up_plan(&s->cfg, req->n1, &list) != SIM_OK) {
+            emit(s, EV_ERROR, "Could not build the data commands", NULL, 0, 0, 0);
+            return;
+        }
+        s->data_goal = 1;
+        s->data_internal_goal = req->n1 ? 1 : 0;
+        commands_reset(s);
+        adopt_list(s, &list, 60000);
+        begin_filled(s, ACT_DATA);
+        return;
+    }
+    if (req->kind == REQ_DATA_DOWN) {
+        if (data_down_plan(s->info.data_internal, &list) != SIM_OK) {
+            emit(s, EV_ERROR, "Could not build the data commands", NULL, 0, 0, 0);
+            return;
+        }
+        s->data_goal = 0;
+        commands_reset(s);
+        adopt_list(s, &list, 30000);
+        begin_filled(s, ACT_DATA);
+        return;
+    }
+    if (req->kind == REQ_GPS_START || req->kind == REQ_GPS_STOP) {
+        if (!cap_on(s, s->info.caps.gps, "AT+CGPS=?")) {
+            return;
+        }
+        gps_power_command(req->kind == REQ_GPS_START, cmd, sizeof cmd);
+        s->gps_goal = req->kind == REQ_GPS_START;
+        commands_reset(s);
+        script_add(s, cmd, TAG_NONE, 10000);
+        begin_filled(s, ACT_GPS);
+        return;
+    }
+    if (req->kind == REQ_USSD || req->kind == REQ_USSD_CANCEL) {
+        sim_status st;
+        if (req->kind == REQ_USSD) {
+            st = ussd_command(req->text, cmd, sizeof cmd);
+        } else {
+            st = ussd_cancel_command(cmd, sizeof cmd);
+        }
+        if (st != SIM_OK) {
+            emit(s, EV_ERROR, "USSD text was rejected", NULL, 0, 0, 0);
+            return;
+        }
+        tool_clear(s);
+        commands_reset(s);
+        script_add(s, cmd, TAG_CUSD, 30000);
+        begin_filled(s, ACT_USSD);
+        return;
+    }
+    if (req->kind == REQ_HTTP) {
+        sim_status st;
+        if (!cap_on(s, s->info.caps.http, "AT+HTTPINIT=?")) {
+            return;
+        }
+        st = http_form(req->name, req->extra, req->path, req->text, &list);
+        if (st == SIM_TRUNCATED) {
+            emit(s, EV_ERROR, "HTTP body is too long", NULL, 0, 0, 0);
+            return;
+        }
+        if (st != SIM_OK) {
+            emit(s, EV_ERROR, "HTTP request was rejected", NULL, 0, 0, 0);
+            return;
+        }
+        http_reset(s);
+        tool_clear(s);
+        commands_reset(s);
+        adopt_list(s, &list, 60000);
+        begin_filled(s, ACT_HTTP);
+        return;
+    }
+    if (req->kind == REQ_HTTP_CONSOLE) {
+        if (!http_allowed(req->text)) {
+            emit(s, EV_ERROR, "That AT command is not in the HTTP allowlist", NULL, 0, 0, 0);
+            return;
+        }
+        commands_reset(s);
+        script_add_auto(s, req->text[0] == 'A' ? req->text : req->text, 30000);
+        if (req->text[0] != 'A') {
+            s->script_n = 0;
+            sim_fmt(cmd, sizeof cmd, "AT+%s", req->text[0] == '+' ? req->text + 1 : req->text);
+            script_add_auto(s, cmd, 30000);
+        }
+        begin_filled(s, ACT_HTTP);
+        return;
+    }
+    if (req->kind == REQ_FTP) {
+        sim_status st;
+        if (!cap_on(s, s->info.caps.ftp, "AT+CFTPSSTART=?")) {
+            return;
+        }
+        if (req->n2) {
+            tool_line(s, ftp_active_note());
+            s->listen_note = 1;
+        }
+        if (req->n1 == FTP_PUT) {
+            st = load_stage(s, req->path);
+            if (st == SIM_TRUNCATED) {
+                emit(s, EV_ERROR, "File is larger than the 5 MiB staging cap", NULL, 0, 0, 0);
+                return;
+            }
+            if (st != SIM_OK && req->path[0] != '\0') {
+                emit(s, EV_ERROR, "Could not read the local file", NULL, 0, 0, 0);
+                return;
+            }
+        }
+        st = ftp_plan(&s->cfg, req->n1, req->n2, req->n3, req->extra, &list);
+        if (st != SIM_OK) {
+            emit(s, EV_ERROR, "FTP settings are incomplete", NULL, 0, 0, 0);
+            free_stage(s);
+            return;
+        }
+        commands_reset(s);
+        if (s->stage != NULL) {
+            sim_fmt(cmd, sizeof cmd, "AT+CFTRANRX=\"C:/sim7600-stage.bin\",%d", (int)s->stage_len);
+            s->stage_at = s->script_n;
+            script_add(s, cmd, TAG_PROMPT, 60000);
+        }
+        adopt_list(s, &list, 60000);
+        if (s->stage != NULL) {
+            script_add(s, "AT+FSDEL=\"C:/sim7600-stage.bin\"", TAG_NONE, 10000);
+        }
+        begin_filled(s, ACT_FTP);
+        return;
+    }
+    if (req->kind == REQ_MAIL_SEND || req->kind == REQ_MAIL_LIST || req->kind == REQ_MAIL_READ ||
+        req->kind == REQ_MAIL_DELETE) {
+        sim_status st = SIM_ERR;
+        if (!cap_on(s, s->info.caps.mail, "AT+SMTPSRV=?")) {
+            return;
+        }
+        if (req->kind == REQ_MAIL_SEND && req->path[0] != '\0') {
+            st = load_stage(s, req->path);
+            if (st == SIM_TRUNCATED) {
+                emit(s, EV_ERROR, "Attachment is larger than the 5 MiB staging cap", NULL, 0, 0, 0);
+                return;
+            }
+            if (st != SIM_OK) {
+                emit(s, EV_ERROR, "Could not read the attachment", NULL, 0, 0, 0);
+                return;
+            }
+        }
+        if (req->kind == REQ_MAIL_SEND) {
+            st = mail_send_plan(&s->cfg, req->extra, req->name, req->text, s->stage != NULL ? "sim7600-stage.bin" : NULL,
+                                &list);
+        } else if (req->kind == REQ_MAIL_LIST) {
+            st = mail_list_plan(&s->cfg, &list);
+        } else if (req->kind == REQ_MAIL_READ) {
+            st = mail_read_plan(&s->cfg, req->n1, &list);
+        } else {
+            st = mail_delete_plan(&s->cfg, req->n1, &list);
+        }
+        if (st == SIM_TRUNCATED) {
+            emit(s, EV_ERROR, "Message body is too long", NULL, 0, 0, 0);
+            free_stage(s);
+            return;
+        }
+        if (st != SIM_OK) {
+            emit(s, EV_ERROR, "Mail settings are incomplete", NULL, 0, 0, 0);
+            free_stage(s);
+            return;
+        }
+        tool_clear(s);
+        commands_reset(s);
+        if (s->stage != NULL) {
+            sim_fmt(cmd, sizeof cmd, "AT+CFTRANRX=\"C:/sim7600-stage.bin\",%d", (int)s->stage_len);
+            s->stage_at = s->script_n;
+            script_add(s, cmd, TAG_PROMPT, 60000);
+        }
+        adopt_list(s, &list, 60000);
+        if (s->stage != NULL) {
+            script_add(s, "AT+FSDEL=\"C:/sim7600-stage.bin\"", TAG_NONE, 10000);
+        }
+        begin_filled(s, ACT_MAIL);
+        return;
+    }
+    if (req->kind == REQ_SOCKET_ESCAPE) {
+        if (s->at != NULL) {
+            at_write(s->at, "+++", 3);
+            at_set_transparent(s->at, 0);
+        }
+        s->info.paused = 0;
+        s->want_transparent = 0;
+        emit(s, EV_PAUSED, "AT port resumed", NULL, 0, 0, 0);
+        go_ready(s);
+        return;
+    }
+    if (req->kind == REQ_SOCKET_OPEN || req->kind == REQ_SOCKET_LISTEN || req->kind == REQ_SOCKET_SEND ||
+        req->kind == REQ_SOCKET_CLOSE) {
+        sock_request sk;
+        sim_status st;
+        memset(&sk, 0, sizeof sk);
+        if (req->kind == REQ_SOCKET_SEND) {
+            uint8_t raw[SIM_BODY_MAX];
+            size_t got = 0;
+            if (req->n2) {
+                if (hex_decode(req->text, raw, sizeof raw, &got) != SIM_OK) {
+                    emit(s, EV_ERROR, "Hex payload must be even and hexadecimal", NULL, 0, 0, 0);
+                    return;
+                }
+            } else {
+                got = strlen(req->text);
+                if (got == 0 || got > sizeof raw) {
+                    emit(s, EV_ERROR, "Socket payload was rejected", NULL, 0, 0, 0);
+                    return;
+                }
+                memcpy(raw, req->text, got);
+            }
+            st = sock_send_plan(req->n1, (int)got, &list);
+            if (st != SIM_OK) {
+                emit(s, EV_ERROR, "Socket send was rejected", NULL, 0, 0, 0);
+                return;
+            }
+            commands_reset(s);
+            memcpy(s->payload, raw, got);
+            s->payload_len = (int)got;
+            adopt_list(s, &list, 30000);
+            begin_filled(s, ACT_SOCK);
+            return;
+        }
+        if (req->kind == REQ_SOCKET_CLOSE) {
+            st = sock_close_plan(req->n1, &list);
+            if (st != SIM_OK) {
+                emit(s, EV_ERROR, "Socket close was rejected", NULL, 0, 0, 0);
+                return;
+            }
+            commands_reset(s);
+            adopt_list(s, &list, 15000);
+            begin_filled(s, ACT_SOCK);
+            return;
+        }
+        sk.link = req->n1;
+        sk.port = req->n2;
+        sk.udp = (req->n3 & SOCKF_UDP) ? 1 : 0;
+        sk.listen = (req->kind == REQ_SOCKET_LISTEN || (req->n3 & SOCKF_LISTEN)) ? 1 : 0;
+        sk.tls = (req->n3 & SOCKF_TLS) ? 1 : 0;
+        sk.verify = (req->n3 & SOCKF_VERIFY_OFF) ? 0 : 1;
+        sk.transparent = (req->n3 & SOCKF_TRANSPARENT) ? 1 : 0;
+        sim_copy(sk.host, sizeof sk.host, req->extra);
+        if (req->path[0] != '\0') {
+            sim_copy(sk.ca, sizeof sk.ca, req->path);
+        } else {
+            sim_copy(sk.ca, sizeof sk.ca, s->cfg.tls_ca);
+        }
+        sim_copy(sk.cert, sizeof sk.cert, s->cfg.tls_cert);
+        sim_copy(sk.key, sizeof sk.key, s->cfg.tls_key);
+        st = sock_open_plan(&sk, &list);
+        if (st != SIM_OK) {
+            emit(s, EV_ERROR, "Socket settings were rejected", NULL, 0, 0, 0);
+            return;
+        }
+        s->want_transparent = sk.transparent;
+        s->listen_note = sk.listen;
+        tool_clear(s);
+        if (sk.listen) {
+            tool_line(s, sock_cgnat_note());
+        }
+        if (sk.tls && !sk.verify) {
+            tool_line(s, "TLS certificate checks are off for this connection");
+        }
+        commands_reset(s);
+        adopt_list(s, &list, 60000);
+        begin_filled(s, ACT_SOCK);
+        return;
+    }
+    if (req->kind == REQ_AUDIO) {
+        char note[160];
+        s->cfg.audio_pi = req->n1 ? 1 : 0;
+        note[0] = '\0';
+        if (audio_plan(s->cfg.audio_pi, s->pcm_path[0] != '\0', s->cfg.volume, &list, note, sizeof note) != SIM_OK) {
+            emit(s, EV_ERROR, "Volume must be from 0 to 5", NULL, 0, 0, 0);
+            return;
+        }
+        if (note[0] != '\0') {
+            emit(s, EV_ERROR, note, NULL, 0, 0, 0);
+        }
+        commands_reset(s);
+        adopt_list(s, &list, 5000);
+        begin_filled(s, ACT_USER);
+        return;
+    }
+    if (req->kind == REQ_VOLUME) {
+        if (req->n1 < 0 || req->n1 > 5) {
+            emit(s, EV_ERROR, "Volume must be from 0 to 5", NULL, 0, 0, 0);
+            return;
+        }
+        s->cfg.volume = req->n1;
+        sim_fmt(cmd, sizeof cmd, "AT+CLVL=%d", req->n1);
+        commands_reset(s);
+        script_add(s, cmd, TAG_NONE, 5000);
+        begin_filled(s, ACT_USER);
+        return;
+    }
+    emit(s, EV_ERROR, "Unsupported request", NULL, 0, 0, 0);
+}
+
+static int pump_maint(session *s) {
+    char cmd[64];
+    int idx;
+    if (s->phase != PH_READY || !s->info.connected || s->pin_wait || s->info.paused) {
+        return 0;
+    }
+    if (s->req_count > 0) {
+        return 0;
+    }
+    idx = queue_pop(s->delq, &s->del_n);
+    if (idx >= 0) {
+        sim_fmt(cmd, sizeof cmd, "AT+CMGD=%d", idx);
+        commands_reset(s);
+        script_add(s, cmd, TAG_NONE, 10000);
+        begin_filled(s, ACT_MAINT);
+        return 1;
+    }
+    idx = queue_pop(s->inbox, &s->inbox_n);
+    if (idx >= 0) {
+        s->modem_index = idx;
+        sim_fmt(cmd, sizeof cmd, "AT+CMGR=%d", idx);
+        commands_reset(s);
+        script_add(s, cmd, TAG_CMGR, 15000);
+        begin_filled(s, ACT_MAINT);
+        return 1;
+    }
+    if (s->sync_step == 3) {
+        if (s->sync_mem == 1) {
+            s->sync_mem = 2;
+            s->sync_step = 1;
+            commands_reset(s);
+            script_add(s, "AT+CPMS=\"SM\",\"SM\",\"SM\"", TAG_NONE, 10000);
+            begin_filled(s, ACT_SMS_SYNC);
+            return 1;
+        }
+        s->sync_step = 0;
+        s->sync_mem = 0;
+        emit(s, EV_REFRESH, "SMS sync finished", NULL, 0, 0, 0);
+    }
+    return 0;
+}
+
+static void maybe_status(session *s) {
+    int64_t now;
+    if (s->phase != PH_READY || !s->info.connected || s->pin_wait || s->info.paused || s->req_count > 0) {
+        return;
+    }
+    if (s->io.mono_ms == NULL) {
+        return;
+    }
+    now = s->io.mono_ms(s->io.ctx);
+    if (now <= 0) {
+        return;
+    }
+    if (s->info.gps_on && now >= s->next_gps) {
+        s->next_gps = now + 2000;
+        commands_reset(s);
+        script_add(s, "AT+CGPSINFO", TAG_CGPS, 5000);
+        begin_filled(s, ACT_STATUS);
+        return;
+    }
+    if (now >= s->next_status) {
+        s->next_status = now + 15000;
+        commands_reset(s);
+        script_add(s, "AT+CSQ", TAG_CSQ, 5000);
+        script_add(s, "AT+COPS?", TAG_COPS, 5000);
+        script_add(s, "AT+CEREG?", TAG_CEREG, 5000);
+        script_add(s, "AT+CREG?", TAG_CREG, 5000);
+        begin_filled(s, ACT_STATUS);
+    }
+}
+
+static void pump_audio(session *s) {
+    uint8_t frame[320];
+    int n;
+    if (s->info.call_state != 2 || !s->pcm_on || s->pcm_fd < 0) {
+        return;
+    }
+    if (s->io.serial_read == NULL || s->io.pcm_write == NULL || s->io.pcm_read == NULL || s->io.serial_write == NULL) {
+        return;
+    }
+    n = s->io.serial_read(s->io.ctx, s->pcm_fd, frame, sizeof frame, 0);
+    if (n == (int)sizeof frame) {
+        s->io.pcm_write(s->io.ctx, frame, sizeof frame);
+    }
+    n = s->io.pcm_read(s->io.ctx, frame, sizeof frame);
+    if (n == (int)sizeof frame) {
+        s->io.serial_write(s->io.ctx, s->pcm_fd, frame, sizeof frame);
+    }
+}
+
+static void read_gnss(session *s) {
+    char buf[128];
+    int n;
+    int i;
+    if (!s->info.gps_on || s->gnss_fd < 0 || s->io.serial_read == NULL) {
+        return;
+    }
+    n = s->io.serial_read(s->io.ctx, s->gnss_fd, buf, sizeof buf, 0);
+    if (n <= 0) {
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        char c = buf[i];
+        if (c == '\n' || c == '\r') {
+            if (s->gnss_len > 0) {
+                gps_fix fix;
+                s->gnss_acc[s->gnss_len] = '\0';
+                if (nmea_parse(s->gnss_acc, &fix) == SIM_OK && fix.valid) {
+                    s->info.gps = fix;
+                    emit(s, EV_GPS, NULL, NULL, 0, 1, 0);
+                }
+            }
+            s->gnss_len = 0;
+            continue;
+        }
+        if (s->gnss_len + 1 < sizeof s->gnss_acc) {
+            s->gnss_acc[s->gnss_len++] = c;
+        } else {
+            s->gnss_len = 0;
+        }
+    }
+}
+
+static void maybe_backoff(session *s) {
+    int64_t now;
+    if (s->phase != PH_BACKOFF || s->io.mono_ms == NULL) {
+        return;
+    }
+    now = s->io.mono_ms(s->io.ctx);
+    if (now <= 0 || now < s->backoff_until) {
+        return;
+    }
+    begin_connect(s);
+}
+
+static int pop_request(session *s, sim_request *req) {
+    if (s->req_count <= 0) {
+        return 0;
+    }
+    *req = s->reqs[s->req_head];
+    s->req_head = (s->req_head + 1) % REQ_Q;
+    s->req_count--;
+    return 1;
+}
+
+static void drive(session *s) {
+    if (s->phase == PH_WAIT) {
+        at_event ev;
+        int rc;
+        if (s->at == NULL) {
+            return;
+        }
+        rc = at_poll(s->at, &ev);
+        if (rc > 0) {
+            handle_at(s, &ev);
+        }
+        return;
+    }
+    if (s->info.paused && s->phase == PH_READY && s->at != NULL) {
+        at_event ev;
+        if (at_poll(s->at, &ev) > 0) {
+            handle_at(s, &ev);
+            return;
+        }
+    }
+    if (s->phase == PH_READY || s->phase == PH_DOWN || s->phase == PH_BACKOFF) {
+        sim_request req;
+        if (pop_request(s, &req)) {
+            start_one(s, &req);
+            return;
+        }
+    }
+    if (s->phase == PH_BACKOFF) {
+        maybe_backoff(s);
+        return;
+    }
+    if (s->phase == PH_READY) {
+        if (pump_maint(s)) {
+            return;
+        }
+        maybe_status(s);
+        pump_audio(s);
+        read_gnss(s);
+    }
+}
+
+session *session_new(const platform *io, const app_config *cfg, store *db) {
+    session *s;
+    if (io == NULL || cfg == NULL) {
+        return NULL;
+    }
+    s = sim_alloc(sizeof *s);
+    if (s == NULL) {
+        return NULL;
+    }
+    s->io = *io;
+    s->cfg = *cfg;
+    s->db = db;
+    s->fd = -1;
+    s->gnss_fd = -1;
+    s->pcm_fd = -1;
+    s->lease.pid = -1;
+    s->lease.fd = -1;
+    s->stage_at = -1;
+    s->modem_index = -1;
+    s->info.rssi = -1;
+    s->info.pin_left = -1;
+    s->info.puk_left = -1;
+    s->next_status = 15000;
+    s->next_gps = 2000;
+    caps_init(&s->info.caps);
+    sms_assembly_init(&s->assembly);
+    s->at = at_new(&s->io);
+    if (s->at == NULL) {
+        sim_free(s);
+        return NULL;
+    }
+    return s;
+}
+
+void session_free(session *s) {
+    if (s == NULL) {
+        return;
+    }
+    close_quiet(s);
+    at_close(s->at);
+    sim_free(s->http);
+    sim_free(s->sock_log);
+    free_stage(s);
+    free_snap(s);
+    sim_free(s);
+}
+
+void session_set_config(session *s, const app_config *cfg) {
+    if (s == NULL || cfg == NULL) {
+        return;
+    }
+    s->cfg = *cfg;
+}
+
+sim_status session_request(session *s, const sim_request *req) {
+    if (s == NULL || req == NULL) {
+        return SIM_ERR;
+    }
+    if (s->info.paused && req->kind != REQ_SOCKET_ESCAPE && req->kind != REQ_TICK && req->kind != REQ_QUIT) {
+        emit(s, EV_ERROR, "The AT port is paused for a transparent socket", NULL, 0, 0, 0);
+        return SIM_BUSY;
+    }
+    if (s->req_count >= REQ_Q) {
+        return SIM_BUSY;
+    }
+    s->reqs[s->req_tail] = *req;
+    s->req_tail = (s->req_tail + 1) % REQ_Q;
+    s->req_count++;
+    return SIM_OK;
+}
+
+int session_poll(session *s, session_event *ev) {
+    if (s == NULL || ev == NULL) {
+        return -1;
+    }
+    if (pop_event(s, ev)) {
+        return 1;
+    }
+    drive(s);
+    if (pop_event(s, ev)) {
+        return 1;
+    }
+    return 0;
+}
+
+const char *session_payload(const session *s, size_t *len) {
+    if (s == NULL) {
+        return NULL;
+    }
+    if (s->http != NULL && s->http_len > 0) {
+        if (len != NULL) {
+            *len = s->http_len;
+        }
+        return s->http;
+    }
+    if (s->sock_log != NULL && s->sock_len > 0) {
+        if (len != NULL) {
+            *len = s->sock_len;
+        }
+        return s->sock_log;
+    }
+    if (len != NULL) {
+        *len = strlen(s->info.last_tool);
+    }
+    return s->info.last_tool;
+}
+
+const char *session_socket_log(const session *s, size_t *len) {
+    if (s == NULL || s->sock_log == NULL || s->sock_len == 0) {
+        if (len != NULL) {
+            *len = 0;
+        }
+        return "";
+    }
+    if (len != NULL) {
+        *len = s->sock_len;
+    }
+    return s->sock_log;
+}
+
+int session_contacts(session *s, store_contact *out, int max) {
+    if (s == NULL || s->db == NULL) {
+        return -1;
+    }
+    return store_contacts(s->db, out, max);
+}
+
+int session_messages(session *s, const char *peer, store_message *out, int max) {
+    if (s == NULL || s->db == NULL) {
+        return -1;
+    }
+    return store_messages(s->db, peer, out, max);
+}
+
+int session_calls(session *s, store_call *out, int max) {
+    if (s == NULL || s->db == NULL) {
+        return -1;
+    }
+    return store_calls(s->db, out, max);
+}
+
+int session_search_results(session *s, store_message *out, int max) {
+    if (s == NULL || s->db == NULL || !s->search_on) {
+        return -1;
+    }
+    return store_search(s->db, s->search_pat, out, max);
+}
+
+void session_info_copy(const session *s, session_info *out) {
+    if (s == NULL || out == NULL) {
+        return;
+    }
+    *out = s->info;
+}
+
+store *session_db(session *s) {
+    if (s == NULL) {
+        return NULL;
+    }
+    return s->db;
+}

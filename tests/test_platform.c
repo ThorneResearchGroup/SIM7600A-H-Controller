@@ -1,0 +1,151 @@
+#define _XOPEN_SOURCE 700
+
+#include <alsa/asoundlib.h>
+#include <cmocka.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "sim7600/platform.h"
+#include "sim7600/str.h"
+
+int __wrap_snd_pcm_open(snd_pcm_t **pcmp, const char *name, snd_pcm_stream_t stream, int mode) {
+    (void)name;
+    (void)stream;
+    (void)mode;
+    *pcmp = (snd_pcm_t *)(intptr_t)1;
+    return 0;
+}
+
+int __wrap_snd_pcm_set_params(snd_pcm_t *pcm, snd_pcm_format_t format, snd_pcm_access_t access, unsigned int channels,
+                              unsigned int rate, int soft_resample, unsigned int latency) {
+    (void)pcm;
+    (void)format;
+    (void)access;
+    (void)channels;
+    (void)rate;
+    (void)soft_resample;
+    (void)latency;
+    return 0;
+}
+
+snd_pcm_sframes_t __wrap_snd_pcm_writei(snd_pcm_t *pcm, const void *buffer, snd_pcm_uframes_t size) {
+    (void)pcm;
+    (void)buffer;
+    return (snd_pcm_sframes_t)size;
+}
+
+snd_pcm_sframes_t __wrap_snd_pcm_readi(snd_pcm_t *pcm, void *buffer, snd_pcm_uframes_t size) {
+    (void)pcm;
+    memset(buffer, 0, size * 2);
+    return (snd_pcm_sframes_t)size;
+}
+
+int __wrap_snd_pcm_close(snd_pcm_t *pcm) {
+    (void)pcm;
+    return 0;
+}
+
+static void test_files_and_process(void **state) {
+    posix_state *ps;
+    platform io;
+    char dir[] = "/tmp/sim7600-posix-XXXXXX";
+    char path[512];
+    char nested[512];
+    char buf[64];
+    size_t got = 0;
+    int64_t sz = 0;
+    char names[8][64];
+    int count = 0;
+    int pid = -1;
+    int fd = -1;
+    int status = 1;
+    char *argv[] = {"/bin/echo", "hello-sim", NULL};
+    uint8_t frame[320];
+    char utc[40];
+    int master;
+    int serial = -1;
+    char *slave;
+    (void)state;
+
+    assert_non_null(mkdtemp(dir));
+    ps = posix_state_new();
+    assert_non_null(ps);
+    platform_posix_init(&io, ps);
+    assert_true(io.mono_ms(io.ctx) > 0);
+    io.iso_utc(io.ctx, utc, sizeof utc);
+    assert_non_null(strchr(utc, 'T'));
+    assert_int_equal(utc[strlen(utc) - 1], 'Z');
+
+    snprintf(path, sizeof path, "%s/note.txt", dir);
+    assert_int_equal(io.write_file(io.ctx, path, "abc", 3, 0600), 0);
+    assert_int_equal(io.read_file(io.ctx, path, buf, sizeof buf, &got), 0);
+    assert_int_equal(got, 3);
+    assert_string_equal(buf, "abc");
+    assert_int_equal(io.file_size(io.ctx, path, &sz), 0);
+    assert_int_equal(sz, 3);
+    assert_int_equal(io.append_file(io.ctx, path, "de", 2, 0600), 0);
+    assert_int_equal(io.read_file(io.ctx, "/no/such/sim7600-file", buf, sizeof buf, &got), 1);
+    snprintf(nested, sizeof nested, "%s/sub/inner", dir);
+    assert_int_equal(io.mkdirs(io.ctx, nested, 0700), 0);
+    snprintf(nested, sizeof nested, "%s/sub/renamed.txt", dir);
+    assert_int_equal(io.rename_path(io.ctx, path, nested), 0);
+    assert_int_equal(io.list_dir(io.ctx, dir, names, 8, &count), 0);
+    assert_true(count >= 1);
+
+    assert_int_equal(io.spawn(io.ctx, argv, &pid, &fd), 0);
+    assert_true(pid > 0);
+    got = 0;
+    buf[0] = '\0';
+    while (got + 1 < sizeof buf) {
+        int n = io.read_fd(io.ctx, fd, buf + got, sizeof buf - 1 - got);
+        if (n <= 0) {
+            break;
+        }
+        got += (size_t)n;
+        buf[got] = '\0';
+        if (strchr(buf, '\n') != NULL) {
+            break;
+        }
+    }
+    assert_non_null(strstr(buf, "hello-sim"));
+    assert_int_equal(io.wait_pid(io.ctx, pid, 2000, &status), 0);
+    assert_int_equal(status, 0);
+    io.close_fd(io.ctx, fd);
+
+    assert_int_equal(io.pcm_open(io.ctx, "default"), 0);
+    memset(frame, 1, sizeof frame);
+    assert_int_equal(io.pcm_write(io.ctx, frame, sizeof frame), 320);
+    assert_int_equal(io.pcm_read(io.ctx, frame, sizeof frame), 320);
+    io.pcm_close(io.ctx);
+
+    master = posix_openpt(O_RDWR | O_NOCTTY);
+    assert_true(master >= 0);
+    assert_int_equal(grantpt(master), 0);
+    assert_int_equal(unlockpt(master), 0);
+    slave = ptsname(master);
+    assert_non_null(slave);
+    assert_int_equal(io.serial_open(io.ctx, slave, 115200, &serial), 0);
+    assert_int_equal(write(master, "ping", 4), 4);
+    got = 0;
+    buf[0] = '\0';
+    {
+        int n = io.serial_read(io.ctx, serial, buf, sizeof buf, 500);
+        assert_true(n >= 4);
+        buf[n] = '\0';
+        assert_non_null(strstr(buf, "ping"));
+    }
+    assert_int_equal(io.serial_write(io.ctx, serial, "pong", 4), 4);
+    io.serial_close(io.ctx, serial);
+    close(master);
+    posix_state_free(ps);
+}
+
+int main(void) {
+    const struct CMUnitTest tests[] = {
+        cmocka_unit_test(test_files_and_process),
+    };
+    return cmocka_run_group_tests(tests, NULL, NULL);
+}

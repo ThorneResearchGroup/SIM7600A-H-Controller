@@ -1,0 +1,109 @@
+cmake_minimum_required(VERSION 3.16)
+project(sim7600-messenger VERSION 2.0.0 LANGUAGES C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(SIM7600_COVERAGE "Instrument non-UI code for gcov" OFF)
+option(SIM7600_SANITIZERS "Build tests with ASan and UBSan" OFF)
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
+pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
+pkg_check_modules(ALSA REQUIRED IMPORTED_TARGET alsa)
+pkg_check_modules(CMOCKA REQUIRED IMPORTED_TARGET cmocka)
+
+add_library(sim7600_warnings INTERFACE)
+target_compile_options(sim7600_warnings INTERFACE
+    -Wall -Wextra -Wpedantic -Werror -Wshadow -Wformat=2 -Wvla)
+
+set(SIM_CORE_SOURCES
+    src/core/alloc.c
+    src/core/str.c
+    src/core/text.c
+    src/core/config.c
+    src/core/log.c
+    src/core/store.c
+    src/core/gsm7.c
+    src/core/pdu.c
+    src/core/sms.c
+    src/core/at.c
+    src/core/ports.c
+    src/core/mm.c
+    src/core/cli.c
+    src/core/modem.c
+    src/core/session.c
+)
+
+function(sim7600_instrument target)
+    if(SIM7600_COVERAGE)
+        target_compile_options(${target} PRIVATE -fprofile-arcs -ftest-coverage -fno-omit-frame-pointer)
+        target_link_options(${target} PUBLIC -fprofile-arcs -ftest-coverage)
+    endif()
+    if(SIM7600_SANITIZERS)
+        target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(${target} PUBLIC -fsanitize=address,undefined)
+    endif()
+endfunction()
+
+add_library(sim7600_core STATIC ${SIM_CORE_SOURCES})
+target_include_directories(sim7600_core PUBLIC include)
+target_link_libraries(sim7600_core PUBLIC sim7600_warnings PkgConfig::SQLITE3)
+sim7600_instrument(sim7600_core)
+
+add_library(sim7600_platform STATIC src/platform/posix.c)
+target_link_libraries(sim7600_platform PUBLIC sim7600_core PkgConfig::ALSA)
+sim7600_instrument(sim7600_platform)
+
+enable_testing()
+
+add_executable(test_foundation tests/test_foundation.c)
+target_link_libraries(test_foundation PRIVATE sim7600_core PkgConfig::CMOCKA)
+add_test(NAME test_foundation COMMAND test_foundation)
+
+add_executable(test_at tests/test_at.c)
+target_link_libraries(test_at PRIVATE sim7600_core PkgConfig::CMOCKA)
+add_test(NAME test_at COMMAND test_at)
+
+add_executable(test_ports tests/test_ports.c)
+target_link_libraries(test_ports PRIVATE sim7600_core PkgConfig::CMOCKA)
+add_test(NAME test_ports COMMAND test_ports)
+
+add_executable(test_mm tests/test_mm.c)
+target_link_libraries(test_mm PRIVATE sim7600_core PkgConfig::CMOCKA)
+add_test(NAME test_mm COMMAND test_mm)
+
+add_executable(test_cli tests/test_cli.c)
+target_link_libraries(test_cli PRIVATE sim7600_core PkgConfig::CMOCKA)
+add_test(NAME test_cli COMMAND test_cli)
+
+add_executable(test_modem tests/test_modem.c)
+target_link_libraries(test_modem PRIVATE sim7600_core PkgConfig::CMOCKA)
+add_test(NAME test_modem COMMAND test_modem)
+
+add_executable(test_session tests/test_session.c)
+target_link_libraries(test_session PRIVATE sim7600_core PkgConfig::CMOCKA)
+add_test(NAME test_session COMMAND test_session)
+
+add_executable(test_platform tests/test_platform.c)
+target_link_libraries(test_platform PRIVATE sim7600_platform PkgConfig::CMOCKA)
+target_link_options(test_platform PRIVATE
+    -Wl,--wrap=snd_pcm_open
+    -Wl,--wrap=snd_pcm_set_params
+    -Wl,--wrap=snd_pcm_writei
+    -Wl,--wrap=snd_pcm_readi
+    -Wl,--wrap=snd_pcm_close)
+add_test(NAME test_platform COMMAND test_platform)
+
+add_executable(sim7600-messenger src/ui/main.c src/ui/app.c)
+target_link_libraries(sim7600-messenger PRIVATE sim7600_platform PkgConfig::GTK4)
+target_compile_options(sim7600-messenger PRIVATE -Wno-cast-function-type)
+sim7600_instrument(sim7600-messenger)
+
+include(GNUInstallDirs)
+install(TARGETS sim7600-messenger RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES data/sim7600-messenger.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES data/icons/hicolor/scalable/apps/sim7600-messenger.svg
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)

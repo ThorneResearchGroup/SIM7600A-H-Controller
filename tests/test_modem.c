@@ -1,0 +1,251 @@
+#include <cmocka.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "sim7600/modem.h"
+#include "sim7600/str.h"
+
+static void finish_nmea(char *sentence) {
+    unsigned checksum = 0;
+    char *cursor;
+    for (cursor = sentence + 1; *cursor != '\0'; cursor++) {
+        checksum ^= (unsigned char)*cursor;
+    }
+    sprintf(cursor, "*%02X", checksum);
+}
+
+static void test_modem_commands(void **state) {
+    char cmd[SIM_CMD_LEN];
+    char number[SIM_NUM_MAX];
+    char name[SIM_NAME_MAX];
+    int index = 0;
+    int truncated = 0;
+    int left = -1;
+    int right = -1;
+    int rssi = -1;
+    int stat = -1;
+    modem_caps caps;
+    cmd_list list;
+    gps_fix fix;
+    host_plan host;
+    host_argv dhcp;
+    app_config cfg;
+    sock_request sock;
+    char other[160];
+    (void)state;
+
+    caps_init(&caps);
+    assert_int_equal(caps.links, MODEM_LINKS_DEFAULT);
+    caps_apply(&caps, "AT+CGPS=?", 0);
+    assert_int_equal(caps.gps, 0);
+    caps_apply(&caps, "AT+CGPS=?", 1);
+    caps_apply(&caps, "AT+HTTPINIT=?", 1);
+    caps_apply(&caps, "AT+CFTPSSTART=?", 1);
+    caps_apply(&caps, "AT+SMTPSRV=?", 1);
+    caps_apply(&caps, "AT$QCRMCALL=?", 1);
+    caps_apply(&caps, "AT+CIPMUX?", 1);
+    assert_int_equal(caps.gps, 1);
+    assert_int_equal(caps.http, 1);
+    assert_int_equal(caps.ftp, 1);
+    assert_int_equal(caps.mail, 1);
+    assert_int_equal(caps.data, 1);
+    assert_int_equal(caps.socket, 1);
+    assert_int_equal(caps.links, 10);
+
+    assert_int_equal(pin_command("1234", cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CPIN=\"1234\"");
+    assert_int_equal(pin_command("12", cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(pin_command("12ab", cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(puk_command("12345678", "4321", cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CPIN=\"12345678\",\"4321\"");
+    assert_int_equal(puk_command("1234", "4321", cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(pin_kind("+CPIN: READY"), SIM_OK);
+    assert_int_equal(pin_kind("+CPIN: SIM PUK"), SIM_PUK);
+    assert_int_equal(pin_kind("+CPIN: SIM PIN"), SIM_PIN);
+    assert_int_equal(pin_attempts("+SPIC: 3,10", &left, &right), SIM_OK);
+    assert_int_equal(left, 3);
+    assert_int_equal(right, 10);
+    assert_int_equal(pin_attempts("+SPIC: 11,1", &left, &right), SIM_ERR);
+
+    assert_int_equal(dial_command("+15551212", cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "ATD+15551212;");
+    assert_int_equal(dial_command("12", cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(answer_command(cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "ATA");
+    assert_int_equal(hangup_command(cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CHUP");
+    assert_int_equal(call_is_ring("RING"), 1);
+    assert_int_equal(call_is_ring("+CRING: VOICE"), 1);
+    assert_int_equal(call_is_ring("OK"), 0);
+    assert_int_equal(call_clip("+CLIP: \"+15551212\",145,,,,0", number, sizeof number), SIM_OK);
+    assert_string_equal(number, "+15551212");
+    assert_int_equal(call_result("BUSY", name, sizeof name), 1);
+    assert_string_equal(name, "busy");
+    assert_int_equal(call_result("NO ANSWER", name, sizeof name), 1);
+    assert_string_equal(name, "no-answer");
+    assert_int_equal(call_result("NO CARRIER", name, sizeof name), 1);
+    assert_string_equal(name, "ended");
+    assert_int_equal(call_result("NO DIALTONE", name, sizeof name), 1);
+    assert_string_equal(name, "failed");
+    assert_int_equal(call_result("OK", name, sizeof name), 0);
+
+    assert_int_equal(pb_select_command("SM", cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CPBS=\"SM\"");
+    assert_int_equal(pb_select_command("XX", cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(pb_read_command(cmd, sizeof cmd), SIM_OK);
+    assert_int_equal(pb_write_command(0, "+15551212", "ABCDEFGHIJKLMNOP", &truncated, cmd, sizeof cmd), SIM_OK);
+    assert_int_equal(truncated, 1);
+    assert_non_null(strstr(cmd, "ABCDEFGHIJKLMN"));
+    assert_int_equal(pb_delete_command(4, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CPBW=4");
+    assert_int_equal(pb_parse("+CPBR: 3,\"+15551212\",145,\"Ada\"", &index, number, sizeof number, name, sizeof name),
+                     SIM_OK);
+    assert_int_equal(index, 3);
+    assert_string_equal(number, "+15551212");
+    assert_string_equal(name, "Ada");
+
+    assert_int_equal(notify_should(1), 0);
+    assert_int_equal(notify_should(0), 1);
+
+    assert_int_equal(audio_plan(1, 0, 4, &list, other, sizeof other), SIM_OK);
+    assert_string_equal(other, "PCM node is missing; leaving the headset jack");
+    assert_string_equal(list.cmd[0], "AT+CSDVC=1");
+    assert_int_equal(audio_plan(1, 1, 3, &list, other, sizeof other), SIM_OK);
+    assert_string_equal(list.cmd[0], "AT+CPCMREG=1");
+    assert_string_equal(list.cmd[1], "AT+CLVL=3");
+    assert_int_equal(audio_plan(0, 1, 9, &list, other, sizeof other), SIM_DENIED);
+
+    config_init(&cfg);
+    sim_copy(cfg.apn, sizeof cfg.apn, "internet");
+    assert_int_equal(data_up_plan(&cfg, 0, &list), SIM_OK);
+    assert_non_null(strstr(list.cmd[list.n - 1], "QCRMCALL=1,1"));
+    assert_int_equal(data_up_plan(&cfg, 1, &list), SIM_OK);
+    assert_string_equal(list.cmd[list.n - 1], "AT+CGPADDR=1");
+    assert_int_equal(data_down_plan(1, &list), SIM_OK);
+    assert_string_equal(list.cmd[0], "AT+NETCLOSE");
+    assert_int_equal(data_host_plan("wwan0", 1, &host), SIM_OK);
+    assert_int_equal(host.n, 4);
+    assert_int_equal(host.metric, 50);
+    assert_int_equal(host.never_default, 0);
+    assert_int_equal(data_host_plan("wwan0", 0, &host), SIM_OK);
+    assert_int_equal(host.metric, 700);
+    assert_int_equal(data_host_plan("wwan0", 2, &host), SIM_OK);
+    assert_int_equal(host.never_default, 1);
+    assert_int_equal(data_dhcp_plan("wwan0", 0, &dhcp), SIM_OK);
+    assert_string_equal(dhcp.arg[0], "dhcpcd");
+    assert_int_equal(data_dhcp_plan("wwan0", 1, &dhcp), SIM_OK);
+    assert_string_equal(dhcp.arg[0], "udhcpc");
+    assert_int_equal(data_registered(1), 1);
+    assert_int_equal(data_registered(5), 1);
+    assert_int_equal(data_registered(2), 0);
+    assert_string_equal(data_ipv6_note(), "IPv6 was not configured");
+
+    assert_int_equal(gps_power_command(1, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CGPS=1");
+    assert_int_equal(gps_query_command(cmd, sizeof cmd), SIM_OK);
+    assert_int_equal(gps_parse_info("+CGPSINFO: ,,,,,,,,", &fix), SIM_OK);
+    assert_int_equal(fix.valid, 0);
+    assert_int_equal(gps_parse_info("+CGPSINFO: 5321.6802,N,00630.3372,W,250311,072809.0,61.7,0.0,0", &fix), SIM_OK);
+    assert_int_equal(fix.valid, 1);
+    assert_true(fix.lat > 53.3 && fix.lat < 53.4);
+    assert_true(fix.lon < -6.5 && fix.lon > -6.51);
+
+    assert_int_equal(nmea_parse("$GPGGA,092750.000,5321.6802,N,00630.3372,W,1,08,1.03,61.7,M,55.2,M,,*46", &fix), SIM_OK);
+    assert_int_equal(fix.valid, 1);
+    assert_int_equal(fix.sats, 8);
+    assert_true(fix.lon < 0);
+    assert_int_equal(nmea_parse("$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A", &fix), SIM_OK);
+    assert_int_equal(fix.valid, 1);
+    assert_true(fix.lon > 11.0 && fix.lon < 12.0);
+    assert_int_equal(nmea_parse("$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47", &fix), SIM_OK);
+    assert_true(fix.alt > 500.0);
+    assert_int_equal(nmea_parse("$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*00", &fix), SIM_ERR);
+    strcpy(other, "$GPGSV,1,1,00");
+    finish_nmea(other);
+    assert_int_equal(nmea_parse(other, &fix), SIM_UNSUPPORTED);
+
+    assert_int_equal(ussd_command("*100#", cmd, sizeof cmd), SIM_OK);
+    assert_non_null(strstr(cmd, "AT+CUSD=1,"));
+    assert_int_equal(ussd_cancel_command(cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CUSD=2");
+    assert_int_equal(ussd_parse("+CUSD: 1,\"Hello\",15", name, sizeof name, &left), SIM_OK);
+    assert_string_equal(name, "Hello");
+    assert_int_equal(left, 1);
+    assert_int_equal(ussd_parse("+CUSD: 0,\"0041\",72", name, sizeof name, &left), SIM_OK);
+    assert_string_equal(name, "A");
+
+    assert_int_equal(http_allowed("AT+HTTPINIT"), 1);
+    assert_int_equal(http_allowed("+HTTPREAD"), 1);
+    assert_int_equal(http_allowed("HTTPTERM"), 1);
+    assert_int_equal(http_allowed("AT+CFUN=1"), 0);
+    assert_int_equal(http_allowed("at+HTTPINIT"), 0);
+    assert_int_equal(http_allowed("AT+HTTPINIT\r"), 0);
+    assert_int_equal(http_form("GET", "https://example.com", NULL, NULL, &list), SIM_OK);
+    assert_string_equal(list.cmd[0], "AT+HTTPINIT");
+    assert_int_equal(http_form("POST", "https://example.com", "X-Test: 1", "hi", &list), SIM_OK);
+    assert_int_equal(list.payload_len, 2);
+    assert_true(list.prompt >= 0);
+    assert_int_equal(http_form("PUT", "https://example.com", NULL, NULL, &list), SIM_DENIED);
+    assert_int_equal(cmgs_tpdu_len("001122"), 2);
+    assert_int_equal(cmgs_tpdu_len("00"), -1);
+
+    assert_string_equal(ftp_active_note(),
+                        "Active mode asks the server to connect back to the modem. Carrier NAT often blocks that.");
+    assert_int_equal(ftp_plan(&cfg, FTP_LIST, 0, 0, NULL, &list), SIM_ERR);
+    sim_copy(cfg.ftp_host, sizeof cfg.ftp_host, "ftp.example.com");
+    cfg.ftp_port = 21;
+    assert_int_equal(ftp_plan(&cfg, FTP_LIST, 1, 0, NULL, &list), SIM_OK);
+    assert_string_equal(list.cmd[0], "AT+CFTPSSTART");
+
+    assert_int_equal(mail_send_plan(&cfg, "a@b.c", "Hi", "body", NULL, &list), SIM_ERR);
+    sim_copy(cfg.mail_smtp, sizeof cfg.mail_smtp, "smtp.example.com");
+    cfg.mail_smtp_port = 465;
+    sim_copy(cfg.mail_from, sizeof cfg.mail_from, "me@example.com");
+    assert_int_equal(mail_send_plan(&cfg, "a@b.c", "Hi", "body", NULL, &list), SIM_OK);
+    assert_non_null(strstr(list.cmd[list.n - 1], "SMTPSEND"));
+    sim_copy(cfg.mail_pop, sizeof cfg.mail_pop, "pop.example.com");
+    cfg.mail_pop_port = 995;
+    assert_int_equal(mail_list_plan(&cfg, &list), SIM_OK);
+    assert_int_equal(mail_read_plan(&cfg, 2, &list), SIM_OK);
+    assert_int_equal(mail_delete_plan(&cfg, 2, &list), SIM_OK);
+
+    memset(&sock, 0, sizeof sock);
+    sock.link = 10;
+    assert_int_equal(sock_open_plan(&sock, &list), SIM_DENIED);
+    sock.link = 1;
+    sock.port = 80;
+    sim_copy(sock.host, sizeof sock.host, "example.com");
+    assert_int_equal(sock_open_plan(&sock, &list), SIM_OK);
+    assert_non_null(strstr(list.cmd[list.n - 1], "CIPOPEN"));
+    sock.listen = 1;
+    assert_int_equal(sock_open_plan(&sock, &list), SIM_OK);
+    assert_non_null(strstr(list.cmd[list.n - 1], "CIPSERVER"));
+    assert_string_equal(sock_cgnat_note(),
+                        "This listens on the modem address. Carrier NAT often blocks inbound connections.");
+    assert_int_equal(sock_send_plan(1, 4, &list), SIM_OK);
+    assert_int_equal(list.prompt, 0);
+    assert_int_equal(sock_close_plan(1, &list), SIM_OK);
+
+    assert_int_equal(parse_csq("+CSQ: 18,0", &rssi), SIM_OK);
+    assert_int_equal(rssi, 18);
+    assert_int_equal(parse_csq("+CSQ: 100,0", &rssi), SIM_ERR);
+    assert_int_equal(parse_cops("+COPS: 0,0,\"TestNet\",7", name, sizeof name), SIM_OK);
+    assert_string_equal(name, "TestNet");
+    assert_int_equal(parse_reg("+CEREG: 0,1", &stat), SIM_OK);
+    assert_int_equal(stat, 1);
+    assert_int_equal(parse_reg("+CREG: 5", &stat), SIM_OK);
+    assert_int_equal(stat, 5);
+    assert_int_equal(parse_cnum("+CNUM: \"\",\"+15551212\",145", number, sizeof number), SIM_OK);
+    assert_string_equal(number, "+15551212");
+    assert_int_equal(parse_cgpaddr("+CGPADDR: 1,\"10.0.0.2\"", name, sizeof name), SIM_OK);
+    assert_string_equal(name, "10.0.0.2");
+    assert_int_equal(parse_cgpaddr("+IPADDR: 10.1.1.1", name, sizeof name), SIM_OK);
+    assert_string_equal(name, "10.1.1.1");
+}
+
+int main(void) {
+    const struct CMUnitTest tests[] = {
+        cmocka_unit_test(test_modem_commands),
+    };
+    return cmocka_run_group_tests(tests, NULL, NULL);
+}

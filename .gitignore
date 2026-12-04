@@ -1,0 +1,10 @@
+build/
+build-*/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.sqlite3
+*.sqlite3.bak
+CMakeUserPresets.json
+compile_commands.json

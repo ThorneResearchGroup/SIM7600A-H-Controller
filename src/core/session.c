@@ -605,7 +605,7 @@ static void contact_label(session *s, const char *number, char *out, size_t n) {
     }
     count = store_contacts(s->db, rows, 64);
     for (i = 0; i < count; i++) {
-        if (sim_eq(rows[i].number, number) && rows[i].name[0] != '\0') {
+        if (numbers_same(rows[i].number, number) && rows[i].name[0] != '\0') {
             sim_copy(out, n, rows[i].name);
             break;
         }
@@ -795,7 +795,7 @@ static void on_deliver(session *s, const pdu_message *msg) {
         char who[SIM_NAME_MAX];
         char line[128];
         int64_t id = 0;
-        int focused = sim_eq(s->focus_peer, msg->number);
+        int focused = numbers_same(s->focus_peer, msg->number);
         iso_now(s, when, sizeof when);
         if (store_add_message(s->db, msg->number, "in", text, when, "received", 1, "", &id) == SIM_OK) {
             store_set_unread(s->db, msg->number, focused ? 0 : 1);
@@ -883,7 +883,7 @@ static void keep_name(session *s, const char *number, const char *modem_name, ch
         return;
     }
     for (i = 0; i < s->snap_n; i++) {
-        if (sim_eq(s->snap[i].number, number) && s->snap[i].name[0] != '\0') {
+        if (numbers_same(s->snap[i].number, number) && s->snap[i].name[0] != '\0') {
             sim_copy(out, n, s->snap[i].name);
             return;
         }

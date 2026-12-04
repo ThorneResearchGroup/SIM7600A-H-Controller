@@ -1123,32 +1123,38 @@ static void ensure_chat_window(Ui *ui, int slot, const char *number) {
 
 static void open_chat(Ui *ui, const char *number) {
     char norm[SIM_NUM_MAX];
+    char kept[SIM_NUM_MAX];
     int slot = -1;
+    int reused = 0;
     int i;
     if (!normalize_number(number, norm, sizeof norm)) {
         show_notice(ui, "That number is not valid");
         return;
     }
+    kept[0] = '\0';
     g_mutex_lock(&ui->req_mu);
     for (i = 0; i < UI_CHATS; i++) {
-        if (ui->opens[i].open && sim_eq(ui->opens[i].peer, norm)) {
+        if (ui->opens[i].open && numbers_same(ui->opens[i].peer, norm)) {
             slot = i;
+            reused = 1;
+            sim_copy(kept, sizeof kept, ui->opens[i].peer);
             break;
         }
         if (slot < 0 && !ui->opens[i].open && ui->chat_ui[i].window == NULL) {
             slot = i;
         }
     }
-    if (slot >= 0) {
+    if (slot >= 0 && !reused) {
         sim_copy(ui->opens[slot].peer, sizeof ui->opens[slot].peer, norm);
         ui->opens[slot].open = 1;
+        sim_copy(kept, sizeof kept, norm);
     }
     g_mutex_unlock(&ui->req_mu);
     if (slot < 0) {
         show_notice(ui, "Close a chat to open another.");
         return;
     }
-    ensure_chat_window(ui, slot, norm);
+    ensure_chat_window(ui, slot, kept);
 }
 
 static void on_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user) {
@@ -2646,7 +2652,7 @@ static void handle_events(Ui *ui, const session_event *evs, int nev) {
             if (!is_call) {
                 int c;
                 for (c = 0; c < UI_CHATS; c++) {
-                    if (ui->chat_ui[c].window != NULL && sim_eq(ui->chat_ui[c].peer, ev->extra) &&
+                    if (ui->chat_ui[c].window != NULL && numbers_same(ui->chat_ui[c].peer, ev->extra) &&
                         gtk_window_is_active(GTK_WINDOW(ui->chat_ui[c].window))) {
                         focused = 1;
                     }

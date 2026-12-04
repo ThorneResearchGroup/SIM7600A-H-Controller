@@ -123,9 +123,117 @@ static void test_cli(void **state) {
     assert_int_equal(opt.error[0], 0);
 }
 
+static void assert_cmd(int argc, char **argv, int command, int kind, const char *text, const char *extra,
+                       const char *name, const char *path, int n1, int n2) {
+    cli_opts opt;
+    sim_request req;
+    assert_int_equal(cli_parse(argc, argv, 1000, &opt), SIM_OK);
+    assert_int_equal(opt.command, command);
+    assert_int_not_equal(opt.command, CLI_GUI);
+    assert_int_equal(cli_request(&opt, &req), SIM_OK);
+    assert_int_equal(req.kind, kind);
+    assert_string_equal(req.text, text);
+    assert_string_equal(req.extra, extra);
+    assert_string_equal(req.name, name);
+    assert_string_equal(req.path, path);
+    assert_int_equal(req.n1, n1);
+    assert_int_equal(req.n2, n2);
+}
+
+#define CHECK(command, kind, text, extra, name, path, n1, n2, ...)                                                     \
+    do {                                                                                                               \
+        char *av[] = {"prog", __VA_ARGS__, NULL};                                                                      \
+        int ac = (int)(sizeof av / sizeof av[0]) - 1;                                                                  \
+        assert_cmd(ac, av, command, kind, text, extra, name, path, n1, n2);                                            \
+    } while (0)
+
+static void test_cli_send(void **state) {
+    cli_opts opt;
+    sim_request req;
+    char *send[] = {"prog", "send", "4164537757", "hello", "there", NULL};
+    char *full[] = {"prog", "--port", "/dev/ttyUSB0", "--baud", "9600", "send", "4164537757", "hello", "there", NULL};
+    char *none[] = {"prog", NULL};
+    char *bad[] = {"prog", "nope", NULL};
+    (void)state;
+
+    assert_int_equal(cli_parse(5, send, 1000, &opt), SIM_OK);
+    assert_int_not_equal(opt.command, CLI_GUI);
+    assert_int_equal(cli_request(&opt, &req), SIM_OK);
+    assert_int_equal(req.kind, REQ_SEND_SMS);
+    assert_string_equal(req.extra, "4164537757");
+    assert_string_equal(req.text, "hello there");
+
+    assert_int_equal(cli_parse(9, full, 1000, &opt), SIM_OK);
+    assert_string_equal(opt.port, "/dev/ttyUSB0");
+    assert_int_equal(opt.baud, 9600);
+    assert_int_equal(cli_request(&opt, &req), SIM_OK);
+    assert_int_equal(req.kind, REQ_SEND_SMS);
+    assert_string_equal(req.extra, "4164537757");
+    assert_string_equal(req.text, "hello there");
+
+    assert_int_equal(cli_parse(1, none, 1000, &opt), SIM_OK);
+    assert_int_equal(opt.command, CLI_GUI);
+    assert_int_equal(cli_request(&opt, &req), SIM_ERR);
+
+    assert_int_equal(cli_parse(2, bad, 1000, &opt), SIM_ERR);
+    assert_string_equal(opt.error, "unknown command");
+
+    CHECK(CLI_STATUS, 0, "", "", "", "", 0, 0, "status");
+    CHECK(CLI_MESSAGES, 0, "", "", "", "", 0, 0, "messages");
+    CHECK(CLI_MESSAGES, 0, "", "", "", "", 0, 0, "messages", "4164537757");
+    CHECK(CLI_SYNC, REQ_SYNC_SMS, "", "", "", "", 0, 0, "sync");
+    CHECK(CLI_DELETE_MESSAGES, REQ_DELETE_MESSAGES, "4164537757", "", "", "", 0, 0, "delete-messages", "4164537757");
+    CHECK(CLI_CONTACTS, 0, "", "", "", "", 0, 0, "contacts");
+    CHECK(CLI_SAVE_CONTACT, REQ_SAVE_CONTACT, "4164537757", "", "Ada Lovelace", "", 0, 0, "save-contact", "4164537757",
+          "Ada", "Lovelace");
+    CHECK(CLI_SEEN, REQ_SEEN, "4164537757", "", "", "", 0, 0, "seen", "4164537757");
+    CHECK(CLI_CALLS, 0, "", "", "", "", 0, 0, "calls");
+    CHECK(CLI_DIAL, REQ_DIAL, "4164537757", "", "", "", 0, 0, "dial", "4164537757");
+    CHECK(CLI_ANSWER, REQ_ANSWER, "", "", "", "", 0, 0, "answer");
+    CHECK(CLI_HANGUP, REQ_HANGUP, "", "", "", "", 0, 0, "hangup");
+    CHECK(CLI_DECLINE, REQ_DECLINE, "", "", "", "", 0, 0, "decline");
+    CHECK(CLI_PIN, REQ_PIN, "1234", "", "", "", 0, 0, "pin", "1234");
+    CHECK(CLI_PUK, REQ_PUK, "12345678", "4321", "", "", 0, 0, "puk", "12345678", "4321");
+    CHECK(CLI_IMPORT_PB, REQ_IMPORT_PB, "", "", "", "", 0, 0, "phonebook-import");
+    CHECK(CLI_WRITE_PB, REQ_WRITE_PB, "4164537757", "", "Ada Lovelace", "", 0, 0, "phonebook-write", "4164537757", "Ada",
+          "Lovelace");
+    CHECK(CLI_DELETE_PB, REQ_DELETE_PB, "4164537757", "", "", "", 0, 0, "phonebook-delete", "4164537757");
+    CHECK(CLI_DATA_UP, REQ_DATA_UP, "", "", "", "", 0, 0, "data-up");
+    CHECK(CLI_DATA_DOWN, REQ_DATA_DOWN, "", "", "", "", 0, 0, "data-down");
+    CHECK(CLI_GPS_START, REQ_GPS_START, "", "", "", "", 0, 0, "gps-start");
+    CHECK(CLI_GPS_STOP, REQ_GPS_STOP, "", "", "", "", 0, 0, "gps-stop");
+    CHECK(CLI_USSD, REQ_USSD, "*100#", "", "", "", 0, 0, "ussd", "*100#");
+    CHECK(CLI_USSD_CANCEL, REQ_USSD_CANCEL, "", "", "", "", 0, 0, "ussd-cancel");
+    CHECK(CLI_HTTP, REQ_HTTP, "", "https://example.com", "GET", "", 0, 0, "http", "https://example.com");
+    CHECK(CLI_HTTP, REQ_HTTP, "hi", "https://example.com", "POST", "", 0, 0, "http", "https://example.com", "hi");
+    CHECK(CLI_HTTP_CONSOLE, REQ_HTTP_CONSOLE, "AT+HTTPINIT now", "", "", "", 0, 0, "http-console", "AT+HTTPINIT", "now");
+    CHECK(CLI_FTP, REQ_FTP, "", "/remote", "", "", FTP_LIST, 0, "ftp", "list", "/remote");
+    CHECK(CLI_FTP, REQ_FTP, "", "/remote", "", "/tmp/a", FTP_GET, 0, "ftp", "get", "/remote", "/tmp/a");
+    CHECK(CLI_FTP, REQ_FTP, "", "/remote", "", "/tmp/a", FTP_PUT, 0, "ftp", "put", "/remote", "/tmp/a");
+    CHECK(CLI_MAIL_SEND, REQ_MAIL_SEND, "Body", "a@b.c", "Sub", "", 0, 0, "mail-send", "a@b.c", "Sub", "Body");
+    CHECK(CLI_MAIL_SEND, REQ_MAIL_SEND, "Body", "a@b.c", "Sub", "/tmp/f", 0, 0, "mail-send", "a@b.c", "Sub", "Body",
+          "/tmp/f");
+    CHECK(CLI_MAIL_LIST, REQ_MAIL_LIST, "", "", "", "", 0, 0, "mail-list");
+    CHECK(CLI_MAIL_READ, REQ_MAIL_READ, "", "", "", "", 3, 0, "mail-read", "3");
+    CHECK(CLI_MAIL_DELETE, REQ_MAIL_DELETE, "", "", "", "", 4, 0, "mail-delete", "4");
+    CHECK(CLI_SOCKET_OPEN, REQ_SOCKET_OPEN, "", "host", "", "", 1, 80, "socket-open", "1", "host", "80");
+    CHECK(CLI_SOCKET_LISTEN, REQ_SOCKET_LISTEN, "", "", "", "", 2, 9000, "socket-listen", "2", "9000");
+    CHECK(CLI_SOCKET_SEND, REQ_SOCKET_SEND, "hello there", "", "", "", 1, 0, "socket-send", "1", "hello", "there");
+    CHECK(CLI_SOCKET_CLOSE, REQ_SOCKET_CLOSE, "", "", "", "", 1, 0, "socket-close", "1");
+    CHECK(CLI_SOCKET_ESCAPE, REQ_SOCKET_ESCAPE, "", "", "", "", 0, 0, "socket-escape");
+    CHECK(CLI_AUDIO, REQ_AUDIO, "", "", "", "", 0, 0, "audio", "hat");
+    CHECK(CLI_AUDIO, REQ_AUDIO, "", "", "", "", 1, 0, "audio", "pi");
+    CHECK(CLI_VOLUME, REQ_VOLUME, "", "", "", "", 0, 0, "volume", "0");
+    CHECK(CLI_VOLUME, REQ_VOLUME, "", "", "", "", 5, 0, "volume", "5");
+    CHECK(CLI_SEARCH, REQ_SEARCH, "hello there", "", "", "", 0, 0, "search", "hello", "there");
+}
+
+#undef CHECK
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_cli),
+        cmocka_unit_test(test_cli_send),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

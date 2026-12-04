@@ -1,7 +1,51 @@
 #ifndef SIM7600_CLI_H
 #define SIM7600_CLI_H
 
+#include "sim7600/session.h"
 #include "sim7600/types.h"
+
+enum {
+    CLI_GUI = 0,
+    CLI_STATUS,
+    CLI_SEND,
+    CLI_MESSAGES,
+    CLI_SYNC,
+    CLI_DELETE_MESSAGES,
+    CLI_CONTACTS,
+    CLI_SAVE_CONTACT,
+    CLI_SEEN,
+    CLI_CALLS,
+    CLI_DIAL,
+    CLI_ANSWER,
+    CLI_HANGUP,
+    CLI_DECLINE,
+    CLI_PIN,
+    CLI_PUK,
+    CLI_IMPORT_PB,
+    CLI_WRITE_PB,
+    CLI_DELETE_PB,
+    CLI_DATA_UP,
+    CLI_DATA_DOWN,
+    CLI_GPS_START,
+    CLI_GPS_STOP,
+    CLI_USSD,
+    CLI_USSD_CANCEL,
+    CLI_HTTP,
+    CLI_HTTP_CONSOLE,
+    CLI_FTP,
+    CLI_MAIL_SEND,
+    CLI_MAIL_LIST,
+    CLI_MAIL_READ,
+    CLI_MAIL_DELETE,
+    CLI_SOCKET_OPEN,
+    CLI_SOCKET_LISTEN,
+    CLI_SOCKET_SEND,
+    CLI_SOCKET_CLOSE,
+    CLI_SOCKET_ESCAPE,
+    CLI_AUDIO,
+    CLI_VOLUME,
+    CLI_SEARCH
+};
 
 typedef struct {
     int help;
@@ -9,8 +53,16 @@ typedef struct {
     int baud;
     char port[SIM_PATH_MAX];
     char error[160];
+    int command;
+    char text[SIM_BODY_MAX];
+    char extra[256];
+    char name[128];
+    char path[SIM_PATH_MAX];
+    int n1;
+    int n2;
 } cli_opts;
 
 sim_status cli_parse(int argc, char **argv, unsigned uid, cli_opts *out);
+sim_status cli_request(const cli_opts *opt, sim_request *req);
 
 #endif

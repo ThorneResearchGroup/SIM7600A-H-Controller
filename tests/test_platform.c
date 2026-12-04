@@ -192,10 +192,78 @@ static void test_platform_sysfs_attr(void **state) {
     posix_state_free(ps);
 }
 
+static void test_platform_spawn_stderr(void **state) {
+    posix_state *ps;
+    platform io;
+    char errpath[] = "/tmp/sim7600-spawn-err-XXXXXX";
+    char buf[128];
+    char errbuf[1024];
+    struct stat st;
+    int errfd;
+    int saved;
+    int redirected = 0;
+    int pid = -1;
+    int fd = -1;
+    int status = 1;
+    int rc;
+    size_t got = 0;
+    ssize_t nerr;
+    char *argv[] = {"/bin/sh", "-c", "echo spawn-out; echo spawn-err >&2", NULL};
+    (void)state;
+
+    errfd = mkstemp(errpath);
+    assert_true(errfd >= 0);
+    ps = posix_state_new();
+    assert_non_null(ps);
+    platform_posix_init(&io, ps);
+
+    saved = dup(STDERR_FILENO);
+    assert_true(saved >= 0);
+    if (dup2(errfd, STDERR_FILENO) == STDERR_FILENO) {
+        redirected = 1;
+    }
+    rc = redirected ? io.spawn(io.ctx, argv, &pid, &fd) : -1;
+    if (redirected) {
+        dup2(saved, STDERR_FILENO);
+    }
+    close(saved);
+    assert_true(redirected);
+    assert_int_equal(rc, 0);
+    assert_true(pid > 0);
+
+    got = 0;
+    buf[0] = '\0';
+    while (got + 1 < sizeof buf) {
+        int n = io.read_fd(io.ctx, fd, buf + got, sizeof buf - 1 - got);
+        if (n <= 0) {
+            break;
+        }
+        got += (size_t)n;
+        buf[got] = '\0';
+    }
+    assert_non_null(strstr(buf, "spawn-out"));
+
+    assert_int_equal(fstat(errfd, &st), 0);
+    assert_true(st.st_size >= 0);
+    assert_true(st.st_size < (off_t)sizeof errbuf);
+    nerr = pread(errfd, errbuf, sizeof errbuf - 1, 0);
+    assert_true(nerr >= 0);
+    errbuf[nerr] = '\0';
+    assert_null(strstr(errbuf, "spawn-err"));
+    close(errfd);
+    unlink(errpath);
+
+    assert_int_equal(io.wait_pid(io.ctx, pid, 2000, &status), 0);
+    assert_int_equal(status, 0);
+    io.close_fd(io.ctx, fd);
+    posix_state_free(ps);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_files_and_process),
         cmocka_unit_test(test_platform_sysfs_attr),
+        cmocka_unit_test(test_platform_spawn_stderr),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

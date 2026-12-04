@@ -36,6 +36,7 @@ struct platform {
     void (*stop_gnss)(void *ctx);
     int (*start_pcm)(void *ctx, struct session *sess, int fd);
     void (*stop_pcm)(void *ctx);
+    int (*canon_path)(void *ctx, const char *path, char *out, size_t n);
 };
 
 typedef struct posix_state posix_state;

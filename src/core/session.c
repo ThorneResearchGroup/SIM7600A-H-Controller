@@ -1,3 +1,5 @@
+#define _XOPEN_SOURCE 700
+
 #include "sim7600/session.h"
 
 #include "sim7600/alloc.h"
@@ -10,6 +12,7 @@
 #include "sim7600/str.h"
 #include "sim7600/text.h"
 
+#include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1816,31 +1819,34 @@ static int cap_on(session *s, int on, const char *command) {
     return 0;
 }
 
-static sim_status select_ports(session *s) {
-    port_scan scan;
-    port_choice choice;
-    memset(&scan, 0, sizeof scan);
-    memset(&choice, 0, sizeof choice);
-    if (s->io.list_dir != NULL) {
-        if (ports_scan(&s->io, "/sys/bus/usb/devices", &scan) != SIM_OK) {
-            memset(&scan, 0, sizeof scan);
-        }
+static void scan_bus(session *s, port_scan *scan) {
+    memset(scan, 0, sizeof *scan);
+    if (s->io.list_dir == NULL) {
+        return;
     }
+    if (ports_scan(&s->io, "/sys/bus/usb/devices", scan) != SIM_OK) {
+        memset(scan, 0, sizeof *scan);
+    }
+}
+
+static int apply_choice(session *s, const port_scan *scan) {
+    port_choice choice;
+    memset(&choice, 0, sizeof choice);
     if (s->cfg.port[0] == '\0') {
-        if (scan.n <= 0) {
-            return SIM_ERR;
+        if (scan->n <= 0) {
+            return -1;
         }
-        if (ports_classify(&s->io, scan.nodes, scan.n, s->cfg.baud, &choice) != SIM_OK || choice.at[0] == '\0') {
-            return SIM_ERR;
+        if (ports_classify(&s->io, scan->nodes, scan->n, s->cfg.baud, &choice) != SIM_OK || choice.at[0] == '\0') {
+            return -1;
         }
-        sim_copy(choice.netdev, sizeof choice.netdev, scan.netdev);
+        sim_copy(choice.netdev, sizeof choice.netdev, scan->netdev);
         if (choice.usb[0] == '\0') {
-            sim_copy(choice.usb, sizeof choice.usb, scan.usb);
+            sim_copy(choice.usb, sizeof choice.usb, scan->usb);
         }
     } else {
         sim_copy(choice.at, sizeof choice.at, s->cfg.port);
-        sim_copy(choice.usb, sizeof choice.usb, scan.usb);
-        sim_copy(choice.netdev, sizeof choice.netdev, scan.netdev);
+        sim_copy(choice.usb, sizeof choice.usb, scan->usb);
+        sim_copy(choice.netdev, sizeof choice.netdev, scan->netdev);
     }
     if (s->cfg.gnss_port[0] != '\0') {
         sim_copy(choice.gnss, sizeof choice.gnss, s->cfg.gnss_port);
@@ -1849,18 +1855,39 @@ static sim_status select_ports(session *s) {
         sim_copy(choice.pcm, sizeof choice.pcm, s->cfg.pcm_port);
     }
     if (choice.at[0] == '\0') {
-        return SIM_ERR;
+        return -1;
     }
     sim_copy(s->at_path, sizeof s->at_path, choice.at);
     sim_copy(s->gnss_path, sizeof s->gnss_path, choice.gnss);
     sim_copy(s->pcm_path, sizeof s->pcm_path, choice.pcm);
     sim_copy(s->netdev, sizeof s->netdev, choice.netdev);
-    if (choice.usb[0] != '\0') {
-        sim_fmt(s->inhibit, sizeof s->inhibit, "/sys/bus/usb/devices/%s", choice.usb);
-    } else {
-        sim_copy(s->inhibit, sizeof s->inhibit, choice.at);
+    return 0;
+}
+
+static void inhibit_from_usb(session *s, const char *usb) {
+    char bus[SIM_PATH_MAX];
+    char canon[SIM_PATH_MAX];
+    char resolved[PATH_MAX];
+    size_t len;
+    sim_fmt(bus, sizeof bus, "/sys/bus/usb/devices/%s", usb);
+    if (s->io.canon_path != NULL) {
+        memset(canon, 0, sizeof canon);
+        if (s->io.canon_path(s->io.ctx, bus, canon, sizeof canon) == 0 && canon[0] != '\0') {
+            sim_copy(s->inhibit, sizeof s->inhibit, canon);
+            return;
+        }
+        sim_copy(s->inhibit, sizeof s->inhibit, bus);
+        return;
     }
-    return SIM_OK;
+    resolved[0] = '\0';
+    if (realpath(bus, resolved) != NULL) {
+        len = strlen(resolved);
+        if (len > 0 && len < sizeof s->inhibit) {
+            sim_copy(s->inhibit, sizeof s->inhibit, resolved);
+            return;
+        }
+    }
+    sim_copy(s->inhibit, sizeof s->inhibit, bus);
 }
 
 static void build_init(session *s) {
@@ -1907,6 +1934,7 @@ static void build_init(session *s) {
 
 static void begin_connect(session *s) {
     int fd = -1;
+    port_scan scan;
     close_quiet(s);
     s->info.connected = 0;
     s->info.data_up = 0;
@@ -1922,13 +1950,24 @@ static void begin_connect(session *s) {
     if (s->cfg.baud <= 0) {
         s->cfg.baud = 115200;
     }
-    if (select_ports(s) != SIM_OK) {
+    scan_bus(s, &scan);
+    if (scan.usb[0] != '\0') {
+        inhibit_from_usb(s, scan.usb);
+        if (mm_claim(&s->io, s->inhibit, &s->lease) != SIM_OK) {
+            drop_link(s, "ModemManager still owns the modem");
+            return;
+        }
+    }
+    if (apply_choice(s, &scan) != 0) {
         drop_link(s, "No AT port found");
         return;
     }
-    if (mm_claim(&s->io, s->inhibit, &s->lease) != SIM_OK) {
-        drop_link(s, "ModemManager still owns the modem");
-        return;
+    if (scan.usb[0] == '\0') {
+        sim_copy(s->inhibit, sizeof s->inhibit, s->at_path);
+        if (mm_claim(&s->io, s->inhibit, &s->lease) != SIM_OK) {
+            drop_link(s, "ModemManager still owns the modem");
+            return;
+        }
     }
     if (s->io.serial_open == NULL || s->io.serial_open(s->io.ctx, s->at_path, s->cfg.baud, &fd) != 0 || fd < 0) {
         drop_link(s, "Could not open the AT port");

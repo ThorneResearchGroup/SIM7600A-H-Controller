@@ -1,5 +1,6 @@
 #include "sim7600/ports.h"
 
+#include "sim7600/log.h"
 #include "sim7600/str.h"
 
 #include <errno.h>
@@ -83,6 +84,48 @@ static void add_node(port_scan *out, const char *dev, int iface, const char *usb
     sim_copy(out->nodes[out->n].usb, sizeof out->nodes[out->n].usb, usb);
     out->nodes[out->n].iface = iface;
     out->n++;
+}
+
+static void strip_newline(char *text) {
+    size_t n;
+    n = strlen(text);
+    while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r')) {
+        text[--n] = '\0';
+    }
+}
+
+static void log_usb_id(const char *name, const char *vendor, const char *product, int match) {
+    char line[192];
+    sim_fmt(line, sizeof line, "usb %s vendor=%s product=%s match=%d", name, vendor, product, match);
+    log_debug(line);
+}
+
+static void log_scan_nodes(int count) {
+    char line[64];
+    sim_fmt(line, sizeof line, "usb scan nodes=%d", count);
+    log_debug(line);
+}
+
+static void log_tty_open(const char *path, int iface, int ok, int err) {
+    char line[SIM_PATH_MAX + 160];
+    if (ok) {
+        sim_fmt(line, sizeof line, "tty %s iface=%d open=ok", path, iface);
+    } else {
+        sim_fmt(line, sizeof line, "tty %s iface=%d open=fail errno=%s", path, iface, strerror(err));
+    }
+    log_debug(line);
+}
+
+static void log_probe(const char *path, int at_ok, int sim7600, int nmea) {
+    char line[SIM_PATH_MAX + 64];
+    sim_fmt(line, sizeof line, "probe %s at=%d sim7600=%d nmea=%d", path, at_ok ? 1 : 0, sim7600 ? 1 : 0, nmea ? 1 : 0);
+    log_debug(line);
+}
+
+static void log_choice(const port_choice *choice) {
+    char line[(SIM_PATH_MAX * 3) + 32];
+    sim_fmt(line, sizeof line, "choice at=%s gnss=%s pcm=%s", choice->at, choice->gnss, choice->pcm);
+    log_debug(line);
 }
 
 static int read_text(const platform *io, const char *path, char *buf, size_t n) {
@@ -172,6 +215,9 @@ sim_status ports_scan(const platform *io, const char *sysfs, port_scan *out) {
         if (read_text(io, product_path, product, sizeof product) != 0) {
             continue;
         }
+        strip_newline(vendor);
+        strip_newline(product);
+        log_usb_id(devices[i], vendor, product, field_is(vendor, "1e0e") && field_is(product, "9001"));
         if (!field_is(vendor, "1e0e") || !field_is(product, "9001")) {
             continue;
         }
@@ -202,6 +248,7 @@ sim_status ports_scan(const platform *io, const char *sysfs, port_scan *out) {
             take_tty_or_net(io, out, iface_path, iface, devices[i]);
         }
     }
+    log_scan_nodes(out->n);
     return SIM_OK;
 }
 
@@ -344,18 +391,25 @@ sim_status ports_classify(const platform *io, const port_node *nodes, int n, int
     for (i = 0; i < limit; i++) {
         char buf[128];
         int fd = -1;
+        int open_rc;
+        int open_err;
         sim_copy(probes[i].path, sizeof probes[i].path, nodes[i].path);
         sim_copy(probes[i].usb, sizeof probes[i].usb, nodes[i].usb);
         probes[i].iface = nodes[i].iface;
         if (nodes[i].path[0] == '\0') {
             continue;
         }
-        if (io->serial_open(io->ctx, nodes[i].path, baud, &fd) != 0 || fd < 0) {
+        open_rc = io->serial_open(io->ctx, nodes[i].path, baud, &fd);
+        open_err = errno;
+        if (open_rc != 0 || fd < 0) {
+            log_tty_open(nodes[i].path, nodes[i].iface, 0, open_err);
             continue;
         }
+        log_tty_open(nodes[i].path, nodes[i].iface, 1, 0);
         if (read_some(io, fd, buf, sizeof buf) > 0 && saw_nmea(buf)) {
             probes[i].nmea = 1;
             io->serial_close(io->ctx, fd);
+            log_probe(probes[i].path, probes[i].at_ok, probes[i].sim7600, probes[i].nmea);
             continue;
         }
         if (write_all(io, fd, "AT\r") == SIM_OK && read_some(io, fd, buf, sizeof buf) > 0 && sim_has(buf, "OK")) {
@@ -366,7 +420,9 @@ sim_status ports_classify(const platform *io, const port_node *nodes, int n, int
             }
         }
         io->serial_close(io->ctx, fd);
+        log_probe(probes[i].path, probes[i].at_ok, probes[i].sim7600, probes[i].nmea);
     }
     ports_choose(probes, limit, out);
+    log_choice(out);
     return SIM_OK;
 }

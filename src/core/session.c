@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SCRIPT_MAX 24
+#define SCRIPT_MAX 32
 #define REQ_Q 8
 #define EV_Q 16
 #define INBOX_MAX 16
@@ -65,7 +65,9 @@ enum {
     TAG_CMGL,
     TAG_CPBR,
     TAG_PROMPT,
-    TAG_HTTPREAD
+    TAG_HTTPREAD,
+    TAG_FSMEM,
+    TAG_DATAQ
 };
 
 typedef struct {
@@ -149,6 +151,19 @@ struct session {
     int snap_n;
     int data_goal;
     int data_internal_goal;
+    int netopen_probe;
+    int cgact_probe;
+    int internal_kind;
+    int status_queued;
+    int cip_links_pending;
+    int call_notified;
+    int xfer_mail;
+    int xfer_saw_c;
+    int64_t xfer_size;
+    int64_t xfer_free;
+    char xfer_path[SIM_PATH_MAX];
+    size_t http_cap;
+    int http_store_fail;
     int gps_goal;
     int want_transparent;
     int listen_note;
@@ -178,6 +193,7 @@ static sim_status send_step(session *s);
 static void begin_connect(session *s);
 static void finish_sms(session *s);
 static void script_finished(session *s);
+static sim_status load_stage(session *s, const char *path);
 
 static void emit(session *s, int kind, const char *text, const char *extra, int code, int n1, int64_t id) {
     session_event *ev;
@@ -578,32 +594,61 @@ static void contact_label(session *s, const char *number, char *out, size_t n) {
 static void http_reset(session *s) {
     s->http_len = 0;
     s->http_overflow = 0;
+    s->http_store_fail = 0;
     if (s->http != NULL) {
         s->http[0] = '\0';
     }
 }
 
+static void http_fail_store(session *s) {
+    if (s->http_store_fail) {
+        return;
+    }
+    s->http_store_fail = 1;
+    emit(s, EV_ERROR, "HTTP response could not be stored", NULL, 0, 0, 0);
+}
+
+static void http_append_bytes(session *s, const void *data, size_t n) {
+    size_t need;
+    if (data == NULL || n == 0 || s->http_store_fail) {
+        return;
+    }
+    need = s->http_len + n + 1;
+    if (s->http_cap < need) {
+        size_t cap = s->http_cap == 0 ? 4096 : s->http_cap;
+        char *next;
+        while (cap < need) {
+            if (cap > ((size_t)-1) / 2) {
+                http_fail_store(s);
+                return;
+            }
+            cap *= 2;
+        }
+        next = sim_alloc(cap);
+        if (next == NULL) {
+            http_fail_store(s);
+            return;
+        }
+        if (s->http != NULL && s->http_len > 0) {
+            memcpy(next, s->http, s->http_len);
+        }
+        sim_free(s->http);
+        s->http = next;
+        s->http_cap = cap;
+    }
+    memcpy(s->http + s->http_len, data, n);
+    s->http_len += n;
+    s->http[s->http_len] = '\0';
+    if (s->http_len > (size_t)SIM_HTTP_SHOW) {
+        s->http_overflow = 1;
+    }
+}
+
 static void http_append(session *s, const char *text) {
-    size_t add;
     if (text == NULL || sim_has(text, "+HTTPREAD:")) {
         return;
     }
-    if (s->http == NULL) {
-        s->http = sim_alloc((size_t)SIM_HTTP_SHOW + 1);
-        if (s->http == NULL) {
-            return;
-        }
-        s->http[0] = '\0';
-    }
-    add = strlen(text);
-    if (s->http_len + add + 1 > (size_t)SIM_HTTP_SHOW) {
-        s->http_overflow = 1;
-        return;
-    }
-    memcpy(s->http + s->http_len, text, add);
-    s->http_len += add;
-    s->http[s->http_len++] = '\n';
-    s->http[s->http_len] = '\0';
+    http_append_bytes(s, text, strlen(text));
 }
 
 static void transcript_add(session *s, const char *text, size_t n) {
@@ -658,6 +703,7 @@ static void finish_call(session *s, const char *result) {
     s->info.call_state = 0;
     s->info.call_answered = 0;
     s->info.call_id = 0;
+    s->call_notified = 0;
     emit(s, EV_CALL, s->info.call_peer, result, 0, 0, 0);
     emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
 }
@@ -738,8 +784,10 @@ static void on_deliver(session *s, const pdu_message *msg) {
             }
         }
     }
-    for (i = 0; i < nindex; i++) {
-        queue_push(s->delq, &s->del_n, MAINT_MAX, indexes[i]);
+    if (s->sync_mem != 2) {
+        for (i = 0; i < nindex; i++) {
+            queue_push(s->delq, &s->del_n, MAINT_MAX, indexes[i]);
+        }
     }
     emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
 }
@@ -764,14 +812,13 @@ static void on_ring(session *s) {
     s->info.call_answered = 0;
     s->info.call_id = 0;
     s->info.call_peer[0] = '\0';
+    s->call_notified = 0;
     emit(s, EV_CALL, "", NULL, 0, 1, 0);
-    if (notify_should(s->call_focused)) {
-        emit(s, EV_NOTIFY, "Incoming call", NULL, 0, 0, 0);
-    }
 }
 
 static void on_clip(session *s, const char *line) {
     char number[SIM_NUM_MAX];
+    char who[SIM_NAME_MAX];
     if (call_clip(line, number, sizeof number) != SIM_OK) {
         return;
     }
@@ -786,11 +833,18 @@ static void on_clip(session *s, const char *line) {
         }
     }
     emit(s, EV_CALL, number, NULL, 0, s->info.call_state, s->info.call_id);
+    if (!s->call_notified && notify_should(s->call_focused)) {
+        contact_label(s, number, who, sizeof who);
+        emit(s, EV_NOTIFY, who, number, 0, 0, 0);
+        s->call_notified = 1;
+    }
 }
 
 static void apply_unsolicited_call(session *s, const char *result) {
     const char *stored = result;
-    if (sim_eq(result, "ended") && s->info.call_state == 1 && !s->info.call_answered) {
+    if (sim_eq(result, "ended") && (s->info.call_answered || s->info.call_state == 2)) {
+        stored = "answered";
+    } else if (sim_eq(result, "ended") && s->info.call_state == 1 && !s->info.call_answered) {
         stored = "missed";
     }
     finish_call(s, stored);
@@ -811,6 +865,124 @@ static void keep_name(session *s, const char *number, const char *modem_name, ch
             return;
         }
     }
+}
+
+static int ints_after(const char *line, const char *mark, int *a, int *b) {
+    const char *p;
+    char *end = NULL;
+    long value;
+    if (line == NULL || mark == NULL) {
+        return 0;
+    }
+    p = strstr(line, mark);
+    if (p == NULL) {
+        return 0;
+    }
+    p += strlen(mark);
+    while (*p == ' ') {
+        p++;
+    }
+    if (*p == '(') {
+        return 0;
+    }
+    value = strtol(p, &end, 10);
+    if (end == p) {
+        return 0;
+    }
+    *a = (int)value;
+    p = end;
+    while (*p == ' ') {
+        p++;
+    }
+    if (*p != ',') {
+        return 1;
+    }
+    p++;
+    while (*p == ' ') {
+        p++;
+    }
+    value = strtol(p, &end, 10);
+    if (end == p) {
+        return 1;
+    }
+    *b = (int)value;
+    return 2;
+}
+
+static void note_data_line(session *s, const char *line) {
+    int a = 0;
+    int b = 0;
+    int n;
+    n = ints_after(line, "$QCRMCALL:", &a, &b);
+    if (n >= 1 && a == 1) {
+        s->info.data_up = 1;
+        s->info.data_internal = 0;
+        emit(s, EV_DATA, "Pi internet is up", NULL, 0, 0, 0);
+        return;
+    }
+    n = ints_after(line, "+NETOPEN:", &a, &b);
+    if (n >= 1 && a == 1) {
+        s->info.data_up = 1;
+        s->info.data_internal = 1;
+        emit(s, EV_DATA, s->info.data_ip, NULL, 0, 1, 0);
+        return;
+    }
+    n = ints_after(line, "+CGACT:", &a, &b);
+    if (n >= 2 && a == 1 && b == 1) {
+        s->info.data_up = 1;
+        s->info.data_internal = 1;
+        emit(s, EV_DATA, s->info.data_ip, NULL, 0, 1, 0);
+    }
+}
+
+static void note_cip_range(session *s, const char *line) {
+    const char *p = line;
+    if (line == NULL) {
+        return;
+    }
+    while ((p = strstr(p, "(0-")) != NULL) {
+        char *end = NULL;
+        long n;
+        p += 3;
+        n = strtol(p, &end, 10);
+        if (end != p && *end == ')' && n >= 0 && n < 100000) {
+            s->cip_links_pending = (int)n + 1;
+            return;
+        }
+    }
+}
+
+static int parse_fsmem_c(const char *line, int64_t *free_out) {
+    const char *p;
+    char *end = NULL;
+    long long total;
+    long long used;
+    if (line == NULL) {
+        return 0;
+    }
+    p = strstr(line, "C:(");
+    if (p == NULL) {
+        return 0;
+    }
+    p += 3;
+    total = strtoll(p, &end, 10);
+    if (end == p || *end != ',') {
+        return 0;
+    }
+    p = end + 1;
+    while (*p == ' ') {
+        p++;
+    }
+    used = strtoll(p, &end, 10);
+    if (end == p || *end != ')' || total < 0 || used < 0) {
+        return 0;
+    }
+    if (used > total) {
+        *free_out = 0;
+    } else {
+        *free_out = (int64_t)(total - used);
+    }
+    return 1;
 }
 
 static void on_line(session *s, const char *line) {
@@ -908,6 +1080,22 @@ static void on_line(session *s, const char *line) {
         if (s->db != NULL) {
             store_save_contact(s->db, number, kept, when);
         }
+        return;
+    }
+    if (tag == TAG_FSMEM) {
+        int64_t free_b = 0;
+        if (parse_fsmem_c(line, &free_b)) {
+            s->xfer_saw_c = 1;
+            s->xfer_free = free_b;
+        }
+        return;
+    }
+    if (tag == TAG_DATAQ) {
+        note_data_line(s, line);
+        return;
+    }
+    if (tag == TAG_PROBE && s->script_i >= 0 && s->script_i < s->script_n && sim_has(s->script[s->script_i].cmd, "CIPOPEN")) {
+        note_cip_range(s, line);
         return;
     }
     if (tag == TAG_HTTPREAD || s->act == ACT_HTTP) {
@@ -1018,10 +1206,116 @@ static void finish_sms(session *s) {
     go_ready(s);
 }
 
+static int script_insert_next(session *s, const char *cmd, int tag, int timeout_ms) {
+    int at;
+    int i;
+    script_step step;
+    if (cmd == NULL || s->script_n >= SCRIPT_MAX || strlen(cmd) >= SIM_CMD_LEN) {
+        return -1;
+    }
+    at = s->script_i + 1;
+    if (at < 0) {
+        at = 0;
+    }
+    if (at > s->script_n) {
+        at = s->script_n;
+    }
+    memset(&step, 0, sizeof step);
+    sim_copy(step.cmd, sizeof step.cmd, cmd);
+    step.tag = tag;
+    step.timeout_ms = timeout_ms;
+    for (i = s->script_n; i > at; i--) {
+        s->script[i] = s->script[i - 1];
+    }
+    s->script[at] = step;
+    s->script_n++;
+    return 0;
+}
+
+static void maybe_queue_status(session *s) {
+    const char *cmd;
+    if (s->status_queued || s->script_i < 0 || s->script_i >= s->script_n) {
+        return;
+    }
+    cmd = s->script[s->script_i].cmd;
+    if (!sim_has(cmd, "CIPOPEN")) {
+        return;
+    }
+    s->status_queued = 1;
+    if (s->netopen_probe) {
+        s->internal_kind = 1;
+    } else if (s->cgact_probe) {
+        s->internal_kind = 2;
+    } else {
+        s->internal_kind = 0;
+    }
+    if (s->internal_kind == 1) {
+        script_insert_next(s, "AT+NETOPEN?", TAG_DATAQ, 5000);
+    } else if (s->internal_kind == 2) {
+        script_insert_next(s, "AT+CGACT?", TAG_DATAQ, 5000);
+    }
+    script_insert_next(s, "AT$QCRMCALL?", TAG_DATAQ, 5000);
+}
+
+static void note_probe_ok(session *s) {
+    const char *cmd;
+    if (s->script_i < 0 || s->script_i >= s->script_n) {
+        return;
+    }
+    cmd = s->script[s->script_i].cmd;
+    caps_apply(&s->info.caps, cmd, 1);
+    if (sim_has(cmd, "NETOPEN")) {
+        s->netopen_probe = 1;
+    }
+    if (sim_has(cmd, "CGACT")) {
+        s->cgact_probe = 1;
+    }
+    if (sim_has(cmd, "CIPOPEN") && s->cip_links_pending > 0) {
+        s->info.caps.links = s->cip_links_pending;
+    }
+    maybe_queue_status(s);
+}
+
+static int fsmem_accept(session *s) {
+    int64_t cap = SIM_STAGE_MAX;
+    sim_status st;
+    if (s->xfer_saw_c) {
+        cap = s->xfer_free < (int64_t)SIM_STAGE_MAX ? s->xfer_free : (int64_t)SIM_STAGE_MAX;
+    }
+    if (s->xfer_size > cap) {
+        const char *msg = "File is larger than the 5 MiB staging cap";
+        if (s->xfer_saw_c) {
+            msg = "File is larger than the modem free space";
+        } else if (s->xfer_mail) {
+            msg = "Attachment is larger than the 5 MiB staging cap";
+        }
+        free_stage(s);
+        emit(s, EV_ERROR, msg, NULL, 0, 0, 0);
+        go_ready(s);
+        return 0;
+    }
+    if (s->stage == NULL) {
+        st = load_stage(s, s->xfer_path);
+        if (st != SIM_OK) {
+            emit(s, EV_ERROR, s->xfer_mail ? "Could not read the attachment" : "Could not read the local file", NULL, 0, 0, 0);
+            go_ready(s);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static void on_ok(session *s) {
     int tag = current_tag(s);
     if (tag == TAG_PROBE) {
-        caps_apply(&s->info.caps, s->script[s->script_i].cmd, 1);
+        note_probe_ok(s);
+    }
+    if (tag == TAG_FSMEM) {
+        if (!fsmem_accept(s)) {
+            return;
+        }
+        advance(s);
+        return;
     }
     if (s->act == ACT_PIN || s->act == ACT_PUK) {
         s->pin_wait = 0;
@@ -1105,7 +1399,7 @@ static void on_ok(session *s) {
 }
 
 static int soft_tag(int tag) {
-    if (tag == TAG_PROBE || tag == TAG_CNUM || tag == TAG_CSQ || tag == TAG_COPS) {
+    if (tag == TAG_PROBE || tag == TAG_DATAQ || tag == TAG_CNUM || tag == TAG_CSQ || tag == TAG_COPS) {
         return 1;
     }
     if (tag == TAG_CEREG || tag == TAG_CREG || tag == TAG_CGPS || tag == TAG_HTTPREAD) {
@@ -1127,7 +1421,20 @@ static void on_error(session *s, const at_event *ev) {
         return;
     }
     if (tag == TAG_PROBE) {
+        if (s->script_i >= 0 && s->script_i < s->script_n && sim_has(s->script[s->script_i].cmd, "CIPOPEN")) {
+            s->cip_links_pending = 0;
+            s->info.caps.links = MODEM_LINKS_DEFAULT;
+        }
+        maybe_queue_status(s);
         remember_unsupported(s, s->script[s->script_i].cmd);
+        advance(s);
+        return;
+    }
+    if (tag == TAG_FSMEM) {
+        s->xfer_saw_c = 0;
+        if (!fsmem_accept(s)) {
+            return;
+        }
         advance(s);
         return;
     }
@@ -1188,11 +1495,7 @@ static void handle_at(session *s, const at_event *ev) {
     }
     if (ev->kind == AT_DATA || ev->kind == AT_PAYLOAD) {
         if (s->act == ACT_HTTP && ev->raw_len > 0) {
-            char tmp[129];
-            size_t n = ev->raw_len < 128 ? ev->raw_len : 128;
-            memcpy(tmp, ev->raw, n);
-            tmp[n] = '\0';
-            http_append(s, tmp);
+            http_append_bytes(s, ev->raw, ev->raw_len);
         }
         if (s->info.paused && ev->raw_len > 0) {
             transcript_add(s, (const char *)ev->raw, ev->raw_len);
@@ -1241,7 +1544,6 @@ static void script_finished(session *s) {
     if (act == ACT_INIT) {
         s->info.connected = 1;
         s->info.error[0] = '\0';
-        s->info.caps.links = MODEM_LINKS_DEFAULT;
         s->info.caps.socket = 1;
         s->backoff_step = 0;
         s->next_status = now <= 0 ? 15000 : now + 15000;
@@ -1414,7 +1716,9 @@ static void script_finished(session *s) {
 static sim_status load_stage(session *s, const char *path) {
     int64_t sz = 0;
     size_t got = 0;
+    int at = s->stage_at;
     free_stage(s);
+    s->stage_at = at;
     if (path == NULL || path[0] == '\0') {
         return SIM_OK;
     }
@@ -1472,6 +1776,14 @@ static int need_link(session *s) {
         return 1;
     }
     emit(s, EV_ERROR, s->pin_wait ? "SIM PIN required" : "Modem is not connected", NULL, 0, 0, 0);
+    return 0;
+}
+
+static int need_internal_data(session *s) {
+    if (s->info.data_internal) {
+        return 1;
+    }
+    emit(s, EV_ERROR, "Start the modem data stack first", NULL, 0, 0, 0);
     return 0;
 }
 
@@ -1566,6 +1878,9 @@ static void build_init(session *s) {
     script_add(s, "AT+CFTPSSTART=?", TAG_PROBE, 5000);
     script_add(s, "AT+SMTPSRV=?", TAG_PROBE, 5000);
     script_add(s, "AT+CIPMUX?", TAG_PROBE, 5000);
+    script_add(s, "AT+NETOPEN=?", TAG_PROBE, 5000);
+    script_add(s, "AT+CGACT=?", TAG_PROBE, 5000);
+    script_add(s, "AT+CIPOPEN=?", TAG_PROBE, 5000);
     script_add(s, "AT+CNUM", TAG_CNUM, 5000);
 }
 
@@ -1573,8 +1888,15 @@ static void begin_connect(session *s) {
     int fd = -1;
     close_quiet(s);
     s->info.connected = 0;
+    s->info.data_up = 0;
+    s->info.data_internal = 0;
     s->pin_wait = 0;
     s->has_saved = 0;
+    s->netopen_probe = 0;
+    s->cgact_probe = 0;
+    s->internal_kind = 0;
+    s->status_queued = 0;
+    s->cip_links_pending = 0;
     sms_assembly_clear(&s->assembly);
     if (s->cfg.baud <= 0) {
         s->cfg.baud = 115200;
@@ -1670,10 +1992,13 @@ static void start_one(session *s, const sim_request *req) {
             script_add(s, "AT+CGPS=0", TAG_NONE, 5000);
         }
         if (s->cfg.quit_hangup && s->info.data_up) {
+            cmd_list down;
+            int kind = 0;
             if (s->info.data_internal) {
-                script_add(s, "AT+NETCLOSE", TAG_NONE, 15000);
-            } else {
-                script_add(s, "AT$QCRMCALL=0,1", TAG_NONE, 15000);
+                kind = s->internal_kind == 2 ? 2 : 1;
+            }
+            if (data_down_plan(kind, &down) == SIM_OK && down.n > 0) {
+                script_add(s, down.cmd[0], TAG_NONE, 15000);
             }
         }
         if (s->script_n == 0) {
@@ -1715,7 +2040,9 @@ static void start_one(session *s, const sim_request *req) {
         return;
     }
     if (req->kind == REQ_SEEN) {
-        if (req->text[0] != '\0' && norm_or_error(s, req->text, number, sizeof number) == 0) {
+        if (req->text[0] == '\0') {
+            s->focus_peer[0] = '\0';
+        } else if (norm_or_error(s, req->text, number, sizeof number) == 0) {
             sim_copy(s->focus_peer, sizeof s->focus_peer, number);
             if (s->db != NULL) {
                 store_set_unread(s->db, number, 0);
@@ -1825,6 +2152,8 @@ static void start_one(session *s, const sim_request *req) {
         hangup_command(cmd, sizeof cmd);
         if (req->kind == REQ_DECLINE || (s->info.call_state == 1 && !s->info.call_answered)) {
             result = "declined";
+        } else if (s->info.call_answered || s->info.call_state == 2) {
+            result = "answered";
         }
         sim_copy(s->call_result_pending, sizeof s->call_result_pending, result);
         s->call_ok_active = 0;
@@ -1879,30 +2208,41 @@ static void start_one(session *s, const sim_request *req) {
         return;
     }
     if (req->kind == REQ_DATA_UP) {
-        if (req->n1 == 0 && s->info.data_up && s->info.data_internal) {
-            emit(s, EV_ERROR, "Disconnect the modem data stack first", NULL, 0, 0, 0);
+        int want_internal = req->n1 ? 1 : 0;
+        int stack = 0;
+        cmd_list down;
+        if (want_internal) {
+            if (s->internal_kind != 1 && s->internal_kind != 2) {
+                emit(s, EV_ERROR, "This modem does not support that tool", NULL, 0, 0, 0);
+                return;
+            }
+            stack = s->internal_kind;
+        } else if (!cap_on(s, s->info.caps.data, "AT$QCRMCALL=?")) {
             return;
         }
-        if (req->n1 == 1 && s->info.data_up && !s->info.data_internal) {
-            emit(s, EV_ERROR, "Disconnect Pi internet first", NULL, 0, 0, 0);
-            return;
-        }
-        if (!cap_on(s, s->info.caps.data, "AT$QCRMCALL=?")) {
-            return;
-        }
-        if (data_up_plan(&s->cfg, req->n1, &list) != SIM_OK) {
+        if (data_up_plan(&s->cfg, want_internal ? stack : 0, &list) != SIM_OK) {
             emit(s, EV_ERROR, "Could not build the data commands", NULL, 0, 0, 0);
             return;
         }
         s->data_goal = 1;
-        s->data_internal_goal = req->n1 ? 1 : 0;
+        s->data_internal_goal = want_internal;
         commands_reset(s);
+        if (s->info.data_up && ((want_internal && !s->info.data_internal) || (!want_internal && s->info.data_internal))) {
+            int down_kind = s->info.data_internal ? (s->internal_kind == 2 ? 2 : 1) : 0;
+            if (data_down_plan(down_kind, &down) == SIM_OK) {
+                adopt_list(s, &down, 30000);
+            }
+        }
         adopt_list(s, &list, 60000);
         begin_filled(s, ACT_DATA);
         return;
     }
     if (req->kind == REQ_DATA_DOWN) {
-        if (data_down_plan(s->info.data_internal, &list) != SIM_OK) {
+        int kind = 0;
+        if (s->info.data_internal) {
+            kind = s->internal_kind == 2 ? 2 : 1;
+        }
+        if (data_down_plan(kind, &list) != SIM_OK) {
             emit(s, EV_ERROR, "Could not build the data commands", NULL, 0, 0, 0);
             return;
         }
@@ -1942,6 +2282,9 @@ static void start_one(session *s, const sim_request *req) {
     }
     if (req->kind == REQ_HTTP) {
         sim_status st;
+        if (!need_internal_data(s)) {
+            return;
+        }
         if (!cap_on(s, s->info.caps.http, "AT+HTTPINIT=?")) {
             return;
         }
@@ -1962,6 +2305,9 @@ static void start_one(session *s, const sim_request *req) {
         return;
     }
     if (req->kind == REQ_HTTP_CONSOLE) {
+        if (!need_internal_data(s)) {
+            return;
+        }
         if (!http_allowed(req->text)) {
             emit(s, EV_ERROR, "That AT command is not in the HTTP allowlist", NULL, 0, 0, 0);
             return;
@@ -1978,6 +2324,10 @@ static void start_one(session *s, const sim_request *req) {
     }
     if (req->kind == REQ_FTP) {
         sim_status st;
+        int have_file = 0;
+        if (!need_internal_data(s)) {
+            return;
+        }
         if (!cap_on(s, s->info.caps.ftp, "AT+CFTPSSTART=?")) {
             return;
         }
@@ -1985,16 +2335,18 @@ static void start_one(session *s, const sim_request *req) {
             tool_line(s, ftp_active_note());
             s->listen_note = 1;
         }
-        if (req->n1 == FTP_PUT) {
-            st = load_stage(s, req->path);
-            if (st == SIM_TRUNCATED) {
-                emit(s, EV_ERROR, "File is larger than the 5 MiB staging cap", NULL, 0, 0, 0);
-                return;
-            }
-            if (st != SIM_OK && req->path[0] != '\0') {
+        if (req->n1 == FTP_PUT && req->path[0] != '\0') {
+            int64_t sz = 0;
+            if (s->io.file_size == NULL || s->io.file_size(s->io.ctx, req->path, &sz) != 0 || sz < 0) {
                 emit(s, EV_ERROR, "Could not read the local file", NULL, 0, 0, 0);
                 return;
             }
+            s->xfer_size = sz;
+            s->xfer_free = 0;
+            s->xfer_saw_c = 0;
+            s->xfer_mail = 0;
+            sim_copy(s->xfer_path, sizeof s->xfer_path, req->path);
+            have_file = 1;
         }
         st = ftp_plan(&s->cfg, req->n1, req->n2, req->n3, req->extra, &list);
         if (st != SIM_OK) {
@@ -2003,13 +2355,14 @@ static void start_one(session *s, const sim_request *req) {
             return;
         }
         commands_reset(s);
-        if (s->stage != NULL) {
-            sim_fmt(cmd, sizeof cmd, "AT+CFTRANRX=\"C:/sim7600-stage.bin\",%d", (int)s->stage_len);
+        if (have_file) {
+            script_add(s, "AT+FSMEM", TAG_FSMEM, 10000);
+            sim_fmt(cmd, sizeof cmd, "AT+CFTRANRX=\"C:/sim7600-stage.bin\",%d", (int)s->xfer_size);
             s->stage_at = s->script_n;
             script_add(s, cmd, TAG_PROMPT, 60000);
         }
         adopt_list(s, &list, 60000);
-        if (s->stage != NULL) {
+        if (have_file) {
             script_add(s, "AT+FSDEL=\"C:/sim7600-stage.bin\"", TAG_NONE, 10000);
         }
         begin_filled(s, ACT_FTP);
@@ -2018,23 +2371,28 @@ static void start_one(session *s, const sim_request *req) {
     if (req->kind == REQ_MAIL_SEND || req->kind == REQ_MAIL_LIST || req->kind == REQ_MAIL_READ ||
         req->kind == REQ_MAIL_DELETE) {
         sim_status st = SIM_ERR;
+        int have_file = 0;
+        if (!need_internal_data(s)) {
+            return;
+        }
         if (!cap_on(s, s->info.caps.mail, "AT+SMTPSRV=?")) {
             return;
         }
         if (req->kind == REQ_MAIL_SEND && req->path[0] != '\0') {
-            st = load_stage(s, req->path);
-            if (st == SIM_TRUNCATED) {
-                emit(s, EV_ERROR, "Attachment is larger than the 5 MiB staging cap", NULL, 0, 0, 0);
-                return;
-            }
-            if (st != SIM_OK) {
+            int64_t sz = 0;
+            if (s->io.file_size == NULL || s->io.file_size(s->io.ctx, req->path, &sz) != 0 || sz < 0) {
                 emit(s, EV_ERROR, "Could not read the attachment", NULL, 0, 0, 0);
                 return;
             }
+            s->xfer_size = sz;
+            s->xfer_free = 0;
+            s->xfer_saw_c = 0;
+            s->xfer_mail = 1;
+            sim_copy(s->xfer_path, sizeof s->xfer_path, req->path);
+            have_file = 1;
         }
         if (req->kind == REQ_MAIL_SEND) {
-            st = mail_send_plan(&s->cfg, req->extra, req->name, req->text, s->stage != NULL ? "sim7600-stage.bin" : NULL,
-                                &list);
+            st = mail_send_plan(&s->cfg, req->extra, req->name, req->text, have_file ? "sim7600-stage.bin" : NULL, &list);
         } else if (req->kind == REQ_MAIL_LIST) {
             st = mail_list_plan(&s->cfg, &list);
         } else if (req->kind == REQ_MAIL_READ) {
@@ -2054,13 +2412,14 @@ static void start_one(session *s, const sim_request *req) {
         }
         tool_clear(s);
         commands_reset(s);
-        if (s->stage != NULL) {
-            sim_fmt(cmd, sizeof cmd, "AT+CFTRANRX=\"C:/sim7600-stage.bin\",%d", (int)s->stage_len);
+        if (have_file) {
+            script_add(s, "AT+FSMEM", TAG_FSMEM, 10000);
+            sim_fmt(cmd, sizeof cmd, "AT+CFTRANRX=\"C:/sim7600-stage.bin\",%d", (int)s->xfer_size);
             s->stage_at = s->script_n;
             script_add(s, cmd, TAG_PROMPT, 60000);
         }
         adopt_list(s, &list, 60000);
-        if (s->stage != NULL) {
+        if (have_file) {
             script_add(s, "AT+FSDEL=\"C:/sim7600-stage.bin\"", TAG_NONE, 10000);
         }
         begin_filled(s, ACT_MAIL);
@@ -2081,6 +2440,9 @@ static void start_one(session *s, const sim_request *req) {
         req->kind == REQ_SOCKET_CLOSE) {
         sock_request sk;
         sim_status st;
+        if (!need_internal_data(s)) {
+            return;
+        }
         memset(&sk, 0, sizeof sk);
         if (req->kind == REQ_SOCKET_SEND) {
             uint8_t raw[SIM_BODY_MAX];

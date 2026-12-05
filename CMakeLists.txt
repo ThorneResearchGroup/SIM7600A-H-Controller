@@ -98,7 +98,8 @@ target_link_options(test_platform PRIVATE
     -Wl,--wrap=snd_pcm_set_params
     -Wl,--wrap=snd_pcm_writei
     -Wl,--wrap=snd_pcm_readi
-    -Wl,--wrap=snd_pcm_close)
+    -Wl,--wrap=snd_pcm_close
+    -Wl,--wrap=pa_context_connect)
 add_test(NAME test_platform COMMAND test_platform)
 
 add_executable(sim7600-messenger src/ui/main.c src/ui/app.c)

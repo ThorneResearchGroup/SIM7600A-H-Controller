@@ -33,6 +33,159 @@ const char *audio_device_name(const char *configured) {
     return configured;
 }
 
+int audio_source_is_monitor(const char *name) {
+    static const char suffix[] = ".monitor";
+    size_t n;
+    size_t suf = sizeof suffix - 1;
+    if (name == NULL) {
+        return 0;
+    }
+    n = strlen(name);
+    if (n < suf) {
+        return 0;
+    }
+    return memcmp(name + (n - suf), suffix, suf) == 0;
+}
+
+static int copy_chosen(const char *name, char *out, size_t out_n) {
+    size_t n;
+    if (name == NULL) {
+        return 0;
+    }
+    n = strlen(name);
+    if (n + 1 > out_n) {
+        return 0;
+    }
+    sim_copy(out, out_n, name);
+    return 1;
+}
+
+static int starts_with(const char *name, const char *prefix) {
+    size_t n;
+    if (name == NULL || prefix == NULL) {
+        return 0;
+    }
+    n = strlen(prefix);
+    return strncmp(name, prefix, n) == 0;
+}
+
+static int span_in(const char *hay, const char *needle, size_t needle_n) {
+    size_t hlen;
+    size_t i;
+    if (hay == NULL) {
+        return 0;
+    }
+    if (needle_n == 0) {
+        return 1;
+    }
+    if (needle == NULL) {
+        return 0;
+    }
+    hlen = strlen(hay);
+    if (needle_n > hlen) {
+        return 0;
+    }
+    for (i = 0; i + needle_n <= hlen; i++) {
+        if (memcmp(hay + i, needle, needle_n) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int bluez_monitor_rest(const char *name, const char **rest, size_t *rest_n) {
+    static const char prefix[] = "bluez_output.";
+    size_t n;
+    size_t pre = sizeof prefix - 1;
+    size_t suf = sizeof ".monitor" - 1;
+    if (!audio_source_is_monitor(name) || !starts_with(name, prefix)) {
+        return 0;
+    }
+    n = strlen(name);
+    if (n < pre + suf) {
+        return 0;
+    }
+    *rest = name + pre;
+    *rest_n = n - pre - suf;
+    return 1;
+}
+
+static int exact_bluez_input(const char *name, const char *rest, size_t rest_n) {
+    static const char prefix[] = "bluez_input.";
+    size_t pre = sizeof prefix - 1;
+    if (name == NULL || strlen(name) != pre + rest_n) {
+        return 0;
+    }
+    if (strncmp(name, prefix, pre) != 0) {
+        return 0;
+    }
+    if (rest_n == 0) {
+        return 1;
+    }
+    return memcmp(name + pre, rest, rest_n) == 0;
+}
+
+static int loose_bluez_input(const char *name, const char *rest, size_t rest_n) {
+    static const char prefix[] = "bluez_input.";
+    if (!starts_with(name, prefix)) {
+        return 0;
+    }
+    return span_in(name, rest, rest_n);
+}
+
+static int pick_bluez_input(const char *default_source, const char *const *sources, int count, char *out, size_t out_n) {
+    const char *rest = NULL;
+    size_t rest_n = 0;
+    int i;
+    if (!bluez_monitor_rest(default_source, &rest, &rest_n) || sources == NULL || count <= 0) {
+        return 0;
+    }
+    for (i = 0; i < count; i++) {
+        if (exact_bluez_input(sources[i], rest, rest_n) && copy_chosen(sources[i], out, out_n)) {
+            return 1;
+        }
+    }
+    for (i = 0; i < count; i++) {
+        if (loose_bluez_input(sources[i], rest, rest_n) && copy_chosen(sources[i], out, out_n)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int audio_capture_source(const char *configured, const char *default_source, const char *const *sources, int count,
+                         char *out, size_t out_n) {
+    int i;
+    if (out == NULL || out_n <= 1) {
+        return -1;
+    }
+    out[0] = '\0';
+    if (sources == NULL || count < 0) {
+        count = 0;
+    }
+    if (configured != NULL && configured[0] != '\0' && !sim_eq(configured, "default") &&
+        !audio_source_is_monitor(configured) && copy_chosen(configured, out, out_n)) {
+        return 0;
+    }
+    if (default_source != NULL && default_source[0] != '\0' && !audio_source_is_monitor(default_source) &&
+        copy_chosen(default_source, out, out_n)) {
+        return 0;
+    }
+    if (pick_bluez_input(default_source, sources, count, out, out_n)) {
+        return 0;
+    }
+    for (i = 0; i < count; i++) {
+        if (sources[i] == NULL || audio_source_is_monitor(sources[i])) {
+            continue;
+        }
+        if (copy_chosen(sources[i], out, out_n)) {
+            return 0;
+        }
+    }
+    out[0] = '\0';
+    return -1;
+}
+
 static sim_status copy_fit_field(char *dst, size_t n, const char *value) {
     if (value == NULL || strlen(value) >= n) {
         return SIM_ERR;

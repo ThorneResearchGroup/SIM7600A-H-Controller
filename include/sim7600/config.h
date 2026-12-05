@@ -55,5 +55,8 @@ sim_status config_format(const app_config *cfg, char *out, size_t out_n);
 sim_status config_load(app_config *cfg, const platform *io, const char *path);
 sim_status config_save(const app_config *cfg, const platform *io);
 const char *audio_device_name(const char *configured);
+int audio_source_is_monitor(const char *name);
+int audio_capture_source(const char *configured, const char *default_source, const char *const *sources, int count,
+                         char *out, size_t out_n);
 
 #endif

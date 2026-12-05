@@ -307,6 +307,9 @@ static sim_status set_key(app_config *cfg, const char *key, const char *value) {
         sim_copy(cfg->tls_key, sizeof cfg->tls_key, value);
         return SIM_OK;
     }
+    if (sim_eq(key, "mailbox")) {
+        return copy_fit_field(cfg->mailbox, sizeof cfg->mailbox, value);
+    }
     return SIM_OK;
 }
 
@@ -419,7 +422,8 @@ sim_status config_format(const app_config *cfg, char *out, size_t out_n) {
         add_line(out, out_n, &used, "mail_ssl", ssl) != SIM_OK ||
         add_line(out, out_n, &used, "tls_ca", cfg->tls_ca) != SIM_OK ||
         add_line(out, out_n, &used, "tls_cert", cfg->tls_cert) != SIM_OK ||
-        add_line(out, out_n, &used, "tls_key", cfg->tls_key) != SIM_OK) {
+        add_line(out, out_n, &used, "tls_key", cfg->tls_key) != SIM_OK ||
+        add_line(out, out_n, &used, "mailbox", cfg->mailbox) != SIM_OK) {
         return SIM_TRUNCATED;
     }
     return SIM_OK;

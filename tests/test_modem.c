@@ -302,6 +302,69 @@ static void test_modem_commands(void **state) {
     assert_non_null(strstr(name, "Normal"));
     assert_string_equal(name, "Normal call clearing");
     printf("call mute hold\n");
+
+    assert_int_equal(ccfc_command(0, 3, "+15551212", cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CCFC=0,3,\"+15551212\",145");
+    assert_int_equal(ccfc_command(1, 0, NULL, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CCFC=1,0");
+    assert_int_equal(ccfc_command(0, 3, "15551212", cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CCFC=0,3,\"15551212\",129");
+    assert_int_equal(ccfc_command(2, 2, NULL, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CCFC=2,2");
+    assert_int_equal(ccfc_command(3, 0, NULL, cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(ccfc_command(0, 1, NULL, cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(ccfc_command(0, 3, NULL, cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(ccfc_command(0, 3, "", cmd, sizeof cmd), SIM_DENIED);
+    stat = -1;
+    number[0] = '\0';
+    assert_int_equal(ccfc_line("+CCFC: 1,1,\"+15551212\"", &stat, number, sizeof number), SIM_OK);
+    assert_int_equal(stat, 1);
+    assert_string_equal(number, "+15551212");
+    assert_int_equal(clck_command("AO", 1, "1234", cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CLCK=\"AO\",1,\"1234\"");
+    assert_int_equal(clck_command("AO", 2, NULL, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CLCK=\"AO\",2");
+    assert_int_equal(clck_command("XX", 1, "1234", cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(clck_command("AO", 1, "12", cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(clck_command("OI", 0, "123456789", cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(clck_line("+CLCK: 0", &stat), SIM_OK);
+    assert_int_equal(stat, 0);
+    assert_int_equal(clir_command(1, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CLIR=1");
+    assert_int_equal(clir_command(0, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CLIR=0");
+    assert_int_equal(clir_command(2, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CLIR=2");
+    assert_int_equal(clir_command(3, cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(clir_line("+CLIR: 1,4", &stat), SIM_OK);
+    assert_int_equal(stat, 1);
+    assert_int_equal(ccwa_service_command(1, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CCWA=1,1,1");
+    assert_int_equal(ccwa_service_command(0, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CCWA=1,0,1");
+    assert_int_equal(ccwa_service_command(2, cmd, sizeof cmd), SIM_DENIED);
+    {
+        int cls = -1;
+        assert_int_equal(ccwa_status_line("+CCWA: 1,7", &stat, &cls), SIM_OK);
+        assert_int_equal(stat, 1);
+        assert_int_equal(cls, 7);
+        assert_int_equal(ccwa_status_line("+CCWA: \"+15551212\",145,1", &stat, &cls), SIM_ERR);
+    }
+    {
+        app_config round;
+        char text[4096];
+        config_init(&cfg);
+        sim_copy(cfg.mailbox, sizeof cfg.mailbox, "+15551212");
+        assert_int_equal(config_format(&cfg, text, sizeof text), SIM_OK);
+        config_init(&round);
+        assert_int_equal(config_parse(&round, text), SIM_OK);
+        assert_string_equal(round.mailbox, "+15551212");
+        config_init(&round);
+        assert_int_equal(config_parse(&round, "baud=9600\n"), SIM_OK);
+        assert_string_equal(round.mailbox, "");
+        assert_int_equal(round.baud, 9600);
+    }
+    printf("forward hide waiting\n");
 }
 
 int main(void) {

@@ -112,6 +112,9 @@ struct Ui {
     unsigned seen_sock;
     char filter[128];
     char notice[512];
+    char fwd_note[3][160];
+    unsigned fwd_seq[3];
+    unsigned fwd_shown[3];
     char notify_peer[SIM_NUM_MAX];
     int notify_is_call;
 
@@ -176,6 +179,9 @@ struct Ui {
     GtkWidget *calls_window;
     GtkWidget *calls_list;
     GtkWidget *dial_entry;
+    GtkWidget *fwd_entry[3];
+    GtkWidget *fwd_label[3];
+    GtkWidget *barring_pass;
     GtkWidget *pb_window;
     GtkWidget *pb_list;
     GtkWidget *pb_name;
@@ -255,6 +261,7 @@ struct Ui {
     GtkWidget *set_ca;
     GtkWidget *set_cert;
     GtkWidget *set_key;
+    GtkWidget *set_mailbox;
 };
 
 typedef struct {
@@ -276,6 +283,7 @@ typedef struct {
 
 static void push_req(Ui *ui, const sim_request *req);
 static void show_notice(Ui *ui, const char *text);
+static GtkWidget *secret_entry(void);
 static void open_chat(Ui *ui, const char *number);
 static void present_call(Ui *ui);
 static void confirm_req(Ui *ui, GtkWindow *parent, const char *text, const sim_request *req);
@@ -2101,6 +2109,142 @@ static void on_call_button(GtkButton *button, gpointer user) {
     ask_number(user, 1);
 }
 
+static void query_forwards(Ui *ui) {
+    int reason;
+    for (reason = 0; reason < 3; reason++) {
+        sim_request req = req_kind(REQ_FORWARD);
+        req.n1 = reason;
+        req.n2 = 2;
+        push_req(ui, &req);
+    }
+}
+
+static void on_forward_on(GtkButton *button, gpointer user) {
+    Ui *ui = user;
+    int reason = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "reason"));
+    char number[SIM_NUM_MAX];
+    sim_request req;
+    if (reason < 0 || reason > 2 || ui->fwd_entry[reason] == NULL) {
+        return;
+    }
+    if (!normalize_number(editable_text(ui->fwd_entry[reason]), number, sizeof number)) {
+        show_notice(ui, "That number is not valid");
+        return;
+    }
+    req = req_kind(REQ_FORWARD);
+    req.n1 = reason;
+    req.n2 = 3;
+    sim_copy(req.text, sizeof req.text, number);
+    push_req(ui, &req);
+}
+
+static void on_forward_off(GtkButton *button, gpointer user) {
+    Ui *ui = user;
+    int reason = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "reason"));
+    sim_request req;
+    if (reason < 0 || reason > 2) {
+        return;
+    }
+    req = req_kind(REQ_FORWARD);
+    req.n1 = reason;
+    req.n2 = 0;
+    push_req(ui, &req);
+}
+
+static void on_barring(GtkButton *button, gpointer user) {
+    Ui *ui = user;
+    sim_request req;
+    int facility = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "facility"));
+    int mode = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "mode"));
+    if (ui->barring_pass == NULL) {
+        return;
+    }
+    req = req_kind(REQ_BARRING);
+    req.n1 = facility;
+    req.n2 = mode;
+    sim_copy(req.text, sizeof req.text, editable_text(ui->barring_pass));
+    gtk_editable_set_text(GTK_EDITABLE(ui->barring_pass), "");
+    push_req(ui, &req);
+}
+
+static void on_caller_id(GtkButton *button, gpointer user) {
+    int n = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "n"));
+    send_n1(user, REQ_CALLER_ID, n);
+}
+
+static void on_call_waiting_svc(GtkButton *button, gpointer user) {
+    int on = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "on"));
+    (void)button;
+    send_n1(user, REQ_CALL_WAITING, on);
+}
+
+static void on_mailbox(GtkButton *button, gpointer user) {
+    Ui *ui = user;
+    char saved[SIM_NUM_MAX];
+    char number[SIM_NUM_MAX];
+    sim_request req;
+    (void)button;
+    g_mutex_lock(&ui->req_mu);
+    sim_copy(saved, sizeof saved, ui->cfg->mailbox);
+    g_mutex_unlock(&ui->req_mu);
+    if (saved[0] == '\0') {
+        show_notice(ui, "Set the mailbox number in Settings");
+        return;
+    }
+    if (!normalize_number(saved, number, sizeof number)) {
+        show_notice(ui, "That number is not valid");
+        return;
+    }
+    req = req_kind(REQ_DIAL);
+    sim_copy(req.text, sizeof req.text, number);
+    push_req(ui, &req);
+    present_call(ui);
+}
+
+static void add_forward_row(Ui *ui, GtkWidget *box, int reason, const char *title) {
+    GtkWidget *on = gtk_button_new_with_label("On");
+    GtkWidget *off = gtk_button_new_with_label("Off");
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    ui->fwd_entry[reason] = gtk_entry_new();
+    ui->fwd_label[reason] = gtk_label_new("");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(ui->fwd_entry[reason]), "Number");
+    gtk_label_set_xalign(GTK_LABEL(ui->fwd_label[reason]), 0);
+    gtk_label_set_wrap(GTK_LABEL(ui->fwd_label[reason]), TRUE);
+    g_object_set_data(G_OBJECT(on), "reason", GINT_TO_POINTER(reason));
+    g_object_set_data(G_OBJECT(off), "reason", GINT_TO_POINTER(reason));
+    g_signal_connect(on, "clicked", G_CALLBACK(on_forward_on), ui);
+    g_signal_connect(off, "clicked", G_CALLBACK(on_forward_off), ui);
+    gtk_box_append(GTK_BOX(row), on);
+    gtk_box_append(GTK_BOX(row), off);
+    gtk_box_append(GTK_BOX(box), gtk_label_new(title));
+    gtk_box_append(GTK_BOX(box), ui->fwd_entry[reason]);
+    gtk_box_append(GTK_BOX(box), row);
+    gtk_box_append(GTK_BOX(box), ui->fwd_label[reason]);
+}
+
+static void add_barring_row(Ui *ui, GtkWidget *box, const char *title, int facility) {
+    GtkWidget *on = gtk_button_new_with_label("On");
+    GtkWidget *off = gtk_button_new_with_label("Off");
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    g_object_set_data(G_OBJECT(on), "facility", GINT_TO_POINTER(facility));
+    g_object_set_data(G_OBJECT(off), "facility", GINT_TO_POINTER(facility));
+    g_object_set_data(G_OBJECT(on), "mode", GINT_TO_POINTER(1));
+    g_object_set_data(G_OBJECT(off), "mode", GINT_TO_POINTER(0));
+    g_signal_connect(on, "clicked", G_CALLBACK(on_barring), ui);
+    g_signal_connect(off, "clicked", G_CALLBACK(on_barring), ui);
+    gtk_box_append(GTK_BOX(row), on);
+    gtk_box_append(GTK_BOX(row), off);
+    gtk_box_append(GTK_BOX(box), gtk_label_new(title));
+    gtk_box_append(GTK_BOX(box), row);
+}
+
+static void add_choice_button(GtkWidget *row, Ui *ui, const char *label, const char *key, int value, GCallback cb) {
+    GtkWidget *button = gtk_button_new_with_label(label);
+    g_object_set_data(G_OBJECT(button), key, GINT_TO_POINTER(value));
+    g_signal_connect(button, "clicked", cb, ui);
+    gtk_box_append(GTK_BOX(row), button);
+}
+
 static void on_dial_clicked(GtkButton *button, gpointer user) {
     Ui *ui = user;
     char number[SIM_NUM_MAX];
@@ -2133,17 +2277,42 @@ static void show_calls(GSimpleAction *action, GVariant *param, gpointer user) {
     if (ui->calls_window == NULL) {
         GtkWidget *box = vbox_new();
         GtkWidget *dial = gtk_button_new_with_label("Dial");
+        GtkWidget *mailbox = gtk_button_new_with_label("Mailbox");
+        GtkWidget *id_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        GtkWidget *wait_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         ui->calls_list = gtk_list_box_new();
         ui->dial_entry = gtk_entry_new();
+        ui->barring_pass = secret_entry();
         gtk_entry_set_placeholder_text(GTK_ENTRY(ui->dial_entry), "Number");
+        gtk_entry_set_placeholder_text(GTK_ENTRY(ui->barring_pass), "Barring password");
         g_signal_connect(dial, "clicked", G_CALLBACK(on_dial_clicked), ui);
+        g_signal_connect(mailbox, "clicked", G_CALLBACK(on_mailbox), ui);
         gtk_box_append(GTK_BOX(box), ui->dial_entry);
         gtk_box_append(GTK_BOX(box), dial);
+        gtk_box_append(GTK_BOX(box), mailbox);
+        add_forward_row(ui, box, 0, "Forward all");
+        add_forward_row(ui, box, 1, "Forward when busy");
+        add_forward_row(ui, box, 2, "Forward when unanswered");
+        gtk_box_append(GTK_BOX(box), gtk_label_new("Barring"));
+        gtk_box_append(GTK_BOX(box), ui->barring_pass);
+        add_barring_row(ui, box, "Outgoing", 0);
+        add_barring_row(ui, box, "Incoming", 1);
+        add_barring_row(ui, box, "International", 2);
+        gtk_box_append(GTK_BOX(box), gtk_label_new("Caller ID"));
+        add_choice_button(id_row, ui, "Default", "n", 0, G_CALLBACK(on_caller_id));
+        add_choice_button(id_row, ui, "Hide", "n", 1, G_CALLBACK(on_caller_id));
+        add_choice_button(id_row, ui, "Show", "n", 2, G_CALLBACK(on_caller_id));
+        gtk_box_append(GTK_BOX(box), id_row);
+        gtk_box_append(GTK_BOX(box), gtk_label_new("Call waiting"));
+        add_choice_button(wait_row, ui, "On", "on", 1, G_CALLBACK(on_call_waiting_svc));
+        add_choice_button(wait_row, ui, "Off", "on", 0, G_CALLBACK(on_call_waiting_svc));
+        gtk_box_append(GTK_BOX(box), wait_row);
         gtk_box_append(GTK_BOX(box), scrolled(ui->calls_list));
-        remember_tool(ui, &ui->calls_window, "Calls", box, 420, 480);
-        return;
+        remember_tool(ui, &ui->calls_window, "Calls", scrolled(box), 420, 640);
+    } else {
+        gtk_window_present(GTK_WINDOW(ui->calls_window));
     }
-    gtk_window_present(GTK_WINDOW(ui->calls_window));
+    query_forwards(ui);
 }
 
 static void on_pb_import(GtkButton *button, gpointer user) {
@@ -2915,6 +3084,10 @@ static void on_apply_settings(GtkButton *button, gpointer user) {
         show_notice(ui, "invalid port");
         return;
     }
+    if (ui->set_mailbox != NULL && !entry_fits(editable_text(ui->set_mailbox), sizeof ui->cfg->mailbox)) {
+        show_notice(ui, "That number is not valid");
+        return;
+    }
     g_mutex_lock(&ui->req_mu);
     {
         char new_port[64];
@@ -2954,6 +3127,9 @@ static void on_apply_settings(GtkButton *button, gpointer user) {
     copy_entry(ui->cfg->tls_cert, sizeof ui->cfg->tls_cert, ui->set_cert);
     copy_entry(ui->cfg->tls_key, sizeof ui->cfg->tls_key, ui->set_key);
     ui->cfg->volume = (int)gtk_range_get_value(GTK_RANGE(ui->set_volume));
+    if (ui->set_mailbox != NULL) {
+        copy_entry(ui->cfg->mailbox, sizeof ui->cfg->mailbox, ui->set_mailbox);
+    }
     ui->cfg->audio_pi = gtk_check_button_get_active(GTK_CHECK_BUTTON(ui->set_audio_pi)) ? 1 : 0;
     copy_choice(ui->cfg->playback, sizeof ui->cfg->playback, ui->set_playback);
     copy_choice(ui->cfg->capture, sizeof ui->cfg->capture, ui->set_capture);
@@ -3030,6 +3206,7 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
         ui->set_ca = gtk_entry_new();
         ui->set_cert = gtk_entry_new();
         ui->set_key = gtk_entry_new();
+        ui->set_mailbox = gtk_entry_new();
         gtk_check_button_set_group(GTK_CHECK_BUTTON(ui->set_audio_pi), GTK_CHECK_BUTTON(ui->set_audio_hat));
         gtk_scale_set_digits(GTK_SCALE(ui->set_volume), 0);
         gtk_spin_button_set_value(GTK_SPIN_BUTTON(ui->set_baud), g_have_file_modem ? g_file_baud : ui->cfg->baud);
@@ -3060,6 +3237,8 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
         gtk_editable_set_text(GTK_EDITABLE(ui->set_ca), ui->cfg->tls_ca);
         gtk_editable_set_text(GTK_EDITABLE(ui->set_cert), ui->cfg->tls_cert);
         gtk_editable_set_text(GTK_EDITABLE(ui->set_key), ui->cfg->tls_key);
+        gtk_entry_set_placeholder_text(GTK_ENTRY(ui->set_mailbox), "Voicemail number");
+        gtk_editable_set_text(GTK_EDITABLE(ui->set_mailbox), ui->cfg->mailbox);
         g_signal_connect(ui->set_volume, "value-changed", G_CALLBACK(on_volume), ui);
         g_signal_connect(ui->set_audio_hat, "toggled", G_CALLBACK(on_audio), ui);
         g_signal_connect(ui->set_audio_pi, "toggled", G_CALLBACK(on_audio), ui);
@@ -3080,6 +3259,7 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
             gtk_box_append(GTK_BOX(modem_body), labeled("AT port", ui->set_port));
             gtk_box_append(GTK_BOX(modem_body), labeled("GNSS port", ui->set_gnss));
             gtk_box_append(GTK_BOX(modem_body), labeled("PCM port", ui->set_pcm));
+            gtk_box_append(GTK_BOX(modem_body), labeled("Mailbox", ui->set_mailbox));
             gtk_box_append(GTK_BOX(audio_body), ui->set_audio_hat);
             gtk_box_append(GTK_BOX(audio_body), ui->set_audio_pi);
             gtk_box_append(GTK_BOX(audio_body), labeled("Playback", ui->set_playback));
@@ -3231,6 +3411,29 @@ static void handle_events(Ui *ui, const session_event *evs, int nev) {
     }
 }
 
+static void apply_forward_notes(Ui *ui) {
+    char notes[3][160];
+    unsigned seq[3];
+    int closed;
+    int i;
+    g_mutex_lock(&ui->model_mu);
+    memcpy(notes, ui->fwd_note, sizeof notes);
+    memcpy(seq, ui->fwd_seq, sizeof seq);
+    g_mutex_unlock(&ui->model_mu);
+    closed = ui->calls_window == NULL || !gtk_widget_get_visible(ui->calls_window);
+    for (i = 0; i < 3; i++) {
+        if (seq[i] == ui->fwd_shown[i]) {
+            continue;
+        }
+        ui->fwd_shown[i] = seq[i];
+        if (!closed && ui->fwd_label[i] != NULL) {
+            gtk_label_set_text(GTK_LABEL(ui->fwd_label[i]), notes[i]);
+        } else if (notes[i][0] != '\0') {
+            show_notice(ui, notes[i]);
+        }
+    }
+}
+
 static void refresh_ui(Ui *ui) {
     session_info info;
     store_contact *rows;
@@ -3332,6 +3535,7 @@ static void refresh_ui(Ui *ui) {
             }
         }
     }
+    apply_forward_notes(ui);
     if (ui->calls_list != NULL) {
         unsigned sig = calls_signature(calls, ncalls);
         if (sig != ui->calls_sig) {
@@ -3464,7 +3668,13 @@ static void queue_event(Ui *ui, const session_event *ev) {
         ui->evs[ui->nev] = *ev;
         ui->nev++;
     }
-    if (ev->text[0] != '\0' && ev->kind != EV_NOTIFY && ev->kind != EV_REFRESH) {
+    if (ev->kind == EV_CALL && ev->n1 == 8) {
+        int which = ev->code;
+        if (which >= 0 && which < 3) {
+            sim_copy(ui->fwd_note[which], sizeof ui->fwd_note[which], ev->text);
+            ui->fwd_seq[which]++;
+        }
+    } else if (ev->text[0] != '\0' && ev->kind != EV_NOTIFY && ev->kind != EV_REFRESH) {
         if (ev->extra[0] != '\0') {
             sim_fmt(line, sizeof line, "%s: %s", ev->text, ev->extra);
         } else {

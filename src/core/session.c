@@ -232,6 +232,10 @@ struct session {
     int64_t mms_id;
     int mms_q_n;
     mms_job mms_q[MMS_Q];
+    int svc_note;
+    int svc_kind;
+    int svc_code;
+    char svc_text[192];
 };
 
 static const int k_backoff[] = {1000, 2000, 4000, 8000, 15000};
@@ -465,6 +469,18 @@ static void go_ready(session *s) {
     s->call_ok_active = 0;
     s->call_refresh = 0;
     s->voice_reg_out = 0;
+    s->svc_note = 0;
+    s->svc_kind = 0;
+    s->svc_code = 0;
+    s->svc_text[0] = '\0';
+    {
+        int i;
+        for (i = 0; i < SCRIPT_MAX; i++) {
+            if (sim_has(s->script[i].cmd, "CLCK")) {
+                memset(s->script[i].cmd, 0, sizeof s->script[i].cmd);
+            }
+        }
+    }
 }
 
 static void close_quiet(session *s) {
@@ -1633,6 +1649,10 @@ static void on_ceer_line(session *s, const char *line) {
 
 static int take_call_line(session *s, const char *line) {
     if (sim_has(line, "+CCWA:")) {
+        char number[SIM_NUM_MAX];
+        if (call_waiting_line(line, number, sizeof number) != SIM_OK) {
+            return 0;
+        }
         on_ccwa(s, line);
         return 1;
     }
@@ -1647,12 +1667,76 @@ static int take_call_line(session *s, const char *line) {
     return 0;
 }
 
+static void svc_add(session *s, const char *piece) {
+    size_t used;
+    size_t add;
+    if (piece == NULL || piece[0] == '\0') {
+        return;
+    }
+    used = strlen(s->svc_text);
+    add = strlen(piece);
+    if (used == 0) {
+        sim_copy(s->svc_text, sizeof s->svc_text, piece);
+        return;
+    }
+    if (used + 1 + add + 1 > sizeof s->svc_text) {
+        return;
+    }
+    s->svc_text[used++] = '\n';
+    memcpy(s->svc_text + used, piece, add + 1);
+}
+
+static void note_ccfc(session *s, int status, const char *number) {
+    char piece[96];
+    const char *word = status == 0 ? "off" : "on";
+    if (!s->svc_note || s->svc_kind != 1) {
+        return;
+    }
+    if (number != NULL && number[0] != '\0') {
+        sim_fmt(piece, sizeof piece, "%s %s", word, number);
+    } else {
+        sim_copy(piece, sizeof piece, word);
+    }
+    svc_add(s, piece);
+}
+
+static int note_service_line(session *s, const char *line) {
+    int status = 0;
+    int cls = 0;
+    char number[SIM_NUM_MAX];
+    if (sim_has(line, "+CCFC:")) {
+        number[0] = '\0';
+        if (ccfc_line(line, &status, number, sizeof number) == SIM_OK) {
+            note_ccfc(s, status, number);
+        }
+        return 1;
+    }
+    if (sim_has(line, "+CLCK:")) {
+        (void)clck_line(line, &status);
+        return 1;
+    }
+    if (sim_has(line, "+CLIR:")) {
+        (void)clir_line(line, &status);
+        return 1;
+    }
+    if (sim_has(line, "+CCWA:")) {
+        if (ccwa_status_line(line, &status, &cls) != SIM_OK) {
+            return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static void on_line(session *s, const char *line) {
     int tag;
     if (take_voice(s, line)) {
         return;
     }
     if (take_call_line(s, line)) {
+        return;
+    }
+    if (note_service_line(s, line)) {
         return;
     }
     if (s->expect_pdu) {
@@ -2497,6 +2581,9 @@ static void script_finished(session *s) {
             emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
         }
     } else if (act == ACT_STATUS || act == ACT_USER) {
+        if (act == ACT_USER && s->svc_note && s->svc_kind == 1) {
+            emit(s, EV_CALL, s->svc_text[0] != '\0' ? s->svc_text : "off", NULL, s->svc_code, 8, 0);
+        }
         emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
     } else if (act == ACT_SMS_SYNC && s->sync_step == 0) {
         emit(s, EV_REFRESH, "SMS sync finished", NULL, 0, 0, 0);
@@ -3508,6 +3595,72 @@ static void start_one(session *s, const sim_request *req) {
         begin_filled(s, ACT_USER);
         return;
     }
+    if (req->kind == REQ_FORWARD || req->kind == REQ_BARRING || req->kind == REQ_CALLER_ID ||
+        req->kind == REQ_CALL_WAITING) {
+        sim_status st = SIM_DENIED;
+        if (s->phase != PH_READY || (s->at != NULL && at_busy(s->at))) {
+            emit(s, EV_ERROR, "Modem is busy", NULL, 0, 0, 0);
+            return;
+        }
+        s->svc_note = 0;
+        s->svc_kind = 0;
+        s->svc_code = 0;
+        s->svc_text[0] = '\0';
+        if (req->kind == REQ_FORWARD) {
+            if (req->n2 == 3) {
+                if (norm_or_error(s, req->text, number, sizeof number) != 0) {
+                    return;
+                }
+                st = ccfc_command(req->n1, 3, number, cmd, sizeof cmd);
+            } else {
+                st = ccfc_command(req->n1, req->n2, NULL, cmd, sizeof cmd);
+            }
+            if (st != SIM_OK) {
+                emit(s, EV_ERROR, "That number is not valid", NULL, 0, 0, 0);
+                return;
+            }
+            if (req->n2 == 2) {
+                s->svc_note = 1;
+                s->svc_kind = 1;
+                s->svc_code = req->n1;
+            }
+        } else if (req->kind == REQ_BARRING) {
+            const char *fac = NULL;
+            if (req->n1 == 0) {
+                fac = "AO";
+            } else if (req->n1 == 1) {
+                fac = "AI";
+            } else if (req->n1 == 2) {
+                fac = "OI";
+            }
+            st = fac == NULL ? SIM_DENIED : clck_command(fac, req->n2, req->text, cmd, sizeof cmd);
+            if (st != SIM_OK) {
+                emit(s, EV_ERROR, "That password is not valid", NULL, 0, 0, 0);
+                return;
+            }
+        } else if (req->kind == REQ_CALLER_ID) {
+            st = clir_command(req->n1, cmd, sizeof cmd);
+            if (st != SIM_OK) {
+                emit(s, EV_ERROR, "That value is not valid", NULL, 0, 0, 0);
+                return;
+            }
+        } else {
+            st = ccwa_service_command(req->n1, cmd, sizeof cmd);
+            if (st != SIM_OK) {
+                emit(s, EV_ERROR, "That value is not valid", NULL, 0, 0, 0);
+                return;
+            }
+        }
+        commands_reset(s);
+        if (script_add(s, cmd, TAG_NONE, 15000) != 0) {
+            s->svc_note = 0;
+            emit(s, EV_ERROR, "That value is not valid", NULL, 0, 0, 0);
+            return;
+        }
+        memset(cmd, 0, sizeof cmd);
+        begin_filled(s, ACT_USER);
+        return;
+    }
     emit(s, EV_ERROR, "Unsupported request", NULL, 0, 0, 0);
 }
 
@@ -3656,6 +3809,7 @@ static int pop_request(session *s, sim_request *req) {
         return 0;
     }
     *req = s->reqs[s->req_head];
+    memset(&s->reqs[s->req_head], 0, sizeof s->reqs[0]);
     s->req_head = (s->req_head + 1) % REQ_Q;
     s->req_count--;
     return 1;
@@ -3714,6 +3868,7 @@ static void drive(session *s) {
         sim_request req;
         if (pop_request(s, &req)) {
             start_one(s, &req);
+            memset(&req, 0, sizeof req);
             return;
         }
     }

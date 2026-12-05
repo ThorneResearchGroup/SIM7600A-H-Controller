@@ -291,6 +291,121 @@ sim_status hold_command(int action, char *out, size_t n) {
     return SIM_OK;
 }
 
+static int copy_cmd(const char *cmd, char *out, size_t n) {
+    if (cmd == NULL || out == NULL || n == 0 || strlen(cmd) >= n) {
+        return 0;
+    }
+    sim_copy(out, n, cmd);
+    return 1;
+}
+
+static int facility_ok(const char *facility) {
+    return sim_eq(facility, "AO") || sim_eq(facility, "AI") || sim_eq(facility, "OI");
+}
+
+static int digits_span(const char *text, size_t min_n, size_t max_n) {
+    size_t i;
+    if (text == NULL) {
+        return 0;
+    }
+    for (i = 0; text[i] != '\0'; i++) {
+        if (text[i] < '0' || text[i] > '9') {
+            return 0;
+        }
+        if (i >= max_n) {
+            return 0;
+        }
+    }
+    return i >= min_n && i <= max_n;
+}
+
+sim_status ccfc_command(int reason, int mode, const char *number, char *out, size_t n) {
+    char norm[SIM_NUM_MAX];
+    char cmd[96];
+    int type;
+    if (out == NULL || n == 0) {
+        return SIM_ERR;
+    }
+    if (reason < 0 || reason > 2) {
+        return SIM_DENIED;
+    }
+    if (mode == 0 || mode == 2) {
+        sim_fmt(cmd, sizeof cmd, "AT+CCFC=%d,%d", reason, mode);
+    } else if (mode == 3) {
+        if (number == NULL || at_number(number, norm, sizeof norm) != SIM_OK) {
+            return SIM_DENIED;
+        }
+        type = norm[0] == '+' ? 145 : 129;
+        sim_fmt(cmd, sizeof cmd, "AT+CCFC=%d,3,\"%s\",%d", reason, norm, type);
+    } else {
+        return SIM_DENIED;
+    }
+    if (!copy_cmd(cmd, out, n)) {
+        return SIM_ERR;
+    }
+    return SIM_OK;
+}
+
+sim_status clck_command(const char *facility, int mode, const char *password, char *out, size_t n) {
+    char qfac[16];
+    char qpass[24];
+    char cmd[64];
+    if (out == NULL || n == 0) {
+        return SIM_ERR;
+    }
+    if (!facility_ok(facility) || (mode != 0 && mode != 1 && mode != 2)) {
+        return SIM_DENIED;
+    }
+    if (quoted_copy(facility, qfac, sizeof qfac) != 0) {
+        return SIM_DENIED;
+    }
+    if (mode == 2) {
+        sim_fmt(cmd, sizeof cmd, "AT+CLCK=%s,2", qfac);
+    } else {
+        if (!digits_span(password, 4, 8) || quoted_copy(password, qpass, sizeof qpass) != 0) {
+            return SIM_DENIED;
+        }
+        sim_fmt(cmd, sizeof cmd, "AT+CLCK=%s,%d,%s", qfac, mode, qpass);
+    }
+    if (!copy_cmd(cmd, out, n)) {
+        return SIM_ERR;
+    }
+    return SIM_OK;
+}
+
+sim_status clir_command(int nval, char *out, size_t n) {
+    char cmd[16];
+    if (out == NULL || n == 0) {
+        return SIM_ERR;
+    }
+    if (nval < 0 || nval > 2) {
+        return SIM_DENIED;
+    }
+    sim_fmt(cmd, sizeof cmd, "AT+CLIR=%d", nval);
+    if (!copy_cmd(cmd, out, n)) {
+        return SIM_ERR;
+    }
+    return SIM_OK;
+}
+
+sim_status ccwa_service_command(int on, char *out, size_t n) {
+    const char *cmd;
+    if (out == NULL || n == 0) {
+        return SIM_ERR;
+    }
+    if (on == 1) {
+        cmd = "AT+CCWA=1,1,1";
+    } else if (on == 0) {
+        cmd = "AT+CCWA=1,0,1";
+    } else {
+        return SIM_DENIED;
+    }
+    if (!copy_cmd(cmd, out, n)) {
+        return SIM_ERR;
+    }
+    return SIM_OK;
+}
+
 int call_is_ring(const char *line) {
     if (line == NULL) {
         return 0;
@@ -359,6 +474,94 @@ static int field_int(const char *text, int *out) {
     }
     *out = (int)value;
     return 1;
+}
+
+sim_status ccfc_line(const char *line, int *status, char *number, size_t number_n) {
+    const char *p;
+    char a[16];
+    char b[16];
+    char raw[SIM_NUM_MAX];
+    int st = 0;
+    int cls = 0;
+    if (line == NULL || status == NULL || number == NULL || number_n == 0 || !sim_has(line, "+CCFC:")) {
+        return SIM_ERR;
+    }
+    number[0] = '\0';
+    p = after_colon(line);
+    if (p == NULL || !next_field(&p, a, sizeof a) || !next_field(&p, b, sizeof b)) {
+        return SIM_ERR;
+    }
+    if (!field_int(a, &st) || !field_int(b, &cls)) {
+        return SIM_ERR;
+    }
+    *status = st;
+    if (!next_field(&p, raw, sizeof raw) || raw[0] == '\0') {
+        return SIM_OK;
+    }
+    if (strlen(raw) >= number_n) {
+        return SIM_ERR;
+    }
+    sim_copy(number, number_n, raw);
+    return SIM_OK;
+}
+
+sim_status clck_line(const char *line, int *status) {
+    const char *p;
+    char a[16];
+    int st = 0;
+    if (line == NULL || status == NULL || !sim_has(line, "+CLCK:")) {
+        return SIM_ERR;
+    }
+    p = after_colon(line);
+    if (p == NULL || !next_field(&p, a, sizeof a) || !field_int(a, &st)) {
+        return SIM_ERR;
+    }
+    *status = st;
+    return SIM_OK;
+}
+
+sim_status clir_line(const char *line, int *nval) {
+    const char *p;
+    char a[16];
+    char b[16];
+    int n_out = 0;
+    int m = 0;
+    if (line == NULL || nval == NULL || !sim_has(line, "+CLIR:")) {
+        return SIM_ERR;
+    }
+    p = after_colon(line);
+    if (p == NULL || !next_field(&p, a, sizeof a) || !next_field(&p, b, sizeof b)) {
+        return SIM_ERR;
+    }
+    if (!field_int(a, &n_out) || !field_int(b, &m)) {
+        return SIM_ERR;
+    }
+    *nval = n_out;
+    return SIM_OK;
+}
+
+sim_status ccwa_status_line(const char *line, int *status, int *class_out) {
+    const char *p;
+    char a[16];
+    char b[16];
+    int st = 0;
+    int cls = 0;
+    if (line == NULL || status == NULL || class_out == NULL || !sim_has(line, "+CCWA:")) {
+        return SIM_ERR;
+    }
+    p = after_colon(line);
+    if (p == NULL || *p == '"') {
+        return SIM_ERR;
+    }
+    if (!next_field(&p, a, sizeof a) || !next_field(&p, b, sizeof b)) {
+        return SIM_ERR;
+    }
+    if (!field_int(a, &st) || !field_int(b, &cls)) {
+        return SIM_ERR;
+    }
+    *status = st;
+    *class_out = cls;
+    return SIM_OK;
 }
 
 sim_status call_list_line(const char *line, int *stat, char *number, size_t n) {

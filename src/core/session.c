@@ -121,6 +121,8 @@ struct session {
     int fd;
     int gnss_fd;
     int pcm_fd;
+    uint8_t pcm_mic[320];
+    int pcm_mic_have;
     int pcm_on;
     int gnss_running;
     int pcm_running;
@@ -944,6 +946,7 @@ static void close_pcm_port(session *s) {
         s->io.pcm_close(s->io.ctx);
     }
     s->pcm_on = 0;
+    s->pcm_mic_have = 0;
 }
 
 static void finish_call(session *s, const char *result) {
@@ -4695,6 +4698,8 @@ void session_on_nmea(session *s, const char *sentence) {
 }
 
 int session_on_pcm(session *s, const void *frame, size_t n) {
+    uint8_t mixed[320];
+    const void *play = frame;
     int played = 0;
     if (s == NULL || frame == NULL || n != 320 || s->pcm_fd < 0) {
         return 0;
@@ -4705,9 +4710,15 @@ int session_on_pcm(session *s, const void *frame, size_t n) {
         }
     }
     if (!s->info.call_speaker_muted && s->io.pcm_write != NULL) {
-        int wrote = s->io.pcm_write(s->io.ctx, frame, n);
-        if (wrote > 0) {
-            played = wrote;
+        if (s->pcm_mic_have) {
+            pcm_mix_sidetone(frame, s->pcm_mic, mixed);
+            play = mixed;
+        }
+        {
+            int wrote = s->io.pcm_write(s->io.ctx, play, n);
+            if (wrote > 0) {
+                played = wrote;
+            }
         }
     }
     return played;
@@ -4730,6 +4741,8 @@ int session_pcm_uplink(session *s, int *peak) {
             memset(cap, 0, sizeof cap);
         }
     }
+    memcpy(s->pcm_mic, cap, sizeof s->pcm_mic);
+    s->pcm_mic_have = 1;
     /* A short or empty write is retried; a negative write stops the frame. */
     while (off < sizeof cap) {
         int wrote = s->io.serial_write(s->io.ctx, s->pcm_fd, cap + off, sizeof cap - off);

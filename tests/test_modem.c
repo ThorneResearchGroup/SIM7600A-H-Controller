@@ -153,6 +153,10 @@ static void test_modem_commands(void **state) {
         assert_int_equal(pcm_sample_peak(quiet, 2), 0);
         assert_int_equal(pcm_sample_peak(loud, 2), 32768);
     }
+    assert_int_equal(pcm_uplink_deadline(1000, 1020), 1020);
+    assert_int_equal(pcm_uplink_deadline(1000, 1015), 1015);
+    assert_int_equal(pcm_uplink_deadline(1000, 1002), 1020);
+    assert_int_equal(pcm_uplink_deadline(1000, 1014), 1020);
     printf("pcm idle CLVL\n");
 
     config_init(&cfg);

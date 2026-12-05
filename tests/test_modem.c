@@ -499,9 +499,99 @@ static void test_modem_commands(void **state) {
     }
 }
 
+static void test_pcm_desktop_pace(void **state) {
+    enum { SUPPLIES = 32, UPLINKS = 50, CHUNK = 512, FRAME = 320 };
+    pcm_desktop *desk;
+    pcm_desktop *play;
+    uint8_t stream[SUPPLIES * CHUNK];
+    uint8_t copied[UPLINKS * FRAME];
+    uint8_t frame[FRAME];
+    uint8_t marker[256];
+    uint8_t queued[FRAME];
+    size_t copied_n = 0;
+    size_t tail_at;
+    int supplies = 0;
+    int uplinks = 0;
+    int hits = 0;
+    int misses = 0;
+    int i;
+    int sample;
+    (void)state;
+
+    for (i = 0; i < SUPPLIES * CHUNK; i++) {
+        stream[i] = (uint8_t)((i * 3 + 1) & 0xff);
+    }
+    desk = pcm_desktop_open();
+    assert_non_null(desk);
+    while (supplies < SUPPLIES || uplinks < UPLINKS) {
+        int supply_at = supplies < SUPPLIES ? supplies * 32 : 1000000;
+        int uplink_at = uplinks < UPLINKS ? uplinks * 20 : 1000000;
+        if (supply_at <= uplink_at) {
+            assert_int_equal(pcm_desktop_capture(desk, stream + supplies * CHUNK, CHUNK), 0);
+            supplies++;
+            continue;
+        }
+        {
+            int rc = pcm_desktop_uplink(desk, frame, sizeof frame);
+            if (rc == 0) {
+                misses++;
+            } else {
+                assert_int_equal(rc, FRAME);
+                memcpy(copied + copied_n, frame, FRAME);
+                copied_n += FRAME;
+                hits++;
+            }
+        }
+        uplinks++;
+    }
+    assert_int_equal(supplies, SUPPLIES);
+    assert_int_equal(uplinks, UPLINKS);
+    assert_int_equal(hits + misses, 50);
+    assert_int_equal(misses, 1);
+    assert_int_equal(hits, 49);
+    assert_int_equal(copied_n, 49u * FRAME);
+    assert_memory_equal(copied, stream, copied_n);
+    tail_at = copied_n;
+    for (i = 0; i < 2; i++) {
+        assert_int_equal(pcm_desktop_uplink(desk, frame, sizeof frame), FRAME);
+        assert_memory_equal(frame, stream + tail_at, FRAME);
+        tail_at += FRAME;
+    }
+    assert_int_equal(tail_at, (49u + 2u) * FRAME);
+    assert_int_equal((int)(sizeof stream - tail_at), 64);
+    memset(marker, 0xa5, sizeof marker);
+    assert_int_equal(pcm_desktop_capture(desk, marker, sizeof marker), 0);
+    assert_int_equal(pcm_desktop_uplink(desk, frame, sizeof frame), FRAME);
+    assert_memory_equal(frame, stream + tail_at, 64);
+    assert_memory_equal(frame + 64, marker, 256);
+    assert_int_equal(pcm_desktop_uplink(desk, frame, sizeof frame), 0);
+    pcm_desktop_close(desk);
+
+    play = pcm_desktop_open();
+    assert_non_null(play);
+    for (i = 0; i < 10; i++) {
+        memset(queued, (int)(i + 1), sizeof queued);
+        assert_int_equal(pcm_desktop_play(play, queued, sizeof queued), FRAME);
+    }
+    for (i = 0; i < 8; i++) {
+        memset(frame, 0, sizeof frame);
+        assert_int_equal(pcm_desktop_speaker(play, frame, sizeof frame), FRAME);
+        for (sample = 0; sample < FRAME; sample++) {
+            assert_int_equal(frame[sample], i + 3);
+        }
+    }
+    assert_int_equal(pcm_desktop_speaker(play, frame, sizeof frame), 0);
+    memset(queued, 4, sizeof queued);
+    assert_int_equal(pcm_desktop_play(play, queued, sizeof queued), FRAME);
+    pcm_desktop_close(play);
+    pcm_desktop_close(NULL);
+    printf("pcm desktop pace\n");
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_modem_commands),
+        cmocka_unit_test(test_pcm_desktop_pace),
     };
     int rc = cmocka_run_group_tests(tests, NULL, NULL);
     printf("airplane lte\n");

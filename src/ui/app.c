@@ -96,6 +96,7 @@ struct Ui {
     int model_ready;
     unsigned model_rev;
     int shown_call_state;
+    int shown_call_held;
     int call_timing;
     gint64 call_mark;
     int number_mode;
@@ -165,6 +166,12 @@ struct Ui {
     GtkWidget *call_voicemail;
     GtkWidget *call_decline;
     GtkWidget *call_hangup;
+    GtkWidget *call_mute;
+    GtkWidget *call_speaker;
+    GtkWidget *call_hold;
+    GtkWidget *call_join;
+    GtkWidget *call_answer_waiting;
+    GtkWidget *call_decline_waiting;
 
     GtkWidget *calls_window;
     GtkWidget *calls_list;
@@ -276,6 +283,12 @@ static void on_answer(GtkButton *button, gpointer user);
 static void on_voicemail(GtkButton *button, gpointer user);
 static void on_decline(GtkButton *button, gpointer user);
 static void on_hangup(GtkButton *button, gpointer user);
+static void on_mute(GtkButton *button, gpointer user);
+static void on_speaker(GtkButton *button, gpointer user);
+static void on_hold(GtkButton *button, gpointer user);
+static void on_join(GtkButton *button, gpointer user);
+static void on_answer_waiting(GtkButton *button, gpointer user);
+static void on_decline_waiting(GtkButton *button, gpointer user);
 static void on_dtmf_key(GtkButton *button, gpointer user);
 static gboolean on_call_key(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state,
                             gpointer user);
@@ -855,6 +868,12 @@ static void send_simple(Ui *ui, int kind) {
     push_req(ui, &req);
 }
 
+static void send_n1(Ui *ui, int kind, int n1) {
+    sim_request req = req_kind(kind);
+    req.n1 = n1;
+    push_req(ui, &req);
+}
+
 static void on_retry(GtkButton *button, gpointer user) {
     (void)button;
     send_simple(user, REQ_RETRY);
@@ -1311,7 +1330,8 @@ static void note_tone(Ui *ui, char key) {
 
 static void send_dtmf(Ui *ui, const char *tone) {
     sim_request req;
-    if (ui == NULL || ui->shown_call_state != 2 || tone == NULL || tone[0] == '\0' || tone[1] != '\0') {
+    if (ui == NULL || ui->shown_call_state != 2 || ui->shown_call_held || tone == NULL || tone[0] == '\0' ||
+        tone[1] != '\0') {
         return;
     }
     req = req_kind(REQ_DTMF);
@@ -1333,7 +1353,7 @@ static gboolean on_call_key(GtkEventControllerKey *controller, guint keyval, gui
     (void)controller;
     (void)keycode;
     (void)state;
-    if (ui->shown_call_state != 2 || !tone_from_key(keyval, &key)) {
+    if (ui->shown_call_state != 2 || ui->shown_call_held || !tone_from_key(keyval, &key)) {
         return FALSE;
     }
     text[0] = key;
@@ -1356,7 +1376,7 @@ static void present_call(Ui *ui) {
     ui->call_window = gtk_window_new();
     gtk_window_set_title(GTK_WINDOW(ui->call_window), "Call");
     gtk_window_set_transient_for(GTK_WINDOW(ui->call_window), GTK_WINDOW(ui->main_window));
-    gtk_window_set_default_size(GTK_WINDOW(ui->call_window), 320, 440);
+    gtk_window_set_default_size(GTK_WINDOW(ui->call_window), 320, 640);
     box = vbox_new();
     ui->call_label = gtk_label_new("No call");
     gtk_label_set_wrap(GTK_LABEL(ui->call_label), TRUE);
@@ -1379,14 +1399,38 @@ static void present_call(Ui *ui) {
     ui->call_voicemail = gtk_button_new_with_label("Voicemail");
     ui->call_decline = gtk_button_new_with_label("Decline");
     ui->call_hangup = gtk_button_new_with_label("Hang up");
+    ui->call_mute = gtk_button_new_with_label("Mute");
+    ui->call_speaker = gtk_button_new_with_label("Speaker");
+    ui->call_hold = gtk_button_new_with_label("Hold");
+    ui->call_join = gtk_button_new_with_label("Join");
+    ui->call_answer_waiting = gtk_button_new_with_label("Answer waiting");
+    ui->call_decline_waiting = gtk_button_new_with_label("Decline waiting");
     gtk_widget_set_visible(ui->call_voicemail, FALSE);
+    gtk_widget_set_visible(ui->call_mute, FALSE);
+    gtk_widget_set_visible(ui->call_speaker, FALSE);
+    gtk_widget_set_visible(ui->call_hold, FALSE);
+    gtk_widget_set_visible(ui->call_join, FALSE);
+    gtk_widget_set_visible(ui->call_answer_waiting, FALSE);
+    gtk_widget_set_visible(ui->call_decline_waiting, FALSE);
     g_signal_connect(ui->call_answer, "clicked", G_CALLBACK(on_answer), ui);
     g_signal_connect(ui->call_voicemail, "clicked", G_CALLBACK(on_voicemail), ui);
     g_signal_connect(ui->call_decline, "clicked", G_CALLBACK(on_decline), ui);
     g_signal_connect(ui->call_hangup, "clicked", G_CALLBACK(on_hangup), ui);
+    g_signal_connect(ui->call_mute, "clicked", G_CALLBACK(on_mute), ui);
+    g_signal_connect(ui->call_speaker, "clicked", G_CALLBACK(on_speaker), ui);
+    g_signal_connect(ui->call_hold, "clicked", G_CALLBACK(on_hold), ui);
+    g_signal_connect(ui->call_join, "clicked", G_CALLBACK(on_join), ui);
+    g_signal_connect(ui->call_answer_waiting, "clicked", G_CALLBACK(on_answer_waiting), ui);
+    g_signal_connect(ui->call_decline_waiting, "clicked", G_CALLBACK(on_decline_waiting), ui);
     gtk_box_append(GTK_BOX(box), ui->call_label);
     gtk_box_append(GTK_BOX(box), ui->call_pad);
     gtk_box_append(GTK_BOX(box), ui->call_tones_label);
+    gtk_box_append(GTK_BOX(box), ui->call_mute);
+    gtk_box_append(GTK_BOX(box), ui->call_speaker);
+    gtk_box_append(GTK_BOX(box), ui->call_hold);
+    gtk_box_append(GTK_BOX(box), ui->call_join);
+    gtk_box_append(GTK_BOX(box), ui->call_answer_waiting);
+    gtk_box_append(GTK_BOX(box), ui->call_decline_waiting);
     gtk_box_append(GTK_BOX(box), ui->call_answer);
     gtk_box_append(GTK_BOX(box), ui->call_voicemail);
     gtk_box_append(GTK_BOX(box), ui->call_decline);
@@ -1424,8 +1468,54 @@ static void on_hangup(GtkButton *button, gpointer user) {
     send_simple(user, REQ_HANGUP);
 }
 
-static void sync_call_pad(Ui *ui, int state) {
+static int call_flag(Ui *ui, int which) {
+    int value = 0;
+    g_mutex_lock(&ui->model_mu);
+    if (which == 0) {
+        value = ui->info.call_muted;
+    } else if (which == 1) {
+        value = ui->info.call_speaker_muted;
+    } else {
+        value = ui->info.call_held;
+    }
+    g_mutex_unlock(&ui->model_mu);
+    return value;
+}
+
+static void on_mute(GtkButton *button, gpointer user) {
+    (void)button;
+    send_n1(user, REQ_MUTE, call_flag(user, 0) ? 0 : 1);
+}
+
+static void on_speaker(GtkButton *button, gpointer user) {
+    (void)button;
+    send_n1(user, REQ_SPEAKER_MUTE, call_flag(user, 1) ? 0 : 1);
+}
+
+static void on_hold(GtkButton *button, gpointer user) {
+    (void)button;
+    send_n1(user, REQ_HOLD, 2);
+}
+
+static void on_join(GtkButton *button, gpointer user) {
+    (void)button;
+    send_n1(user, REQ_HOLD, 3);
+}
+
+static void on_answer_waiting(GtkButton *button, gpointer user) {
+    (void)button;
+    send_n1(user, REQ_HOLD, 2);
+}
+
+static void on_decline_waiting(GtkButton *button, gpointer user) {
+    (void)button;
+    send_n1(user, REQ_HOLD, 0);
+}
+
+static void sync_call_pad(Ui *ui, const session_info *info) {
+    int state = info->call_state;
     int show = state == 2 || state == 3;
+    int live = state == 2 && !info->call_held;
     int i;
     if (ui->call_pad != NULL) {
         gtk_widget_set_visible(ui->call_pad, show);
@@ -1436,7 +1526,7 @@ static void sync_call_pad(Ui *ui, int state) {
     }
     for (i = 0; i < 12; i++) {
         if (ui->call_keys[i] != NULL) {
-            gtk_widget_set_sensitive(ui->call_keys[i], state == 2);
+            gtk_widget_set_sensitive(ui->call_keys[i], live);
         }
     }
 }
@@ -1454,6 +1544,7 @@ static void sync_call(Ui *ui, const session_info *info) {
         present_call(ui);
     }
     ui->shown_call_state = info->call_state;
+    ui->shown_call_held = info->call_state == 2 && info->call_held;
     if (info->call_state == 0) {
         ui->call_timing = 0;
         ui->call_tones[0] = '\0';
@@ -1479,7 +1570,11 @@ static void sync_call(Ui *ui, const session_info *info) {
         if (secs < 0) {
             secs = 0;
         }
-        sim_fmt(line, sizeof line, "In call with %s\n%lld s", peer, (long long)secs);
+        if (info->call_waiting[0] != '\0') {
+            sim_fmt(line, sizeof line, "In call with %s\nWaiting %s\n%lld s", peer, info->call_waiting, (long long)secs);
+        } else {
+            sim_fmt(line, sizeof line, "In call with %s\n%lld s", peer, (long long)secs);
+        }
     } else {
         sim_fmt(line, sizeof line, "Calling %s", peer);
     }
@@ -1490,7 +1585,28 @@ static void sync_call(Ui *ui, const session_info *info) {
     }
     gtk_widget_set_sensitive(ui->call_decline, info->call_state == 1);
     gtk_widget_set_sensitive(ui->call_hangup, info->call_state == 2 || info->call_state == 3);
-    sync_call_pad(ui, info->call_state);
+    if (ui->call_mute != NULL) {
+        gtk_button_set_label(GTK_BUTTON(ui->call_mute), info->call_muted ? "Unmute" : "Mute");
+        gtk_widget_set_visible(ui->call_mute, info->call_state == 2);
+    }
+    if (ui->call_speaker != NULL) {
+        gtk_button_set_label(GTK_BUTTON(ui->call_speaker), info->call_speaker_muted ? "Speaker on" : "Speaker");
+        gtk_widget_set_visible(ui->call_speaker, info->call_state == 2);
+    }
+    if (ui->call_hold != NULL) {
+        gtk_button_set_label(GTK_BUTTON(ui->call_hold), info->call_held ? "Resume" : "Hold");
+        gtk_widget_set_visible(ui->call_hold, info->call_state == 2);
+    }
+    if (ui->call_join != NULL) {
+        gtk_widget_set_visible(ui->call_join, info->call_state == 2 && info->call_held);
+    }
+    if (ui->call_answer_waiting != NULL) {
+        gtk_widget_set_visible(ui->call_answer_waiting, info->call_state == 2 && info->call_waiting[0] != '\0');
+    }
+    if (ui->call_decline_waiting != NULL) {
+        gtk_widget_set_visible(ui->call_decline_waiting, info->call_state == 2 && info->call_waiting[0] != '\0');
+    }
+    sync_call_pad(ui, info);
 }
 
 static void show_pin(Ui *ui, int attempts) {

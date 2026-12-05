@@ -194,6 +194,14 @@ static void test_cli_send(void **state) {
     CHECK(CLI_HANGUP, REQ_HANGUP, "", "", "", "", 0, 0, "hangup");
     CHECK(CLI_DTMF, REQ_DTMF, "5", "", "", "", 0, 0, "dtmf", "5");
     CHECK(CLI_DECLINE, REQ_DECLINE, "", "", "", "", 0, 0, "decline");
+    CHECK(CLI_MUTE, REQ_MUTE, "", "", "", "", 1, 0, "mute", "on");
+    CHECK(CLI_MUTE, REQ_MUTE, "", "", "", "", 0, 0, "mute", "off");
+    CHECK(CLI_SPEAKER, REQ_SPEAKER_MUTE, "", "", "", "", 1, 0, "speaker", "off");
+    CHECK(CLI_SPEAKER, REQ_SPEAKER_MUTE, "", "", "", "", 0, 0, "speaker", "on");
+    CHECK(CLI_HOLD, REQ_HOLD, "", "", "", "", 2, 0, "hold");
+    CHECK(CLI_JOIN, REQ_HOLD, "", "", "", "", 3, 0, "join");
+    CHECK(CLI_REJECT_WAITING, REQ_HOLD, "", "", "", "", 0, 0, "reject-waiting");
+    CHECK(CLI_TRANSFER, REQ_HOLD, "", "", "", "", 4, 0, "transfer");
     CHECK(CLI_PIN, REQ_PIN, "1234", "", "", "", 0, 0, "pin", "1234");
     CHECK(CLI_PUK, REQ_PUK, "12345678", "4321", "", "", 0, 0, "puk", "12345678", "4321");
     CHECK(CLI_IMPORT_PB, REQ_IMPORT_PB, "", "", "", "", 0, 0, "phonebook-import");

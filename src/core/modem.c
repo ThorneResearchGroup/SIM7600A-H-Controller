@@ -251,6 +251,46 @@ sim_status dtmf_command(const char *tone, char *out, size_t n) {
     return SIM_OK;
 }
 
+static sim_status on_off_command(int on, const char *prefix, char *out, size_t n) {
+    char cmd[32];
+    if (on != 0 && on != 1) {
+        return SIM_DENIED;
+    }
+    if (prefix == NULL || out == NULL) {
+        return SIM_ERR;
+    }
+    sim_fmt(cmd, sizeof cmd, "%s=%d", prefix, on);
+    if (strlen(cmd) >= n) {
+        return SIM_ERR;
+    }
+    sim_copy(out, n, cmd);
+    return SIM_OK;
+}
+
+sim_status mute_command(int on, char *out, size_t n) {
+    return on_off_command(on, "AT+CMUT", out, n);
+}
+
+sim_status speaker_mute_command(int on, char *out, size_t n) {
+    return on_off_command(on, "AT+VMUTE", out, n);
+}
+
+sim_status hold_command(int action, char *out, size_t n) {
+    char cmd[16];
+    if (action < 0 || action > 4) {
+        return SIM_DENIED;
+    }
+    if (out == NULL) {
+        return SIM_ERR;
+    }
+    sim_fmt(cmd, sizeof cmd, "AT+CHLD=%d", action);
+    if (strlen(cmd) >= n) {
+        return SIM_ERR;
+    }
+    sim_copy(out, n, cmd);
+    return SIM_OK;
+}
+
 int call_is_ring(const char *line) {
     if (line == NULL) {
         return 0;
@@ -288,6 +328,96 @@ sim_status call_clip(const char *line, char *number, size_t n) {
         return SIM_ERR;
     }
     return number_normalize(field, number, n);
+}
+
+static sim_status quoted_number_line(const char *line, const char *mark, char *number, size_t n) {
+    const char *p;
+    char field[SIM_NUM_MAX];
+    if (!sim_has(line, mark)) {
+        return SIM_ERR;
+    }
+    p = after_colon(line);
+    if (p == NULL || !next_field(&p, field, sizeof field)) {
+        return SIM_ERR;
+    }
+    return number_normalize(field, number, n);
+}
+
+sim_status call_waiting_line(const char *line, char *number, size_t n) {
+    return quoted_number_line(line, "+CCWA:", number, n);
+}
+
+static int field_int(const char *text, int *out) {
+    char *end = NULL;
+    long value;
+    if (text == NULL || text[0] == '\0' || out == NULL) {
+        return 0;
+    }
+    value = strtol(text, &end, 10);
+    if (end == text || *end != '\0') {
+        return 0;
+    }
+    *out = (int)value;
+    return 1;
+}
+
+sim_status call_list_line(const char *line, int *stat, char *number, size_t n) {
+    const char *p;
+    char id[16];
+    char dir[16];
+    char state[16];
+    char mode[16];
+    char mpty[16];
+    char raw[SIM_NUM_MAX];
+    int value = 0;
+    if (stat == NULL || !sim_has(line, "+CLCC:")) {
+        return SIM_ERR;
+    }
+    p = after_colon(line);
+    if (p == NULL) {
+        return SIM_ERR;
+    }
+    if (!next_field(&p, id, sizeof id) || !next_field(&p, dir, sizeof dir) || !next_field(&p, state, sizeof state) ||
+        !next_field(&p, mode, sizeof mode) || !next_field(&p, mpty, sizeof mpty)) {
+        return SIM_ERR;
+    }
+    if (!field_int(id, &value) || !field_int(dir, &value) || !field_int(state, stat) || !field_int(mode, &value) ||
+        !field_int(mpty, &value)) {
+        return SIM_ERR;
+    }
+    if (number != NULL && n > 0) {
+        number[0] = '\0';
+    }
+    if (!next_field(&p, raw, sizeof raw)) {
+        return SIM_OK;
+    }
+    if (number == NULL || n == 0) {
+        return SIM_OK;
+    }
+    return number_normalize(raw, number, n);
+}
+
+sim_status call_error_line(const char *line, char *text, size_t n) {
+    const char *p;
+    size_t len;
+    if (text == NULL || n == 0 || !sim_has(line, "+CEER:")) {
+        return SIM_ERR;
+    }
+    p = after_colon(line);
+    if (p == NULL) {
+        return SIM_ERR;
+    }
+    len = strlen(p);
+    if (len >= 2 && p[0] == '"' && p[len - 1] == '"') {
+        p++;
+        len -= 2;
+    }
+    if (len >= n) {
+        len = n - 1;
+    }
+    memcpy(text, p, len);
+    text[len] = '\0';
+    return SIM_OK;
 }
 
 int call_result(const char *line, char *result, size_t n) {

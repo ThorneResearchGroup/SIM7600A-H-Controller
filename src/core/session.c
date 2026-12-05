@@ -76,7 +76,8 @@ enum {
     TAG_PROMPT,
     TAG_HTTPREAD,
     TAG_FSMEM,
-    TAG_DATAQ
+    TAG_DATAQ,
+    TAG_CEER
 };
 
 typedef struct {
@@ -161,6 +162,11 @@ struct session {
     char focus_peer[SIM_NUM_MAX];
     int call_focused;
     int call_ok_active;
+    int call_refresh;
+    int ceer_arm;
+    int clcc_saw_held;
+    int clcc_saw_wait;
+    char clcc_wait_num[SIM_NUM_MAX];
     char call_result_pending[16];
     int usb_arm;
     int usb_reg;
@@ -457,6 +463,7 @@ static void go_ready(session *s) {
     s->payload_len = 0;
     s->payload_sent = 0;
     s->call_ok_active = 0;
+    s->call_refresh = 0;
     s->voice_reg_out = 0;
 }
 
@@ -875,6 +882,8 @@ static void close_pcm_port(session *s) {
 
 static void finish_call(session *s, const char *result) {
     char when[40];
+    char why[16];
+    sim_copy(why, sizeof why, result != NULL && result[0] != '\0' ? result : "ended");
     if (s->info.call_id <= 0 && s->db != NULL) {
         int64_t id = 0;
         iso_now(s, when, sizeof when);
@@ -885,7 +894,7 @@ static void finish_call(session *s, const char *result) {
     }
     iso_now(s, when, sizeof when);
     if (s->db != NULL && s->info.call_id > 0) {
-        store_finish_call(s->db, s->info.call_id, result, when);
+        store_finish_call(s->db, s->info.call_id, why, when);
     }
     close_pcm_port(s);
     commit_voicemail(s);
@@ -895,8 +904,18 @@ static void finish_call(session *s, const char *result) {
     s->info.call_state = 0;
     s->info.call_answered = 0;
     s->info.call_id = 0;
+    s->info.call_muted = 0;
+    s->info.call_speaker_muted = 0;
+    s->info.call_held = 0;
+    s->info.call_waiting[0] = '\0';
     s->call_notified = 0;
-    emit(s, EV_CALL, s->info.call_peer, result, 0, 0, 0);
+    s->ceer_arm = 0;
+    s->call_refresh = 0;
+    s->clcc_saw_held = 0;
+    s->clcc_saw_wait = 0;
+    s->clcc_wait_num[0] = '\0';
+    s->call_result_pending[0] = '\0';
+    emit(s, EV_CALL, s->info.call_peer, why, 0, 0, 0);
     emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
 }
 
@@ -1336,6 +1355,34 @@ static void on_clip(session *s, const char *line) {
     }
 }
 
+static void begin_ceer(session *s, const char *stored) {
+    const char *why = stored != NULL && stored[0] != '\0' ? stored : "ended";
+    sim_copy(s->call_result_pending, sizeof s->call_result_pending, why);
+    s->call_ok_active = 0;
+    if (s->ceer_arm || !s->info.connected || s->fd < 0) {
+        finish_call(s, why);
+        if (s->phase == PH_WAIT) {
+            go_ready(s);
+        }
+        return;
+    }
+    commands_reset(s);
+    if (script_add(s, "AT+CEER", TAG_CEER, 5000) != 0) {
+        finish_call(s, why);
+        go_ready(s);
+        return;
+    }
+    s->ceer_arm = 1;
+    s->act = ACT_CALL;
+    s->script_i = 0;
+    if (send_step(s) != SIM_OK && s->info.call_state != 0) {
+        finish_call(s, why);
+        if (s->phase == PH_WAIT) {
+            go_ready(s);
+        }
+    }
+}
+
 static void apply_unsolicited_call(session *s, const char *result) {
     const char *stored = result;
     if (sim_eq(result, "ended") && (s->info.call_answered || s->info.call_state == 2)) {
@@ -1343,10 +1390,7 @@ static void apply_unsolicited_call(session *s, const char *result) {
     } else if (sim_eq(result, "ended") && s->info.call_state == 1 && !s->info.call_answered) {
         stored = "missed";
     }
-    finish_call(s, stored);
-    if (s->phase == PH_WAIT) {
-        go_ready(s);
-    }
+    begin_ceer(s, stored);
 }
 
 static void keep_name(session *s, const char *number, const char *modem_name, char *out, size_t n) {
@@ -1537,9 +1581,78 @@ static int take_voice(session *s, const char *line) {
     return 1;
 }
 
+static void on_ccwa(session *s, const char *line) {
+    char number[SIM_NUM_MAX];
+    char who[SIM_NAME_MAX];
+    if (s->info.call_state != 2) {
+        return;
+    }
+    if (call_waiting_line(line, number, sizeof number) != SIM_OK) {
+        return;
+    }
+    sim_copy(s->info.call_waiting, sizeof s->info.call_waiting, number);
+    emit(s, EV_CALL, s->info.call_peer, NULL, 0, 2, s->info.call_id);
+    contact_label(s, number, who, sizeof who);
+    emit(s, EV_NOTIFY, who, number, 0, 0, 0);
+}
+
+static void on_clcc(session *s, const char *line) {
+    int stat = -1;
+    char number[SIM_NUM_MAX];
+    number[0] = '\0';
+    if (call_list_line(line, &stat, number, sizeof number) != SIM_OK) {
+        return;
+    }
+    if (stat == 0) {
+        if (number[0] != '\0') {
+            sim_copy(s->info.call_peer, sizeof s->info.call_peer, number);
+        }
+        return;
+    }
+    if (stat == 1) {
+        s->clcc_saw_held = 1;
+        s->info.call_held = 1;
+        return;
+    }
+    if (stat == 5) {
+        s->clcc_saw_wait = 1;
+        if (number[0] != '\0') {
+            sim_copy(s->clcc_wait_num, sizeof s->clcc_wait_num, number);
+            sim_copy(s->info.call_waiting, sizeof s->info.call_waiting, number);
+        }
+    }
+}
+
+static void on_ceer_line(session *s, const char *line) {
+    char text[160];
+    if (call_error_line(line, text, sizeof text) != SIM_OK || text[0] == '\0') {
+        return;
+    }
+    emit(s, EV_ERROR, text, NULL, 0, 0, 0);
+}
+
+static int take_call_line(session *s, const char *line) {
+    if (sim_has(line, "+CCWA:")) {
+        on_ccwa(s, line);
+        return 1;
+    }
+    if (sim_has(line, "+CLCC:")) {
+        on_clcc(s, line);
+        return 1;
+    }
+    if (sim_has(line, "+CEER:")) {
+        on_ceer_line(s, line);
+        return 1;
+    }
+    return 0;
+}
+
 static void on_line(session *s, const char *line) {
     int tag;
     if (take_voice(s, line)) {
+        return;
+    }
+    if (take_call_line(s, line)) {
         return;
     }
     if (s->expect_pdu) {
@@ -1677,6 +1790,9 @@ static void on_line(session *s, const char *line) {
 static void on_urc(session *s, const char *line) {
     char result[16];
     if (take_voice(s, line)) {
+        return;
+    }
+    if (take_call_line(s, line)) {
         return;
     }
     if (s->expect_pdu) {
@@ -1898,6 +2014,33 @@ static void note_pcm_reg_ok(session *s) {
     start_call_pcm(s);
 }
 
+static void note_call_ok(session *s) {
+    const char *cmd;
+    if (s->script_i < 0 || s->script_i >= s->script_n) {
+        return;
+    }
+    cmd = s->script[s->script_i].cmd;
+    if (strncmp(cmd, "AT+CMUT=", 8) == 0 && (cmd[8] == '0' || cmd[8] == '1') && cmd[9] == '\0') {
+        s->info.call_muted = cmd[8] == '1';
+        s->call_refresh = 1;
+        return;
+    }
+    if (strncmp(cmd, "AT+VMUTE=", 9) == 0 && (cmd[9] == '0' || cmd[9] == '1') && cmd[10] == '\0') {
+        s->info.call_speaker_muted = cmd[9] == '1';
+        s->call_refresh = 1;
+        return;
+    }
+    if (sim_eq(cmd, "AT+CLCC")) {
+        s->info.call_held = s->clcc_saw_held ? 1 : 0;
+        if (!s->clcc_saw_wait) {
+            s->info.call_waiting[0] = '\0';
+        } else if (s->clcc_wait_num[0] != '\0') {
+            sim_copy(s->info.call_waiting, sizeof s->info.call_waiting, s->clcc_wait_num);
+        }
+        s->call_refresh = 1;
+    }
+}
+
 static void on_ok(session *s) {
     int tag = current_tag(s);
     if (tag == TAG_PROBE) {
@@ -1989,6 +2132,7 @@ static void on_ok(session *s) {
         return;
     }
     note_pcm_reg_ok(s);
+    note_call_ok(s);
     advance(s);
 }
 
@@ -2012,6 +2156,11 @@ static void on_error(session *s, const at_event *ev) {
     }
     if (call_result(ev->text, result, sizeof result)) {
         apply_unsolicited_call(s, result);
+        return;
+    }
+    if (tag == TAG_CEER) {
+        finish_call(s, s->call_result_pending[0] != '\0' ? s->call_result_pending : "ended");
+        go_ready(s);
         return;
     }
     if (tag == TAG_PROBE) {
@@ -2342,6 +2491,8 @@ static void script_finished(session *s) {
             call_active(s);
         } else if (s->call_result_pending[0] != '\0') {
             finish_call(s, s->call_result_pending);
+        } else if (s->call_refresh) {
+            emit(s, EV_CALL, s->info.call_peer, NULL, 0, s->info.call_state, s->info.call_id);
         } else {
             emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
         }
@@ -2563,6 +2714,7 @@ static void build_init(session *s) {
     script_add(s, "AT+CMGF=0", TAG_NONE, 5000);
     script_add(s, session_sms_cnmi(), TAG_NONE, 5000);
     script_add(s, "AT+CLIP=1", TAG_NONE, 5000);
+    script_add(s, "AT+CCWA=1", TAG_NONE, 5000);
     script_add(s, "AT+CRC=1", TAG_NONE, 5000);
     script_add(s, "AT+CPIN?", TAG_CPIN, 5000);
     note[0] = '\0';
@@ -2912,6 +3064,10 @@ static void start_one(session *s, const sim_request *req) {
             emit(s, EV_ERROR, "The call is not up yet", NULL, 0, 0, 0);
             return;
         }
+        if (s->info.call_held) {
+            emit(s, EV_ERROR, "The call is on hold", NULL, 0, 0, 0);
+            return;
+        }
         if (dtmf_command(req->text, cmd, sizeof cmd) != SIM_OK) {
             emit(s, EV_ERROR, "That key is not a tone", NULL, 0, 0, 0);
             return;
@@ -2920,6 +3076,37 @@ static void start_one(session *s, const sim_request *req) {
         s->call_result_pending[0] = '\0';
         commands_reset(s);
         script_add(s, cmd, TAG_NONE, 15000);
+        begin_filled(s, ACT_CALL);
+        return;
+    }
+    if (req->kind == REQ_MUTE || req->kind == REQ_SPEAKER_MUTE || req->kind == REQ_HOLD) {
+        sim_status built;
+        if (s->info.call_state != 2) {
+            emit(s, EV_ERROR, "The call is not up yet", NULL, 0, 0, 0);
+            return;
+        }
+        if (req->kind == REQ_MUTE) {
+            built = mute_command(req->n1, cmd, sizeof cmd);
+        } else if (req->kind == REQ_SPEAKER_MUTE) {
+            built = speaker_mute_command(req->n1, cmd, sizeof cmd);
+        } else {
+            built = hold_command(req->n1, cmd, sizeof cmd);
+        }
+        if (built != SIM_OK) {
+            emit(s, EV_ERROR, "That value is not valid", NULL, 0, 0, 0);
+            return;
+        }
+        s->call_ok_active = 0;
+        s->call_result_pending[0] = '\0';
+        s->call_refresh = 0;
+        s->clcc_saw_held = 0;
+        s->clcc_saw_wait = 0;
+        s->clcc_wait_num[0] = '\0';
+        commands_reset(s);
+        script_add(s, cmd, TAG_NONE, 15000);
+        if (req->kind == REQ_HOLD) {
+            script_add(s, "AT+CLCC", TAG_NONE, 15000);
+        }
         begin_filled(s, ACT_CALL);
         return;
     }
@@ -3705,10 +3892,18 @@ void session_on_pcm(session *s, const void *frame, size_t n) {
             s->vm_bytes += n;
         }
     }
-    if (s->io.pcm_write != NULL) {
+    if (!s->info.call_speaker_muted && s->io.pcm_write != NULL) {
         s->io.pcm_write(s->io.ctx, frame, n);
     }
-    if (s->io.pcm_read == NULL || s->io.serial_write == NULL) {
+    if (s->io.serial_write == NULL) {
+        return;
+    }
+    if (s->info.call_muted) {
+        memset(cap, 0, sizeof cap);
+        s->io.serial_write(s->io.ctx, s->pcm_fd, cap, sizeof cap);
+        return;
+    }
+    if (s->io.pcm_read == NULL) {
         return;
     }
     got = s->io.pcm_read(s->io.ctx, cap, sizeof cap);

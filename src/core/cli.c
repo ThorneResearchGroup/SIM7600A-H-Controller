@@ -83,6 +83,7 @@ static int command_id(const char *name) {
         {"dial", CLI_DIAL},
         {"answer", CLI_ANSWER},
         {"hangup", CLI_HANGUP},
+        {"dtmf", CLI_DTMF},
         {"decline", CLI_DECLINE},
         {"pin", CLI_PIN},
         {"puk", CLI_PUK},
@@ -288,6 +289,7 @@ static int parse_rest(int id, int argc, char **argv, int at, cli_opts *out) {
     case CLI_DELETE_MESSAGES:
     case CLI_SEEN:
     case CLI_DIAL:
+    case CLI_DTMF:
     case CLI_DELETE_PB:
         return one_text(argc, argv, at, out, "missing number");
     case CLI_SAVE_CONTACT:
@@ -607,6 +609,10 @@ sim_status cli_request(const cli_opts *opt, sim_request *req) {
         return SIM_OK;
     case CLI_HANGUP:
         req->kind = REQ_HANGUP;
+        return SIM_OK;
+    case CLI_DTMF:
+        req->kind = REQ_DTMF;
+        fill_text(req, opt);
         return SIM_OK;
     case CLI_DECLINE:
         req->kind = REQ_DECLINE;

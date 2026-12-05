@@ -191,6 +191,7 @@ static void test_cli_send(void **state) {
     CHECK(CLI_DIAL, REQ_DIAL, "4164537757", "", "", "", 0, 0, "dial", "4164537757");
     CHECK(CLI_ANSWER, REQ_ANSWER, "", "", "", "", 0, 0, "answer");
     CHECK(CLI_HANGUP, REQ_HANGUP, "", "", "", "", 0, 0, "hangup");
+    CHECK(CLI_DTMF, REQ_DTMF, "5", "", "", "", 0, 0, "dtmf", "5");
     CHECK(CLI_DECLINE, REQ_DECLINE, "", "", "", "", 0, 0, "decline");
     CHECK(CLI_PIN, REQ_PIN, "1234", "", "", "", 0, 0, "pin", "1234");
     CHECK(CLI_PUK, REQ_PUK, "12345678", "4321", "", "", 0, 0, "puk", "12345678", "4321");

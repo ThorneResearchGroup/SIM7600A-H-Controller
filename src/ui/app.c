@@ -153,6 +153,10 @@ struct Ui {
     GtkWidget *puk_attempts;
     GtkWidget *call_window;
     GtkWidget *call_label;
+    GtkWidget *call_pad;
+    GtkWidget *call_keys[12];
+    GtkWidget *call_tones_label;
+    char call_tones[33];
     GtkWidget *call_answer;
     GtkWidget *call_decline;
     GtkWidget *call_hangup;
@@ -264,6 +268,9 @@ static void confirm_req(Ui *ui, GtkWindow *parent, const char *text, const sim_r
 static void on_answer(GtkButton *button, gpointer user);
 static void on_decline(GtkButton *button, gpointer user);
 static void on_hangup(GtkButton *button, gpointer user);
+static void on_dtmf_key(GtkButton *button, gpointer user);
+static gboolean on_call_key(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state,
+                            gpointer user);
 static void submit_pin(Ui *ui);
 static void on_pin_ok(GtkButton *button, gpointer user);
 static void on_pin_cancel(GtkButton *button, gpointer user);
@@ -1165,6 +1172,21 @@ static void on_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user)
     }
 }
 
+static void scroll_log_bottom(GtkWidget *view) {
+    GtkTextBuffer *buf;
+    GtkTextIter end;
+    buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
+    gtk_text_buffer_get_end_iter(buf, &end);
+    gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(view), &end, 0.0, TRUE, 0.0, 1.0);
+}
+
+static gboolean scroll_log_idle(gpointer data) {
+    GtkWidget *view = data;
+    scroll_log_bottom(view);
+    g_object_unref(view);
+    return G_SOURCE_REMOVE;
+}
+
 static void fill_log(GtkWidget *view, const UiChat *chat) {
     GString *text = g_string_new("");
     int i;
@@ -1179,11 +1201,83 @@ static void fill_log(GtkWidget *view, const UiChat *chat) {
     }
     set_view_text(view, text->str);
     g_string_free(text, TRUE);
+    scroll_log_bottom(view);
+    if (g_idle_add(scroll_log_idle, g_object_ref(view)) == 0) {
+        g_object_unref(view);
+    }
+}
+
+static int tone_from_key(guint keyval, char *out) {
+    if (keyval >= GDK_KEY_0 && keyval <= GDK_KEY_9) {
+        *out = (char)('0' + (int)(keyval - GDK_KEY_0));
+        return 1;
+    }
+    if (keyval >= GDK_KEY_KP_0 && keyval <= GDK_KEY_KP_9) {
+        *out = (char)('0' + (int)(keyval - GDK_KEY_KP_0));
+        return 1;
+    }
+    if (keyval == GDK_KEY_asterisk || keyval == GDK_KEY_KP_Multiply) {
+        *out = '*';
+        return 1;
+    }
+    if (keyval == GDK_KEY_numbersign) {
+        *out = '#';
+        return 1;
+    }
+    return 0;
+}
+
+static void note_tone(Ui *ui, char key) {
+    size_t n = strlen(ui->call_tones);
+    if (n >= 32) {
+        return;
+    }
+    ui->call_tones[n] = key;
+    ui->call_tones[n + 1] = '\0';
+    if (ui->call_tones_label != NULL) {
+        gtk_label_set_text(GTK_LABEL(ui->call_tones_label), ui->call_tones);
+    }
+}
+
+static void send_dtmf(Ui *ui, const char *tone) {
+    sim_request req;
+    if (ui == NULL || ui->shown_call_state != 2 || tone == NULL || tone[0] == '\0' || tone[1] != '\0') {
+        return;
+    }
+    req = req_kind(REQ_DTMF);
+    sim_copy(req.text, sizeof req.text, tone);
+    push_req(ui, &req);
+    note_tone(ui, tone[0]);
+}
+
+static void on_dtmf_key(GtkButton *button, gpointer user) {
+    const char *tone = g_object_get_data(G_OBJECT(button), "tone");
+    send_dtmf(user, tone);
+}
+
+static gboolean on_call_key(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state,
+                            gpointer user) {
+    Ui *ui = user;
+    char key = 0;
+    char text[2];
+    (void)controller;
+    (void)keycode;
+    (void)state;
+    if (ui->shown_call_state != 2 || !tone_from_key(keyval, &key)) {
+        return FALSE;
+    }
+    text[0] = key;
+    text[1] = '\0';
+    send_dtmf(ui, text);
+    return TRUE;
 }
 
 static void present_call(Ui *ui) {
     GtkWidget *box;
     GtkEventController *focus;
+    GtkEventController *keys;
+    static const char *pad[] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"};
+    int i;
     if (ui->call_window != NULL) {
         gtk_widget_set_visible(ui->call_window, TRUE);
         gtk_window_present(GTK_WINDOW(ui->call_window));
@@ -1192,11 +1286,25 @@ static void present_call(Ui *ui) {
     ui->call_window = gtk_window_new();
     gtk_window_set_title(GTK_WINDOW(ui->call_window), "Call");
     gtk_window_set_transient_for(GTK_WINDOW(ui->call_window), GTK_WINDOW(ui->main_window));
-    gtk_window_set_default_size(GTK_WINDOW(ui->call_window), 320, 180);
+    gtk_window_set_default_size(GTK_WINDOW(ui->call_window), 320, 440);
     box = vbox_new();
     ui->call_label = gtk_label_new("No call");
     gtk_label_set_wrap(GTK_LABEL(ui->call_label), TRUE);
     gtk_label_set_xalign(GTK_LABEL(ui->call_label), 0);
+    ui->call_pad = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(ui->call_pad), 6);
+    gtk_grid_set_column_spacing(GTK_GRID(ui->call_pad), 6);
+    gtk_grid_set_row_homogeneous(GTK_GRID(ui->call_pad), TRUE);
+    gtk_grid_set_column_homogeneous(GTK_GRID(ui->call_pad), TRUE);
+    for (i = 0; i < 12; i++) {
+        ui->call_keys[i] = gtk_button_new_with_label(pad[i]);
+        g_object_set_data(G_OBJECT(ui->call_keys[i]), "tone", (gpointer)pad[i]);
+        g_signal_connect(ui->call_keys[i], "clicked", G_CALLBACK(on_dtmf_key), ui);
+        gtk_grid_attach(GTK_GRID(ui->call_pad), ui->call_keys[i], i % 3, i / 3, 1, 1);
+    }
+    ui->call_tones_label = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(ui->call_tones_label), 0);
+    gtk_label_set_wrap(GTK_LABEL(ui->call_tones_label), TRUE);
     ui->call_answer = gtk_button_new_with_label("Answer");
     ui->call_decline = gtk_button_new_with_label("Decline");
     ui->call_hangup = gtk_button_new_with_label("Hang up");
@@ -1204,6 +1312,8 @@ static void present_call(Ui *ui) {
     g_signal_connect(ui->call_decline, "clicked", G_CALLBACK(on_decline), ui);
     g_signal_connect(ui->call_hangup, "clicked", G_CALLBACK(on_hangup), ui);
     gtk_box_append(GTK_BOX(box), ui->call_label);
+    gtk_box_append(GTK_BOX(box), ui->call_pad);
+    gtk_box_append(GTK_BOX(box), ui->call_tones_label);
     gtk_box_append(GTK_BOX(box), ui->call_answer);
     gtk_box_append(GTK_BOX(box), ui->call_decline);
     gtk_box_append(GTK_BOX(box), ui->call_hangup);
@@ -1212,6 +1322,10 @@ static void present_call(Ui *ui) {
     g_signal_connect(focus, "enter", G_CALLBACK(on_call_focus), ui);
     g_signal_connect(focus, "leave", G_CALLBACK(on_call_leave), ui);
     gtk_widget_add_controller(ui->call_window, focus);
+    keys = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(keys), GTK_PHASE_CAPTURE);
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(on_call_key), ui);
+    gtk_widget_add_controller(ui->call_window, keys);
     g_signal_connect(ui->call_window, "close-request", G_CALLBACK(hide_on_close), NULL);
     gtk_window_present(GTK_WINDOW(ui->call_window));
 }
@@ -1231,6 +1345,23 @@ static void on_hangup(GtkButton *button, gpointer user) {
     send_simple(user, REQ_HANGUP);
 }
 
+static void sync_call_pad(Ui *ui, int state) {
+    int show = state == 2 || state == 3;
+    int i;
+    if (ui->call_pad != NULL) {
+        gtk_widget_set_visible(ui->call_pad, show);
+    }
+    if (ui->call_tones_label != NULL) {
+        gtk_widget_set_visible(ui->call_tones_label, show);
+        gtk_label_set_text(GTK_LABEL(ui->call_tones_label), ui->call_tones);
+    }
+    for (i = 0; i < 12; i++) {
+        if (ui->call_keys[i] != NULL) {
+            gtk_widget_set_sensitive(ui->call_keys[i], state == 2);
+        }
+    }
+}
+
 static void sync_call(Ui *ui, const session_info *info) {
     char line[160];
     const char *peer = info->call_peer[0] != '\0' ? info->call_peer : "unknown";
@@ -1246,6 +1377,10 @@ static void sync_call(Ui *ui, const session_info *info) {
     ui->shown_call_state = info->call_state;
     if (info->call_state == 0) {
         ui->call_timing = 0;
+        ui->call_tones[0] = '\0';
+        if (ui->call_tones_label != NULL) {
+            gtk_label_set_text(GTK_LABEL(ui->call_tones_label), "");
+        }
         if (ui->call_window != NULL) {
             gtk_widget_set_visible(ui->call_window, FALSE);
         }
@@ -1273,6 +1408,7 @@ static void sync_call(Ui *ui, const session_info *info) {
     gtk_widget_set_sensitive(ui->call_answer, info->call_state == 1);
     gtk_widget_set_sensitive(ui->call_decline, info->call_state == 1);
     gtk_widget_set_sensitive(ui->call_hangup, info->call_state == 2 || info->call_state == 3);
+    sync_call_pad(ui, info->call_state);
 }
 
 static void show_pin(Ui *ui, int attempts) {

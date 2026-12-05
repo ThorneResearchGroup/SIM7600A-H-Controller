@@ -1728,6 +1728,8 @@ static void script_finished(session *s) {
             call_active(s);
         } else if (s->call_result_pending[0] != '\0') {
             finish_call(s, s->call_result_pending);
+        } else {
+            emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
         }
     } else if (act == ACT_STATUS || act == ACT_USER) {
         emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
@@ -2217,6 +2219,22 @@ static void start_one(session *s, const sim_request *req) {
         }
         sim_copy(s->call_result_pending, sizeof s->call_result_pending, result);
         s->call_ok_active = 0;
+        commands_reset(s);
+        script_add(s, cmd, TAG_NONE, 15000);
+        begin_filled(s, ACT_CALL);
+        return;
+    }
+    if (req->kind == REQ_DTMF) {
+        if (s->info.call_state != 2) {
+            emit(s, EV_ERROR, "The call is not up yet", NULL, 0, 0, 0);
+            return;
+        }
+        if (dtmf_command(req->text, cmd, sizeof cmd) != SIM_OK) {
+            emit(s, EV_ERROR, "That key is not a tone", NULL, 0, 0, 0);
+            return;
+        }
+        s->call_ok_active = 0;
+        s->call_result_pending[0] = '\0';
         commands_reset(s);
         script_add(s, cmd, TAG_NONE, 15000);
         begin_filled(s, ACT_CALL);

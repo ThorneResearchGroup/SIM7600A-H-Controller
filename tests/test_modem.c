@@ -92,6 +92,11 @@ static void test_modem_commands(void **state) {
     assert_int_equal(call_is_ring("RING"), 1);
     assert_int_equal(call_is_ring("+CRING: VOICE"), 1);
     assert_int_equal(call_is_ring("OK"), 0);
+    assert_int_equal(call_voice("VOICE CALL: BEGIN"), 1);
+    assert_int_equal(call_voice("VOICE CALL: END"), 2);
+    assert_int_equal(call_voice("RING"), 0);
+    assert_int_equal(call_voice(NULL), 0);
+    printf("voice begin\n");
     assert_int_equal(call_clip("+CLIP: \"+15551212\",145,,,,0", number, sizeof number), SIM_OK);
     assert_string_equal(number, "+15551212");
     assert_int_equal(call_result("BUSY", name, sizeof name), 1);

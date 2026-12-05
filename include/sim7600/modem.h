@@ -79,6 +79,7 @@ sim_status answer_command(char *out, size_t n);
 sim_status hangup_command(char *out, size_t n);
 sim_status dtmf_command(const char *tone, char *out, size_t n);
 int call_is_ring(const char *line);
+int call_voice(const char *line);
 sim_status call_clip(const char *line, char *number, size_t n);
 int call_result(const char *line, char *result, size_t n);
 

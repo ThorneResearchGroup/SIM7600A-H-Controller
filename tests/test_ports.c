@@ -875,6 +875,191 @@ static void test_ports_debug_stderr(void **state) {
     assert_null(strstr(buf, "1234"));
 }
 
+typedef struct {
+    int spawn_calls;
+    int spawn_rc;
+    int wait_calls;
+    int wait_rc;
+    int wait_status;
+    int argv_n;
+    int pid_out;
+    int fd_out;
+    int closes;
+    char arg[6][32];
+    char script[4096];
+} grant_box;
+
+static int grant_spawn(void *ctx, char *const argv[], int *pid, int *fd) {
+    grant_box *b = ctx;
+    int i;
+    b->spawn_calls++;
+    b->argv_n = 0;
+    b->script[0] = '\0';
+    for (i = 0; i < 6; i++) {
+        b->arg[i][0] = '\0';
+    }
+    if (argv == NULL) {
+        return -1;
+    }
+    for (i = 0; argv[i] != NULL && i < 6; i++) {
+        strncpy(b->arg[i], argv[i], sizeof b->arg[i] - 1);
+        b->arg[i][sizeof b->arg[i] - 1] = '\0';
+        b->argv_n++;
+    }
+    if (b->argv_n >= 5 && argv[4] != NULL) {
+        strncpy(b->script, argv[4], sizeof b->script - 1);
+        b->script[sizeof b->script - 1] = '\0';
+    }
+    *pid = b->pid_out != 0 ? b->pid_out : 42;
+    *fd = b->fd_out != 0 ? b->fd_out : 7;
+    return b->spawn_rc;
+}
+
+static int grant_wait(void *ctx, int pid, int timeout_ms, int *status) {
+    grant_box *b = ctx;
+    (void)pid;
+    (void)timeout_ms;
+    b->wait_calls++;
+    if (status != NULL) {
+        *status = b->wait_status;
+    }
+    return b->wait_rc;
+}
+
+static void grant_close_fd(void *ctx, int fd) {
+    grant_box *b = ctx;
+    (void)fd;
+    b->closes++;
+}
+
+static void bind_grant(grant_box *b, platform *io) {
+    memset(io, 0, sizeof *io);
+    io->ctx = b;
+    io->spawn = grant_spawn;
+    io->wait_pid = grant_wait;
+    io->close_fd = grant_close_fd;
+}
+
+static void node_set(port_node *node, const char *path, int iface) {
+    memset(node, 0, sizeof *node);
+    strncpy(node->path, path, sizeof node->path - 1);
+    node->iface = iface;
+}
+
+static void test_port_grant(void **state) {
+    static const char rule[] =
+        "SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"1e0e\", ATTRS{idProduct}==\"9001\", GROUP=\"plugdev\", MODE=\"0660\"";
+    box b;
+    grant_box g;
+    platform io;
+    port_node nodes[4];
+    port_script ports[2];
+    port_choice choice;
+    (void)state;
+    memset(&b, 0, sizeof b);
+    memset(nodes, 0, sizeof nodes);
+    memset(ports, 0, sizeof ports);
+    bind_ser(&b, &io);
+    node_set(&nodes[0], "/dev/ttyUSB0", 1);
+    node_set(&nodes[1], "/dev/ttyUSB2", 2);
+    ports[0].path = "/dev/ttyUSB0";
+    ports[0].open_rc = -1;
+    ports[0].err = EACCES;
+    ports[1].path = "/dev/ttyUSB2";
+    ports[1].reads[0] = "";
+    ports[1].reads[1] = "OK";
+    ports[1].nreads = 2;
+    b.ports = ports;
+    b.nports = 2;
+    b.next_fd = 3;
+    assert_int_equal(ports_classify(&io, nodes, 2, 115200, &choice), SIM_OK);
+    assert_string_equal(choice.at, "/dev/ttyUSB2");
+
+    memset(nodes, 0, sizeof nodes);
+    memset(ports, 0, sizeof ports);
+    node_set(&nodes[0], "/dev/ttyUSB2", 2);
+    ports[0].path = "/dev/ttyUSB2";
+    ports[0].open_rc = -1;
+    ports[0].err = EACCES;
+    b.ports = ports;
+    b.nports = 1;
+    b.next_fd = 3;
+    assert_int_equal(ports_classify(&io, nodes, 1, 115200, &choice), SIM_DENIED);
+    assert_int_equal(choice.at[0], 0);
+
+    ports[0].err = EIO;
+    assert_int_equal(ports_classify(&io, nodes, 1, 115200, &choice), SIM_OK);
+    assert_int_equal(choice.at[0], 0);
+
+    memset(&g, 0, sizeof g);
+    memset(nodes, 0, sizeof nodes);
+    bind_grant(&g, &io);
+    node_set(&nodes[0], "/dev/ttyUSB2", 2);
+    node_set(&nodes[1], "/tmp/evil-node", 1);
+    node_set(&nodes[2], "/dev/ttyUSB4", 4);
+    node_set(&nodes[3], "/dev/ttyUSB1234", 3);
+    assert_int_equal(ports_grant(&io, nodes, 4), SIM_OK);
+    assert_int_equal(g.spawn_calls, 1);
+    assert_int_equal(g.wait_calls, 1);
+    assert_int_equal(g.argv_n, 5);
+    assert_string_equal(g.arg[0], "sudo");
+    assert_string_equal(g.arg[1], "-n");
+    assert_string_equal(g.arg[2], "sh");
+    assert_string_equal(g.arg[3], "-c");
+    assert_non_null(strstr(g.script, rule));
+    assert_non_null(strstr(g.script, "/etc/udev/rules.d/80-sim7600-messenger.rules"));
+    assert_non_null(strstr(g.script, "udevadm control --reload-rules || true"));
+    assert_non_null(strstr(g.script, "chgrp plugdev /dev/ttyUSB2"));
+    assert_non_null(strstr(g.script, "chmod 0660 /dev/ttyUSB2"));
+    assert_non_null(strstr(g.script, "chgrp plugdev /dev/ttyUSB4"));
+    assert_null(strstr(g.script, "/tmp/evil-node"));
+    assert_null(strstr(g.script, "/dev/ttyUSB1234"));
+    assert_int_equal(g.closes, 1);
+
+    memset(&g, 0, sizeof g);
+    bind_grant(&g, &io);
+    node_set(&nodes[0], "/dev/ttyACM12", 1);
+    node_set(&nodes[1], "/dev/ttyS0", 2);
+    assert_int_equal(ports_grant(&io, nodes, 2), SIM_OK);
+    assert_non_null(strstr(g.script, "chgrp plugdev /dev/ttyACM12"));
+    assert_null(strstr(g.script, "/dev/ttyS0"));
+
+    memset(&g, 0, sizeof g);
+    bind_grant(&g, &io);
+    node_set(&nodes[0], "/dev/ttyS0", 1);
+    node_set(&nodes[1], "/dev/ttyUSB", 2);
+    node_set(&nodes[2], "/dev/ttyusb2", 3);
+    assert_int_equal(ports_grant(&io, nodes, 3), SIM_ERR);
+    assert_int_equal(g.spawn_calls, 0);
+    node_set(&nodes[0], "/dev/ttyUSB2", 2);
+    assert_int_equal(ports_grant(NULL, nodes, 1), SIM_ERR);
+    assert_int_equal(ports_grant(&io, NULL, 1), SIM_ERR);
+    assert_int_equal(ports_grant(&io, nodes, -1), SIM_ERR);
+    assert_int_equal(ports_grant(&io, nodes, 0), SIM_ERR);
+    io.spawn = NULL;
+    node_set(&nodes[0], "/dev/ttyUSB2", 2);
+    assert_int_equal(ports_grant(&io, nodes, 1), SIM_ERR);
+    io.spawn = grant_spawn;
+    io.wait_pid = NULL;
+    assert_int_equal(ports_grant(&io, nodes, 1), SIM_ERR);
+    assert_int_equal(g.spawn_calls, 0);
+    io.wait_pid = grant_wait;
+    g.spawn_rc = -1;
+    assert_int_equal(ports_grant(&io, nodes, 1), SIM_ERR);
+    assert_int_equal(g.spawn_calls, 1);
+    assert_int_equal(g.wait_calls, 0);
+    g.spawn_rc = 0;
+    g.pid_out = -1;
+    assert_int_equal(ports_grant(&io, nodes, 1), SIM_ERR);
+    g.pid_out = 0;
+    g.wait_rc = -1;
+    assert_int_equal(ports_grant(&io, nodes, 1), SIM_ERR);
+    g.wait_rc = 0;
+    g.wait_status = 1;
+    assert_int_equal(ports_grant(&io, nodes, 1), SIM_ERR);
+    printf("port-grant plugdev /dev/ttyUSB2\n");
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_choose),
@@ -884,6 +1069,7 @@ int main(void) {
         cmocka_unit_test(test_ports_pcm_unopened),
         cmocka_unit_test_teardown(test_ports_usb_log, clear_log_sink),
         cmocka_unit_test_teardown(test_ports_debug_stderr, clear_log_sink),
+        cmocka_unit_test(test_port_grant),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

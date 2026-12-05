@@ -13,6 +13,8 @@ void config_init(app_config *cfg) {
     }
     memset(cfg, 0, sizeof(*cfg));
     cfg->baud = 115200;
+    cfg->audio_pi = 0;
+    cfg->audio_chosen = 0;
     cfg->volume = 4;
     cfg->ftp_port = 21;
     cfg->mail_smtp_port = 465;
@@ -149,6 +151,9 @@ static sim_status set_key(app_config *cfg, const char *key, const char *value) {
             return SIM_OK;
         }
         return SIM_ERR;
+    }
+    if (sim_eq(key, "audio_chosen")) {
+        return parse_int(value, 0, 1, &cfg->audio_chosen);
     }
     if (sim_eq(key, "playback")) {
         return copy_fit_field(cfg->playback, sizeof cfg->playback, value);
@@ -384,6 +389,7 @@ sim_status config_format(const app_config *cfg, char *out, size_t out_n) {
         add_line(out, out_n, &used, "gnss_port", cfg->gnss_port) != SIM_OK ||
         add_line(out, out_n, &used, "pcm_port", cfg->pcm_port) != SIM_OK ||
         add_line(out, out_n, &used, "audio", audio) != SIM_OK ||
+        add_int(out, out_n, &used, "audio_chosen", cfg->audio_chosen) != SIM_OK ||
         add_line(out, out_n, &used, "playback", cfg->playback) != SIM_OK ||
         add_line(out, out_n, &used, "capture", cfg->capture) != SIM_OK ||
         add_int(out, out_n, &used, "volume", cfg->volume) != SIM_OK ||
@@ -434,7 +440,14 @@ sim_status config_load(app_config *cfg, const platform *io, const char *path) {
         return SIM_ERR;
     }
     buf[got < sizeof buf ? got : sizeof buf - 1] = '\0';
-    return config_parse(cfg, buf);
+    if (config_parse(cfg, buf) != SIM_OK) {
+        return SIM_ERR;
+    }
+    if (strstr(buf, "audio=hat") != NULL && strstr(buf, "audio_chosen=") == NULL && cfg->playback[0] == '\0' &&
+        cfg->capture[0] == '\0') {
+        cfg->audio_pi = 1;
+    }
+    return SIM_OK;
 }
 
 sim_status config_save(const app_config *cfg, const platform *io) {

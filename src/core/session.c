@@ -190,6 +190,7 @@ struct session {
     int64_t next_gps;
     int search_on;
     char search_pat[256];
+    unsigned rev;
 };
 
 static const int k_backoff[] = {1000, 2000, 4000, 8000, 15000};
@@ -211,8 +212,15 @@ static void finish_sms(session *s);
 static void script_finished(session *s);
 static sim_status load_stage(session *s, const char *path);
 
+static void bump_rev(session *s) {
+    pthread_mutex_lock(&s->mu);
+    s->rev++;
+    pthread_mutex_unlock(&s->mu);
+}
+
 static void emit_in(session *s, int kind, const char *text, const char *extra, int code, int n1, int64_t id) {
     session_event *ev;
+    s->rev++;
     if (s->ev_count >= EV_Q) {
         s->ev_dropped++;
         return;
@@ -1134,17 +1142,20 @@ static void on_line(session *s, const char *line) {
         int rssi = -1;
         if (parse_csq(line, &rssi) == SIM_OK) {
             s->info.rssi = rssi;
+            bump_rev(s);
         }
         return;
     }
     if (tag == TAG_COPS) {
         parse_cops(line, s->info.operator_name, sizeof s->info.operator_name);
+        bump_rev(s);
         return;
     }
     if (tag == TAG_CEREG || tag == TAG_CREG) {
         int stat = 0;
         if (parse_reg(line, &stat) == SIM_OK) {
             s->info.registered = data_registered(stat);
+            bump_rev(s);
         }
         return;
     }
@@ -2003,7 +2014,7 @@ static void build_init(session *s) {
     script_add(s, "ATE0", TAG_NONE, 5000);
     script_add(s, "AT+CMEE=2", TAG_NONE, 5000);
     script_add(s, "AT+CMGF=0", TAG_NONE, 5000);
-    script_add(s, "AT+CNMI=2,1,0,0,0", TAG_NONE, 5000);
+    script_add(s, session_sms_cnmi(), TAG_NONE, 5000);
     script_add(s, "AT+CLIP=1", TAG_NONE, 5000);
     script_add(s, "AT+CRC=1", TAG_NONE, 5000);
     script_add(s, "AT+CPIN?", TAG_CPIN, 5000);
@@ -3020,6 +3031,35 @@ sim_status session_request(session *s, const sim_request *req) {
     return SIM_OK;
 }
 
+const char *session_sms_cnmi(void) {
+    return "AT+CNMI=2,2,0,0,0";
+}
+
+unsigned session_rev(const session *s) {
+    session *mut;
+    unsigned rev;
+    if (s == NULL) {
+        return 0;
+    }
+    mut = (session *)s;
+    pthread_mutex_lock(&mut->mu);
+    rev = s->rev;
+    pthread_mutex_unlock(&mut->mu);
+    return rev;
+}
+
+int session_wait(session *s, int timeout_ms) {
+    int rc;
+    if (s == NULL || s->io.wait_fd == NULL || s->fd < 0 || timeout_ms <= 0) {
+        return 0;
+    }
+    rc = s->io.wait_fd(s->io.ctx, s->fd, timeout_ms);
+    if (rc == 0) {
+        return 1;
+    }
+    return rc;
+}
+
 int session_poll(session *s, session_event *ev) {
     if (s == NULL || ev == NULL) {
         return -1;
@@ -3066,9 +3106,10 @@ void session_on_pcm(session *s, const void *frame, size_t n) {
         return;
     }
     got = s->io.pcm_read(s->io.ctx, cap, sizeof cap);
-    if (got == (int)sizeof cap) {
-        s->io.serial_write(s->io.ctx, s->pcm_fd, cap, sizeof cap);
+    if (got != (int)sizeof cap) {
+        memset(cap, 0, sizeof cap);
     }
+    s->io.serial_write(s->io.ctx, s->pcm_fd, cap, sizeof cap);
 }
 
 const char *session_payload(const session *s, size_t *len) {

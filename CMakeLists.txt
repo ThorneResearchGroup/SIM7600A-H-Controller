@@ -37,6 +37,7 @@ set(SIM_CORE_SOURCES
     src/core/cli.c
     src/core/modem.c
     src/core/session.c
+    src/core/chime.c
 )
 
 function(sim7600_instrument target)
@@ -52,7 +53,7 @@ endfunction()
 
 add_library(sim7600_core STATIC ${SIM_CORE_SOURCES})
 target_include_directories(sim7600_core PUBLIC include)
-target_link_libraries(sim7600_core PUBLIC sim7600_warnings PkgConfig::SQLITE3)
+target_link_libraries(sim7600_core PUBLIC sim7600_warnings PkgConfig::SQLITE3 m)
 sim7600_instrument(sim7600_core)
 
 add_library(sim7600_platform STATIC src/platform/posix.c)

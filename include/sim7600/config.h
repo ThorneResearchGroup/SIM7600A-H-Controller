@@ -10,6 +10,7 @@ typedef struct {
     char gnss_port[64];
     char pcm_port[64];
     int audio_pi;
+    int audio_chosen;
     char playback[128];
     char capture[128];
     int volume;

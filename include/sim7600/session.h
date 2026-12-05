@@ -74,6 +74,10 @@ enum {
     REQ_AUDIO,
     REQ_VOLUME,
     REQ_SEARCH,
+    REQ_FORWARD,
+    REQ_BARRING,
+    REQ_CALLER_ID,
+    REQ_CALL_WAITING,
     REQ_QUIT
 };
 

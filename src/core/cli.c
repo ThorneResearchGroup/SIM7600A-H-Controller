@@ -117,6 +117,10 @@ static int command_id(const char *name) {
         {"socket-escape", CLI_SOCKET_ESCAPE},
         {"audio", CLI_AUDIO},
         {"volume", CLI_VOLUME},
+        {"forward", CLI_FORWARD},
+        {"caller-id", CLI_CALLER_ID},
+        {"call-waiting", CLI_CALL_WAITING},
+        {"barring", CLI_BARRING},
         {"search", CLI_SEARCH},
     };
     size_t i;
@@ -494,6 +498,87 @@ static int parse_rest(int id, int argc, char **argv, int at, cli_opts *out) {
         return no_more(argc, at + 3, out);
     case CLI_VOLUME:
         return one_span(argc, argv, at, out, "missing volume", "invalid volume", 0, 5, &out->n1);
+    case CLI_FORWARD:
+        if (need_tok(argc, argv, at, out, "missing forward", &tok) != 0) {
+            return -1;
+        }
+        if (sim_eq(tok, "all")) {
+            out->n1 = 0;
+        } else if (sim_eq(tok, "busy")) {
+            out->n1 = 1;
+        } else if (sim_eq(tok, "unanswered")) {
+            out->n1 = 2;
+        } else {
+            fail(out, "invalid forward");
+            return -1;
+        }
+        if (need_tok(argc, argv, at + 1, out, "missing forward", &tok) != 0) {
+            return -1;
+        }
+        if (sim_eq(tok, "off")) {
+            out->n2 = 0;
+            return no_more(argc, at + 2, out);
+        }
+        if (!sim_eq(tok, "on")) {
+            fail(out, "invalid forward");
+            return -1;
+        }
+        out->n2 = 3;
+        return one_text(argc, argv, at + 2, out, "missing number");
+    case CLI_CALLER_ID:
+        if (need_tok(argc, argv, at, out, "missing caller-id", &tok) != 0) {
+            return -1;
+        }
+        if (sim_eq(tok, "default")) {
+            out->n1 = 0;
+        } else if (sim_eq(tok, "hide")) {
+            out->n1 = 1;
+        } else if (sim_eq(tok, "show")) {
+            out->n1 = 2;
+        } else {
+            fail(out, "invalid caller-id");
+            return -1;
+        }
+        return no_more(argc, at + 1, out);
+    case CLI_CALL_WAITING:
+        if (need_tok(argc, argv, at, out, "missing call-waiting", &tok) != 0) {
+            return -1;
+        }
+        if (sim_eq(tok, "on")) {
+            out->n1 = 1;
+        } else if (sim_eq(tok, "off")) {
+            out->n1 = 0;
+        } else {
+            fail(out, "invalid call-waiting");
+            return -1;
+        }
+        return no_more(argc, at + 1, out);
+    case CLI_BARRING:
+        if (need_tok(argc, argv, at, out, "missing barring", &tok) != 0) {
+            return -1;
+        }
+        if (sim_eq(tok, "out")) {
+            out->n1 = 0;
+        } else if (sim_eq(tok, "in")) {
+            out->n1 = 1;
+        } else if (sim_eq(tok, "intl")) {
+            out->n1 = 2;
+        } else {
+            fail(out, "invalid barring");
+            return -1;
+        }
+        if (need_tok(argc, argv, at + 1, out, "missing barring", &tok) != 0) {
+            return -1;
+        }
+        if (sim_eq(tok, "on")) {
+            out->n2 = 1;
+        } else if (sim_eq(tok, "off")) {
+            out->n2 = 0;
+        } else {
+            fail(out, "invalid barring");
+            return -1;
+        }
+        return one_text(argc, argv, at + 2, out, "missing password");
     case CLI_SEARCH:
         return join_from(argc, argv, at, out->text, sizeof out->text, out, "missing text");
     default:
@@ -805,6 +890,26 @@ sim_status cli_request(const cli_opts *opt, sim_request *req) {
     case CLI_VOLUME:
         req->kind = REQ_VOLUME;
         req->n1 = opt->n1;
+        return SIM_OK;
+    case CLI_FORWARD:
+        req->kind = REQ_FORWARD;
+        req->n1 = opt->n1;
+        req->n2 = opt->n2;
+        fill_text(req, opt);
+        return SIM_OK;
+    case CLI_CALLER_ID:
+        req->kind = REQ_CALLER_ID;
+        req->n1 = opt->n1;
+        return SIM_OK;
+    case CLI_CALL_WAITING:
+        req->kind = REQ_CALL_WAITING;
+        req->n1 = opt->n1;
+        return SIM_OK;
+    case CLI_BARRING:
+        req->kind = REQ_BARRING;
+        req->n1 = opt->n1;
+        req->n2 = opt->n2;
+        fill_text(req, opt);
         return SIM_OK;
     case CLI_SEARCH:
         req->kind = REQ_SEARCH;

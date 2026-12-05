@@ -55,6 +55,7 @@ typedef struct {
     int pcm_to_modem;
     int pcm_from_dev;
     int pcm_reg_error;
+    int ccfc_error;
     int pcm_last_n;
     uint8_t pcm_last[320];
     char clcc[180];
@@ -245,6 +246,8 @@ static void reply_for(fake_io *fake, const char *cmd) {
         }
         queue_text(fake, "\r\nOK\r\n");
     } else if (fake->pcm_reg_error && strncmp(cmd, "AT+CPCMREG=", 11) == 0) {
+        queue_text(fake, "\r\nERROR\r\n");
+    } else if (fake->ccfc_error && strncmp(cmd, "AT+CCFC=", 8) == 0) {
         queue_text(fake, "\r\nERROR\r\n");
     } else {
         if (fake->inject[0] != '\0') {
@@ -2243,6 +2246,67 @@ static void exercise_call_control(int computer) {
     session_free(modem);
 }
 
+static void session_forward_setup(void **state) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    session *modem;
+    sim_request req;
+    session_event ev;
+    session_info info;
+    int i;
+    int saw = 0;
+    (void)state;
+    sim_alloc_reset();
+    memset(&fake, 0, sizeof fake);
+    arm_platform(&io, &fake);
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+    clear_sent(&fake);
+    sim_copy(fake.inject, sizeof fake.inject, "\r\n+CCFC: 1,1,\"+15551212\"\r\n");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_FORWARD;
+    req.n1 = 0;
+    req.n2 = 3;
+    sim_copy(req.text, sizeof req.text, "+15551212");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.connected = 0;
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (strstr(fake.sent, "AT+CCFC=0,3,\"+15551212\",145\n") != NULL && info.connected) {
+            saw = 1;
+            break;
+        }
+    }
+    assert_int_equal(saw, 1);
+    assert_int_equal(info.connected, 1);
+
+    clear_sent(&fake);
+    fake.ccfc_error = 1;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_FORWARD;
+    req.n1 = 0;
+    req.n2 = 3;
+    sim_copy(req.text, sizeof req.text, "+15551212");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    saw = 0;
+    for (i = 0; i < 40; i++) {
+        if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR && strcmp(ev.text, "ERROR") == 0) {
+            saw = 1;
+        }
+        session_info_copy(modem, &info);
+        if (saw) {
+            break;
+        }
+    }
+    assert_int_equal(saw, 1);
+    assert_int_equal(info.connected, 1);
+    assert_non_null(strstr(fake.sent, "AT+CCFC=0,3,\"+15551212\",145\n"));
+    session_free(modem);
+}
+
 static void session_call_control(void **state) {
     (void)state;
     sim_alloc_reset();
@@ -2258,6 +2322,7 @@ int main(void) {
         cmocka_unit_test(test_session_inhibit_canonical),
         cmocka_unit_test(test_session_mms),
         cmocka_unit_test(session_call_control),
+        cmocka_unit_test(session_forward_setup),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

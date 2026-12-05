@@ -238,6 +238,23 @@ static void test_cli_send(void **state) {
     CHECK(CLI_VOLUME, REQ_VOLUME, "", "", "", "", 0, 0, "volume", "0");
     CHECK(CLI_VOLUME, REQ_VOLUME, "", "", "", "", 5, 0, "volume", "5");
     CHECK(CLI_SEARCH, REQ_SEARCH, "hello there", "", "", "", 0, 0, "search", "hello", "there");
+    CHECK(CLI_FORWARD, REQ_FORWARD, "+15551212", "", "", "", 0, 3, "forward", "all", "on", "+15551212");
+    CHECK(CLI_FORWARD, REQ_FORWARD, "", "", "", "", 0, 0, "forward", "all", "off");
+    CHECK(CLI_FORWARD, REQ_FORWARD, "+15551212", "", "", "", 1, 3, "forward", "busy", "on", "+15551212");
+    CHECK(CLI_FORWARD, REQ_FORWARD, "", "", "", "", 1, 0, "forward", "busy", "off");
+    CHECK(CLI_FORWARD, REQ_FORWARD, "15551212", "", "", "", 2, 3, "forward", "unanswered", "on", "15551212");
+    CHECK(CLI_FORWARD, REQ_FORWARD, "", "", "", "", 2, 0, "forward", "unanswered", "off");
+    CHECK(CLI_CALLER_ID, REQ_CALLER_ID, "", "", "", "", 1, 0, "caller-id", "hide");
+    CHECK(CLI_CALLER_ID, REQ_CALLER_ID, "", "", "", "", 2, 0, "caller-id", "show");
+    CHECK(CLI_CALLER_ID, REQ_CALLER_ID, "", "", "", "", 0, 0, "caller-id", "default");
+    CHECK(CLI_CALL_WAITING, REQ_CALL_WAITING, "", "", "", "", 1, 0, "call-waiting", "on");
+    CHECK(CLI_CALL_WAITING, REQ_CALL_WAITING, "", "", "", "", 0, 0, "call-waiting", "off");
+    CHECK(CLI_BARRING, REQ_BARRING, "1234", "", "", "", 0, 1, "barring", "out", "on", "1234");
+    CHECK(CLI_BARRING, REQ_BARRING, "1234", "", "", "", 0, 0, "barring", "out", "off", "1234");
+    CHECK(CLI_BARRING, REQ_BARRING, "1234", "", "", "", 1, 1, "barring", "in", "on", "1234");
+    CHECK(CLI_BARRING, REQ_BARRING, "1234", "", "", "", 1, 0, "barring", "in", "off", "1234");
+    CHECK(CLI_BARRING, REQ_BARRING, "1234", "", "", "", 2, 1, "barring", "intl", "on", "1234");
+    CHECK(CLI_BARRING, REQ_BARRING, "1234", "", "", "", 2, 0, "barring", "intl", "off", "1234");
 }
 
 #undef CHECK

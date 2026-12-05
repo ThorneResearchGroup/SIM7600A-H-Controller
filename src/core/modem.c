@@ -391,6 +391,13 @@ int notify_should(int related_focused) {
     return 1;
 }
 
+const char *pcm_reg_command(int on) {
+    if (on) {
+        return "AT+CPCMREG=1";
+    }
+    return "AT+CPCMREG=0";
+}
+
 sim_status audio_plan(int use_pi, int have_pcm, int volume, cmd_list *out, char *note, size_t note_n) {
     char level[32];
     if (out == NULL) {
@@ -409,11 +416,7 @@ sim_status audio_plan(int use_pi, int have_pcm, int volume, cmd_list *out, char 
         }
         use_pi = 0;
     }
-    if (use_pi) {
-        if (cmd_add(out, "AT+CPCMREG=1") != SIM_OK) {
-            return SIM_ERR;
-        }
-    } else if (cmd_add(out, "AT+CSDVC=1") != SIM_OK) {
+    if (!use_pi && cmd_add(out, "AT+CSDVC=1") != SIM_OK) {
         return SIM_ERR;
     }
     sim_fmt(level, sizeof level, "AT+CLVL=%d", volume);

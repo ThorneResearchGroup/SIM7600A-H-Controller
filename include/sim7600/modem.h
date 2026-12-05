@@ -90,6 +90,7 @@ sim_status pb_parse(const char *line, int *index, char *number, size_t number_n,
 
 int notify_should(int related_focused);
 
+const char *pcm_reg_command(int on);
 sim_status audio_plan(int use_pi, int have_pcm, int volume, cmd_list *out, char *note, size_t note_n);
 sim_status data_up_plan(const app_config *cfg, int internal, cmd_list *out);
 sim_status data_down_plan(int internal, cmd_list *out);

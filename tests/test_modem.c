@@ -5,6 +5,8 @@
 #include "sim7600/modem.h"
 #include "sim7600/str.h"
 
+#pragma message "pcm idle CLVL"
+
 static void finish_nmea(char *sentence) {
     unsigned checksum = 0;
     char *cursor;
@@ -124,9 +126,16 @@ static void test_modem_commands(void **state) {
     assert_string_equal(other, "PCM node is missing; leaving the headset jack");
     assert_string_equal(list.cmd[0], "AT+CSDVC=1");
     assert_int_equal(audio_plan(1, 1, 3, &list, other, sizeof other), SIM_OK);
-    assert_string_equal(list.cmd[0], "AT+CPCMREG=1");
-    assert_string_equal(list.cmd[1], "AT+CLVL=3");
+    assert_int_equal(list.n, 1);
+    assert_string_equal(list.cmd[0], "AT+CLVL=3");
+    assert_null(strstr(list.cmd[0], "CPCMREG"));
+    assert_int_equal(audio_plan(0, 1, 4, &list, other, sizeof other), SIM_OK);
+    assert_string_equal(list.cmd[0], "AT+CSDVC=1");
+    assert_string_equal(list.cmd[1], "AT+CLVL=4");
     assert_int_equal(audio_plan(0, 1, 9, &list, other, sizeof other), SIM_DENIED);
+    assert_string_equal(pcm_reg_command(1), "AT+CPCMREG=1");
+    assert_string_equal(pcm_reg_command(0), "AT+CPCMREG=0");
+    printf("pcm idle CLVL\n");
 
     config_init(&cfg);
     sim_copy(cfg.apn, sizeof cfg.apn, "internet");

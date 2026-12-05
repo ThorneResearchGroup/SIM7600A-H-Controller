@@ -159,6 +159,11 @@ static int plan_reply(fake_io *fake, const char *cmd) {
             queue_bytes(fake, "\r\n+HTTPREAD: 71\r\n", strlen("\r\n+HTTPREAD: 71\r\n"));
             queue_bytes(fake, mms_retrieve_body, sizeof mms_retrieve_body);
             queue_text(fake, "\r\nOK\r\n");
+        } else if (fake->http_mode == 5) {
+            static const uint8_t mms_send_ok[] = {0x8C, 0x81, 0x98, 0x31, 0x00, 0x8D, 0x90, 0x92, 0x80};
+            queue_bytes(fake, "\r\n+HTTPREAD: 9\r\n", strlen("\r\n+HTTPREAD: 9\r\n"));
+            queue_bytes(fake, mms_send_ok, sizeof mms_send_ok);
+            queue_text(fake, "\r\nOK\r\n");
         } else if (fake->http_mode == 2) {
             queue_text(fake, "\r\n+HTTPREAD: 1048800\r\n");
             fake->gen_body = 1048800;
@@ -216,7 +221,7 @@ static int prompt_command(fake_io *fake, const char *cmd) {
 }
 
 static void reply_for(fake_io *fake, const char *cmd) {
-    if (fake->http_fail && strcmp(cmd, "AT+HTTPACTION=0") == 0) {
+    if (fake->http_fail && strncmp(cmd, "AT+HTTPACTION=", 14) == 0) {
         queue_text(fake, "\r\nERROR\r\n");
         return;
     }
@@ -1963,6 +1968,192 @@ static void test_session_mms(void **state) {
     rmdir(dir);
 }
 
+static void write_gif(const char *path) {
+    FILE *fp = fopen(path, "wb");
+    assert_non_null(fp);
+    assert_int_equal(fwrite("GIF89a", 1, 6, fp), 6);
+    fclose(fp);
+}
+
+static void bring_internal(session *modem, fake_io *fake) {
+    sim_request req;
+    session_event ev;
+    session_info info;
+    int i;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DATA_UP;
+    req.n1 = 1;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.data_internal = 0;
+    for (i = 0; i < 80; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.data_internal) {
+            break;
+        }
+    }
+    assert_int_equal(info.data_internal, 1);
+    clear_sent(fake);
+}
+
+static void test_session_mms_send(void **state) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    session *modem;
+    store *db;
+    sim_request req;
+    session_event ev;
+    session_info info;
+    store_message messages[8];
+    char dir[] = "/tmp/sim7600-mms-send-sess-XXXXXX";
+    char db_path[512];
+    char gif[512];
+    char err[160];
+    int n;
+    int i;
+    int saw_sending = 0;
+    (void)state;
+    sim_alloc_reset();
+    assert_non_null(mkdtemp(dir));
+    snprintf(db_path, sizeof db_path, "%s/one.sqlite3", dir);
+    snprintf(gif, sizeof gif, "%s/tiny.gif", dir);
+    write_gif(gif);
+    db = store_open(db_path);
+    assert_non_null(db);
+
+    modem = boot_mms(&fake, &io, &cfg, db, dir);
+    sim_copy(cfg.mmsc, sizeof cfg.mmsc, "http://mmsc.example");
+    session_set_config(modem, &cfg);
+    bring_internal(modem, &fake);
+    fake.http_mode = 5;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_SEND_MMS;
+    sim_copy(req.extra, sizeof req.extra, "+15551212");
+    sim_copy(req.path, sizeof req.path, gif);
+    sim_copy(req.text, sizeof req.text, "hello");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    session_poll(modem, &ev);
+    n = session_messages(modem, "+15551212", messages, 8);
+    assert_true(n >= 1);
+    assert_string_equal(messages[n - 1].direction, "out");
+    assert_string_equal(messages[n - 1].body, "hello");
+    assert_string_equal(messages[n - 1].status, "sending");
+    assert_true(messages[n - 1].image[0] != '\0');
+    saw_sending = 1;
+    err[0] = '\0';
+    for (i = 0; i < 80; i++) {
+        if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR) {
+            sim_copy(err, sizeof err, ev.text);
+        }
+        n = session_messages(modem, "+15551212", messages, 8);
+        if (n >= 1 && strcmp(messages[n - 1].status, "sent") == 0) {
+            break;
+        }
+    }
+    assert_string_equal(err, "");
+    assert_int_equal(saw_sending, 1);
+    assert_string_equal(messages[n - 1].status, "sent");
+    assert_string_equal(messages[n - 1].body, "hello");
+    assert_string_equal(messages[n - 1].direction, "out");
+    assert_gif(messages[n - 1].image);
+    assert_non_null(strstr(fake.sent, "AT+HTTPINIT\n"));
+    assert_non_null(strstr(fake.sent, "http://mmsc.example"));
+    assert_null(strstr(fake.sent, "AT+NETCLOSE\n"));
+    session_info_copy(modem, &info);
+    assert_int_equal(info.connected, 1);
+    assert_int_equal(info.data_internal, 1);
+    session_free(modem);
+
+    modem = boot_mms(&fake, &io, &cfg, db, dir);
+    sim_copy(cfg.mmsc, sizeof cfg.mmsc, "http://mmsc.example");
+    session_set_config(modem, &cfg);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DATA_UP;
+    req.n1 = 0;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.data_up = 0;
+    for (i = 0; i < 100; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.data_up && !info.data_internal && strstr(fake.sent, "AT$QCRMCALL=1,1\n") != NULL) {
+            break;
+        }
+    }
+    assert_int_equal(info.data_up, 1);
+    assert_int_equal(info.data_internal, 0);
+    clear_sent(&fake);
+    fake.http_mode = 5;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_SEND_MMS;
+    sim_copy(req.extra, sizeof req.extra, "+15551212");
+    sim_copy(req.path, sizeof req.path, gif);
+    sim_copy(req.text, sizeof req.text, "hello");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    err[0] = '\0';
+    for (i = 0; i < 40; i++) {
+        if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR) {
+            sim_copy(err, sizeof err, ev.text);
+        }
+        n = session_messages(modem, "+15551212", messages, 8);
+        if (n >= 1 && strcmp(messages[n - 1].status, "failed") == 0 && err[0] != '\0') {
+            break;
+        }
+    }
+    assert_string_equal(messages[n - 1].status, "failed");
+    assert_string_equal(messages[n - 1].direction, "out");
+    assert_string_equal(err, "Start the modem data stack first");
+    assert_null(strstr(fake.sent, "AT+HTTPINIT\n"));
+    session_info_copy(modem, &info);
+    assert_int_equal(info.connected, 1);
+    assert_int_equal(info.data_up, 1);
+    assert_int_equal(info.data_internal, 0);
+    session_free(modem);
+
+    modem = boot_mms(&fake, &io, &cfg, db, dir);
+    sim_copy(cfg.mmsc, sizeof cfg.mmsc, "http://mmsc.example");
+    session_set_config(modem, &cfg);
+    bring_internal(modem, &fake);
+    fake.http_mode = 5;
+    fake.http_fail = 1;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_SEND_MMS;
+    sim_copy(req.extra, sizeof req.extra, "+15551212");
+    sim_copy(req.path, sizeof req.path, gif);
+    sim_copy(req.text, sizeof req.text, "hello");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    err[0] = '\0';
+    for (i = 0; i < 80; i++) {
+        if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR) {
+            sim_copy(err, sizeof err, ev.text);
+        }
+        n = session_messages(modem, "+15551212", messages, 8);
+        if (n >= 1 && strcmp(messages[n - 1].status, "failed") == 0 && strcmp(err, "ERROR") == 0) {
+            break;
+        }
+    }
+    assert_string_equal(messages[n - 1].status, "failed");
+    assert_string_equal(err, "ERROR");
+    assert_null(strstr(fake.sent, "AT+NETCLOSE\n"));
+    session_info_copy(modem, &info);
+    assert_int_equal(info.connected, 1);
+    assert_int_equal(info.data_internal, 1);
+    session_free(modem);
+
+    n = store_messages(db, "+15551212", messages, 8);
+    for (i = 0; i < n; i++) {
+        if (messages[i].image[0] != '\0') {
+            remove(messages[i].image);
+        }
+    }
+    store_close(db);
+    unlink(db_path);
+    remove(gif);
+    snprintf(gif, sizeof gif, "%s/pictures", dir);
+    rmdir(gif);
+    rmdir(dir);
+}
+
 static void exercise_call_control(int computer) {
     fake_io fake;
     platform io;
@@ -2321,6 +2512,7 @@ int main(void) {
         cmocka_unit_test(session_nmea_ingest),
         cmocka_unit_test(test_session_inhibit_canonical),
         cmocka_unit_test(test_session_mms),
+        cmocka_unit_test(test_session_mms_send),
         cmocka_unit_test(session_call_control),
         cmocka_unit_test(session_forward_setup),
     };

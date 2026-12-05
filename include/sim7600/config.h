@@ -39,6 +39,8 @@ typedef struct {
     char tls_cert[SIM_PATH_MAX];
     char tls_key[SIM_PATH_MAX];
     char mailbox[SIM_NUM_MAX];
+    char mmsc[256];
+    char mms_proxy[128];
     char data_dir[SIM_PATH_MAX];
     char config_dir[SIM_PATH_MAX];
     char db_path[SIM_PATH_MAX];

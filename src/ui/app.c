@@ -262,6 +262,8 @@ struct Ui {
     GtkWidget *set_cert;
     GtkWidget *set_key;
     GtkWidget *set_mailbox;
+    GtkWidget *set_mmsc;
+    GtkWidget *set_mms_proxy;
 };
 
 typedef struct {
@@ -1037,6 +1039,71 @@ static gboolean on_composer_key(GtkEventControllerKey *controller, guint keyval,
     return TRUE;
 }
 
+static int mms_proxy_ok(const char *proxy) {
+    cmd_list list;
+    if (proxy == NULL || proxy[0] == '\0') {
+        return 1;
+    }
+    return http_form_body("POST", "http://mmsc.example", "application/vnd.wap.mms-message", "x", 1, proxy, &list) ==
+           SIM_OK;
+}
+
+static void on_picture_chosen(GtkWidget *widget, int response, gpointer user) {
+    ChatUi *chat = user;
+    if (response == GTK_RESPONSE_ACCEPT && chat->composer != NULL) {
+        GFile *file = NULL;
+        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+        file = gtk_file_chooser_get_file(GTK_FILE_CHOOSER(widget));
+        G_GNUC_END_IGNORE_DEPRECATIONS
+        if (file != NULL) {
+            char *path = g_file_get_path(file);
+            char *caption = buffer_text(chat->composer);
+            if (path != NULL && strlen(path) < SIM_PATH_MAX && caption != NULL && strlen(caption) < SIM_BODY_MAX) {
+                sim_request req = req_kind(REQ_SEND_MMS);
+                sim_copy(req.extra, sizeof req.extra, chat->peer);
+                sim_copy(req.path, sizeof req.path, path);
+                sim_copy(req.text, sizeof req.text, caption);
+                push_req(chat->ui, &req);
+                gtk_text_buffer_set_text(chat->composer, "", -1);
+            } else if (path == NULL || strlen(path) >= SIM_PATH_MAX) {
+                show_notice(chat->ui, "Could not read the picture");
+            } else {
+                show_notice(chat->ui, "That message cannot be sent");
+            }
+            g_free(caption);
+            g_free(path);
+            g_object_unref(file);
+        }
+    }
+    gtk_window_destroy(GTK_WINDOW(widget));
+}
+
+static void on_chat_picture(GtkButton *button, gpointer user) {
+    ChatUi *chat = user;
+    GtkWidget *dialog;
+    GtkFileFilter *filter;
+    (void)button;
+    if (chat->window == NULL) {
+        return;
+    }
+    filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(filter, "Pictures");
+    gtk_file_filter_add_mime_type(filter, "image/png");
+    gtk_file_filter_add_mime_type(filter, "image/jpeg");
+    gtk_file_filter_add_mime_type(filter, "image/gif");
+    gtk_file_filter_add_pattern(filter, "*.png");
+    gtk_file_filter_add_pattern(filter, "*.jpg");
+    gtk_file_filter_add_pattern(filter, "*.jpeg");
+    gtk_file_filter_add_pattern(filter, "*.gif");
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    dialog = gtk_file_chooser_dialog_new("Picture", GTK_WINDOW(chat->window), GTK_FILE_CHOOSER_ACTION_OPEN, "_Cancel",
+                                         GTK_RESPONSE_CANCEL, "_Open", GTK_RESPONSE_ACCEPT, NULL);
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), filter);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+    g_signal_connect(dialog, "response", G_CALLBACK(on_picture_chosen), chat);
+    gtk_window_present(GTK_WINDOW(dialog));
+}
+
 static void on_chat_send(GtkButton *button, gpointer user) {
     (void)button;
     send_chat(user);
@@ -1134,16 +1201,19 @@ static void ensure_chat_window(Ui *ui, int slot, const char *number) {
         GtkWidget *save = gtk_button_new_with_label("Save name");
         GtkWidget *call = gtk_button_new_with_label("Call");
         GtkWidget *del = gtk_button_new_with_label("Delete messages");
+        GtkWidget *picture = gtk_button_new_with_label("Picture");
         GtkWidget *send = gtk_button_new_with_label("Send");
         g_object_set_data(G_OBJECT(save), "name", name);
         g_signal_connect(save, "clicked", G_CALLBACK(on_chat_save_name), chat);
         g_signal_connect(call, "clicked", G_CALLBACK(on_chat_call), chat);
         g_signal_connect(del, "clicked", G_CALLBACK(on_chat_delete), chat);
+        g_signal_connect(picture, "clicked", G_CALLBACK(on_chat_picture), chat);
         g_signal_connect(send, "clicked", G_CALLBACK(on_chat_send), chat);
         gtk_box_append(GTK_BOX(buttons), name);
         gtk_box_append(GTK_BOX(buttons), save);
         gtk_box_append(GTK_BOX(buttons), call);
         gtk_box_append(GTK_BOX(buttons), del);
+        gtk_box_append(GTK_BOX(buttons), picture);
         gtk_box_append(GTK_BOX(buttons), send);
     }
     gtk_box_append(GTK_BOX(box), scrolled(chat->log));
@@ -3088,6 +3158,16 @@ static void on_apply_settings(GtkButton *button, gpointer user) {
         show_notice(ui, "That number is not valid");
         return;
     }
+    if (ui->set_mmsc != NULL && !entry_fits(editable_text(ui->set_mmsc), sizeof ui->cfg->mmsc)) {
+        show_notice(ui, "Set the MMSC address in Settings");
+        return;
+    }
+    if (ui->set_mms_proxy != NULL &&
+        (!entry_fits(editable_text(ui->set_mms_proxy), sizeof ui->cfg->mms_proxy) ||
+         !mms_proxy_ok(editable_text(ui->set_mms_proxy)))) {
+        show_notice(ui, "MMS proxy is not valid");
+        return;
+    }
     g_mutex_lock(&ui->req_mu);
     {
         char new_port[64];
@@ -3129,6 +3209,12 @@ static void on_apply_settings(GtkButton *button, gpointer user) {
     ui->cfg->volume = (int)gtk_range_get_value(GTK_RANGE(ui->set_volume));
     if (ui->set_mailbox != NULL) {
         copy_entry(ui->cfg->mailbox, sizeof ui->cfg->mailbox, ui->set_mailbox);
+    }
+    if (ui->set_mmsc != NULL) {
+        copy_entry(ui->cfg->mmsc, sizeof ui->cfg->mmsc, ui->set_mmsc);
+    }
+    if (ui->set_mms_proxy != NULL) {
+        copy_entry(ui->cfg->mms_proxy, sizeof ui->cfg->mms_proxy, ui->set_mms_proxy);
     }
     ui->cfg->audio_pi = gtk_check_button_get_active(GTK_CHECK_BUTTON(ui->set_audio_pi)) ? 1 : 0;
     copy_choice(ui->cfg->playback, sizeof ui->cfg->playback, ui->set_playback);
@@ -3207,6 +3293,8 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
         ui->set_cert = gtk_entry_new();
         ui->set_key = gtk_entry_new();
         ui->set_mailbox = gtk_entry_new();
+        ui->set_mmsc = gtk_entry_new();
+        ui->set_mms_proxy = gtk_entry_new();
         gtk_check_button_set_group(GTK_CHECK_BUTTON(ui->set_audio_pi), GTK_CHECK_BUTTON(ui->set_audio_hat));
         gtk_scale_set_digits(GTK_SCALE(ui->set_volume), 0);
         gtk_spin_button_set_value(GTK_SPIN_BUTTON(ui->set_baud), g_have_file_modem ? g_file_baud : ui->cfg->baud);
@@ -3239,6 +3327,10 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
         gtk_editable_set_text(GTK_EDITABLE(ui->set_key), ui->cfg->tls_key);
         gtk_entry_set_placeholder_text(GTK_ENTRY(ui->set_mailbox), "Voicemail number");
         gtk_editable_set_text(GTK_EDITABLE(ui->set_mailbox), ui->cfg->mailbox);
+        gtk_entry_set_placeholder_text(GTK_ENTRY(ui->set_mmsc), "http://mmsc");
+        gtk_editable_set_text(GTK_EDITABLE(ui->set_mmsc), ui->cfg->mmsc);
+        gtk_entry_set_placeholder_text(GTK_ENTRY(ui->set_mms_proxy), "host:port");
+        gtk_editable_set_text(GTK_EDITABLE(ui->set_mms_proxy), ui->cfg->mms_proxy);
         g_signal_connect(ui->set_volume, "value-changed", G_CALLBACK(on_volume), ui);
         g_signal_connect(ui->set_audio_hat, "toggled", G_CALLBACK(on_audio), ui);
         g_signal_connect(ui->set_audio_pi, "toggled", G_CALLBACK(on_audio), ui);
@@ -3271,6 +3363,8 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
             gtk_box_append(GTK_BOX(data_body), labeled("Auth", ui->set_auth));
             gtk_box_append(GTK_BOX(data_body), labeled("Route", ui->set_route));
             gtk_box_append(GTK_BOX(data_body), labeled("On quit", ui->set_quit));
+            gtk_box_append(GTK_BOX(data_body), labeled("MMSC", ui->set_mmsc));
+            gtk_box_append(GTK_BOX(data_body), labeled("MMS proxy", ui->set_mms_proxy));
             gtk_box_append(GTK_BOX(accounts_body), labeled("FTP host", ui->set_ftp_host));
             gtk_box_append(GTK_BOX(accounts_body), labeled("FTP user", ui->set_ftp_user));
             gtk_box_append(GTK_BOX(accounts_body), labeled("FTP password", ui->set_ftp_password));

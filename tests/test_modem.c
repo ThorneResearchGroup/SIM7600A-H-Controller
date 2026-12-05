@@ -212,6 +212,36 @@ static void test_modem_commands(void **state) {
     assert_int_equal(http_form("POST", "https://example.com", "X-Test: 1", "hi", &list), SIM_OK);
     assert_int_equal(list.payload_len, 2);
     assert_true(list.prompt >= 0);
+    assert_int_equal(http_form_body("POST", "https://example.com", "application/vnd.wap.mms-message", NULL, 3, NULL, &list),
+                     SIM_ERR);
+    assert_int_equal(http_form_body("POST", "https://example.com", "application/vnd.wap.mms-message", "abc", -1, NULL, &list),
+                     SIM_ERR);
+    assert_int_equal(http_form_body("POST", "https://mmsc.example", "application/vnd.wap.mms-message", "abc", 3, NULL, &list),
+                     SIM_OK);
+    assert_int_equal(list.n, 7);
+    assert_string_equal(list.cmd[0], "AT+HTTPINIT");
+    assert_string_equal(list.cmd[1], "AT+HTTPPARA=\"URL\",\"https://mmsc.example\"");
+    assert_string_equal(list.cmd[2], "AT+HTTPPARA=\"CONTENT\",\"application/vnd.wap.mms-message\"");
+    assert_string_equal(list.cmd[3], "AT+HTTPDATA=3,10000");
+    assert_int_equal(list.prompt, 3);
+    assert_string_equal(list.cmd[4], "AT+HTTPACTION=1");
+    assert_string_equal(list.cmd[5], "AT+HTTPREAD");
+    assert_string_equal(list.cmd[6], "AT+HTTPTERM");
+    assert_int_equal(list.payload_len, 0);
+    assert_int_equal(
+        http_form_body("POST", "https://mmsc.example", "application/vnd.wap.mms-message", "abc", 3, "10.0.0.1:8080", &list),
+        SIM_OK);
+    assert_string_equal(list.cmd[3], "AT+HTTPPARA=\"PROIP\",\"10.0.0.1\"");
+    assert_string_equal(list.cmd[4], "AT+HTTPPARA=\"PROPORT\",\"8080\"");
+    assert_string_equal(list.cmd[5], "AT+HTTPDATA=3,10000");
+    assert_int_equal(list.prompt, 5);
+    assert_int_equal(list.payload_len, 0);
+    assert_int_equal(
+        http_form_body("POST", "https://mmsc.example", "application/vnd.wap.mms-message", "abc", 3, "not-a-proxy", &list),
+        SIM_DENIED);
+    assert_int_equal(http_form("POST", "https://example.com", "X-Test: 1", "hi", &list), SIM_OK);
+    assert_int_equal(list.payload_len, 2);
+    assert_true(list.prompt >= 0);
     assert_int_equal(http_form("PUT", "https://example.com", NULL, NULL, &list), SIM_DENIED);
     assert_int_equal(cmgs_tpdu_len("001122"), 2);
     assert_int_equal(cmgs_tpdu_len("00"), -1);

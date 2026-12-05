@@ -481,6 +481,15 @@ sim_status store_add_mms(store *db, const char *peer, const char *body, const ch
     return add_message(db, peer, "in", body, created, "received", 1, "", "", image, id);
 }
 
+sim_status store_add_outgoing_mms(store *db, const char *peer, const char *body, const char *image, const char *created,
+                                  int64_t *id) {
+    const char *caption = (body == NULL || body[0] == '\0') ? "Picture" : body;
+    if (db != NULL && db->has_image == 0 && image != NULL && image[0] != '\0') {
+        return SIM_ERR;
+    }
+    return add_message(db, peer, "out", caption, created, "sending", 1, "", "", image, id);
+}
+
 sim_status store_add_voicemail(store *db, const char *peer, const char *path, const char *created, int64_t *id) {
     if (bad_text(path, SIM_PATH_MAX)) {
         return SIM_ERR;

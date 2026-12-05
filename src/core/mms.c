@@ -1,6 +1,7 @@
 #include "sim7600/mms.h"
 
 #include "sim7600/str.h"
+#include "sim7600/text.h"
 
 #include <string.h>
 
@@ -519,5 +520,179 @@ sim_status mms_retrieve(const uint8_t *bytes, size_t n, mms_picture *out) {
         }
     }
     finish_caption(out, plain, subject, saw_html);
+    return SIM_OK;
+}
+
+static int put_u8(uint8_t *out, size_t cap, size_t *used, uint8_t value) {
+    if (*used >= cap) {
+        return -1;
+    }
+    out[(*used)++] = value;
+    return 0;
+}
+
+static int put_mem(uint8_t *out, size_t cap, size_t *used, const void *data, size_t n) {
+    if (n > cap - *used) {
+        return -1;
+    }
+    if (n > 0 && data != NULL) {
+        memcpy(out + *used, data, n);
+    }
+    *used += n;
+    return 0;
+}
+
+static int put_uintvar(uint8_t *out, size_t cap, size_t *used, size_t value) {
+    size_t n = 1;
+    size_t rest = value;
+    size_t i;
+    while (rest >= 128 && n < 5) {
+        rest >>= 7;
+        n++;
+    }
+    if (*used + n > cap) {
+        return -1;
+    }
+    for (i = 0; i < n; i++) {
+        size_t shift = (n - 1 - i) * 7;
+        uint8_t byte = (uint8_t)((value >> shift) & 0x7f);
+        if (i + 1 < n) {
+            byte |= 0x80;
+        }
+        out[(*used)++] = byte;
+    }
+    return 0;
+}
+
+static int put_part(uint8_t *out, size_t cap, size_t *used, const uint8_t *hdr, size_t hlen, const uint8_t *data,
+                    size_t dlen) {
+    if (put_uintvar(out, cap, used, hlen) != 0 || put_uintvar(out, cap, used, dlen) != 0) {
+        return -1;
+    }
+    if (put_mem(out, cap, used, hdr, hlen) != 0 || put_mem(out, cap, used, data, dlen) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+sim_status mms_build_send(const char *to, const char *text, const uint8_t *image, size_t image_len, int image_kind,
+                          uint8_t *out, size_t cap, size_t *out_len) {
+    char norm[SIM_NUM_MAX];
+    char addr[SIM_NUM_MAX + 16];
+    size_t used = 0;
+    size_t text_n = 0;
+    size_t parts = 0;
+    uint8_t img_hdr[16];
+    size_t img_hlen = 0;
+    int have_text;
+    int have_image;
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    if (to == NULL || out == NULL || out_len == NULL || cap == 0) {
+        return SIM_ERR;
+    }
+    if (text == NULL) {
+        text = "";
+    }
+    text_n = strlen(text);
+    have_text = text_n > 0;
+    have_image = image_len > 0;
+    if (!have_text && !have_image) {
+        return SIM_ERR;
+    }
+    if (have_image && image == NULL) {
+        return SIM_ERR;
+    }
+    if (have_image) {
+        if (image_kind == MMS_IMG_GIF) {
+            img_hdr[0] = 0x9d;
+            img_hlen = 1;
+        } else if (image_kind == MMS_IMG_JPEG) {
+            img_hdr[0] = 0x9e;
+            img_hlen = 1;
+        } else if (image_kind == MMS_IMG_PNG) {
+            memcpy(img_hdr, "image/png", 10);
+            img_hlen = 10;
+        } else {
+            return SIM_ERR;
+        }
+    }
+    if (number_normalize(to, norm, sizeof norm) != SIM_OK) {
+        return SIM_ERR;
+    }
+    if (strlen(norm) + 11 >= sizeof addr) {
+        return SIM_ERR;
+    }
+    memcpy(addr, norm, strlen(norm));
+    memcpy(addr + strlen(norm), "/TYPE=PLMN", 11);
+    if (put_u8(out, cap, &used, 0x8c) != 0 || put_u8(out, cap, &used, 0x80) != 0) {
+        return SIM_TRUNCATED;
+    }
+    if (put_u8(out, cap, &used, 0x98) != 0 || put_u8(out, cap, &used, 0x31) != 0 || put_u8(out, cap, &used, 0x00) != 0) {
+        return SIM_TRUNCATED;
+    }
+    if (put_u8(out, cap, &used, 0x8d) != 0 || put_u8(out, cap, &used, 0x90) != 0) {
+        return SIM_TRUNCATED;
+    }
+    if (put_u8(out, cap, &used, 0x97) != 0 || put_mem(out, cap, &used, addr, strlen(addr) + 1) != 0) {
+        return SIM_TRUNCATED;
+    }
+    parts = (have_text ? 1u : 0u) + (have_image ? 1u : 0u);
+    if (put_u8(out, cap, &used, 0x84) != 0 || put_u8(out, cap, &used, 0xa3) != 0 ||
+        put_uintvar(out, cap, &used, parts) != 0) {
+        return SIM_TRUNCATED;
+    }
+    if (have_text) {
+        uint8_t plain = 0x83;
+        if (put_part(out, cap, &used, &plain, 1, (const uint8_t *)text, text_n) != 0) {
+            return SIM_TRUNCATED;
+        }
+    }
+    if (have_image && put_part(out, cap, &used, img_hdr, img_hlen, image, image_len) != 0) {
+        return SIM_TRUNCATED;
+    }
+    *out_len = used;
+    return SIM_OK;
+}
+
+sim_status mms_send_status(const uint8_t *bytes, size_t n) {
+    size_t pos = 0;
+    int saw_type = 0;
+    int saw_status = 0;
+    int status = -1;
+    if (bytes == NULL || n < 2) {
+        return SIM_ERR;
+    }
+    while (pos < n) {
+        uint8_t field;
+        if (bytes[pos] < 0x80) {
+            break;
+        }
+        field = bytes[pos++];
+        if (pos >= n) {
+            return SIM_ERR;
+        }
+        if (field == 0x8c) {
+            if (bytes[pos] != 0x81) {
+                return SIM_ERR;
+            }
+            saw_type = 1;
+            pos++;
+            continue;
+        }
+        if (field == 0x92) {
+            status = bytes[pos];
+            saw_status = 1;
+            pos++;
+            continue;
+        }
+        if (skip_value(bytes, n, &pos) != 0) {
+            return SIM_ERR;
+        }
+    }
+    if (!saw_type || !saw_status || status != 0x80) {
+        return SIM_ERR;
+    }
     return SIM_OK;
 }

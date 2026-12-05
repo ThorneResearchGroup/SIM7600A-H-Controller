@@ -1431,6 +1431,7 @@ static void session_nmea_ingest(void **state) {
         assert_true(frm < reg);
     }
     assert_int_equal(fake.pcm_starts, 1);
+#pragma message "pcm frame clock"
     printf("pcm frame clock\n");
     session_info_copy(modem, &info);
     assert_int_equal(info.connected, 1);

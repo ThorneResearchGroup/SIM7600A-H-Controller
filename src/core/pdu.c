@@ -342,6 +342,9 @@ static void parse_udh(const uint8_t *ud, size_t ud_n, pdu_message *out, size_t *
             out->ref = (ud[i + 2] << 8) | ud[i + 3];
             out->total = ud[i + 4];
             out->seq = ud[i + 5];
+        } else if (iei == 0x05 && ielen == 4) {
+            out->dest_port = (ud[i + 2] << 8) | ud[i + 3];
+            out->orig_port = (ud[i + 4] << 8) | ud[i + 5];
         }
         i += 2 + ielen;
     }
@@ -467,6 +470,16 @@ sim_status pdu_decode(const char *hex, pdu_message *out) {
     }
     if (skip_oct > udl || udl > ud_octets) {
         return SIM_TRUNCATED;
+    }
+    {
+        size_t ncopy = udl - skip_oct;
+        if (ncopy > sizeof out->ud_raw) {
+            ncopy = sizeof out->ud_raw;
+        }
+        if (ncopy > 0) {
+            memcpy(out->ud_raw, ud + skip_oct, ncopy);
+        }
+        out->ud_raw_len = (int)ncopy;
     }
     return hex_encode(ud + skip_oct, udl - skip_oct, out->text, sizeof out->text);
 }

@@ -6,6 +6,7 @@
 #include "sim7600/at.h"
 #include "sim7600/log.h"
 #include "sim7600/mm.h"
+#include "sim7600/mms.h"
 #include "sim7600/pdu.h"
 #include "sim7600/ports.h"
 #include "sim7600/sms.h"
@@ -18,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #define SCRIPT_MAX 32
 #define REQ_Q 8
@@ -51,7 +53,8 @@ enum {
     ACT_SOCK,
     ACT_QUIT,
     ACT_USER,
-    ACT_MAINT
+    ACT_MAINT,
+    ACT_MMS
 };
 
 enum {
@@ -87,6 +90,18 @@ typedef struct {
     char refs[64];
     int live;
 } report_slot;
+
+#define MMS_Q 4
+#define MMS_URL 480
+
+typedef struct {
+    int bring;
+    int kind;
+    int nindex;
+    int indexes[SIM_PARTS_MAX];
+    char peer[SIM_NUM_MAX];
+    char url[MMS_URL];
+} mms_job;
 
 struct session {
     platform io;
@@ -197,6 +212,20 @@ struct session {
     int search_on;
     char search_pat[256];
     unsigned rev;
+    int mms_on;
+    int mms_fetch;
+    int mms_step;
+    int mms_bring;
+    int mms_kind;
+    int mms_stored;
+    int mms_seq;
+    int mms_nindex;
+    int mms_indexes[SIM_PARTS_MAX];
+    char mms_peer[SIM_NUM_MAX];
+    char mms_url[MMS_URL];
+    int64_t mms_id;
+    int mms_q_n;
+    mms_job mms_q[MMS_Q];
 };
 
 static const int k_backoff[] = {1000, 2000, 4000, 8000, 15000};
@@ -218,6 +247,11 @@ static void begin_connect(session *s);
 static void finish_sms(session *s);
 static void script_finished(session *s);
 static sim_status load_stage(session *s, const char *path);
+static int begin_filled(session *s, int act);
+static void adopt_list(session *s, const cmd_list *list, int timeout_ms);
+static int start_mms_http(session *s);
+static int start_mms_down(session *s);
+static void mms_store_fallback(session *s, const char *err);
 
 static void bump_rev(session *s) {
     pthread_mutex_lock(&s->mu);
@@ -495,6 +529,10 @@ static void drop_link(session *s, const char *msg) {
     s->expect_pdu = 0;
     s->inbox_n = 0;
     s->del_n = 0;
+    s->mms_on = 0;
+    s->mms_fetch = 0;
+    s->mms_q_n = 0;
+    s->mms_stored = 0;
     sms_assembly_clear(&s->assembly);
     free_stage(s);
     free_snap(s);
@@ -511,6 +549,15 @@ static void fail_action(session *s, const char *msg) {
     if (s->act == ACT_SMS_SEND) {
         s->sms_failed = 1;
         finish_sms(s);
+        return;
+    }
+    if (s->act == ACT_MMS) {
+        if (!s->mms_stored) {
+            mms_store_fallback(s, msg != NULL ? msg : "Modem command failed");
+        }
+        s->mms_on = 0;
+        s->mms_fetch = 0;
+        go_ready(s);
         return;
     }
     if (init && s->act == ACT_INIT) {
@@ -906,6 +953,297 @@ static void on_status_report(session *s, const pdu_message *msg) {
     }
 }
 
+static void mms_queue_delete(session *s) {
+    int i;
+    if (s->sync_mem == 2) {
+        s->mms_nindex = 0;
+        return;
+    }
+    for (i = 0; i < s->mms_nindex; i++) {
+        queue_push(s->delq, &s->del_n, MAINT_MAX, s->mms_indexes[i]);
+    }
+    s->mms_nindex = 0;
+}
+
+static void mms_note(session *s, const char *body) {
+    char who[SIM_NAME_MAX];
+    char line[128];
+    int focused = numbers_same(s->focus_peer, s->mms_peer);
+    if (s->db != NULL) {
+        store_set_unread(s->db, s->mms_peer, focused ? 0 : 1);
+    }
+    log_sms_line(s->mms_peer, body != NULL ? strlen(body) : 0, line, sizeof line);
+    log_msg(s, line);
+    if (notify_should(focused)) {
+        contact_label(s, s->mms_peer, who, sizeof who);
+        emit(s, EV_NOTIFY, who, s->mms_peer, 0, 0, s->mms_id);
+    }
+    emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
+}
+
+static void mms_store_fallback(session *s, const char *err) {
+    char when[40];
+    const char *why = err != NULL && err[0] != '\0' ? err : "Picture message";
+    if (s->mms_stored) {
+        return;
+    }
+    iso_now(s, when, sizeof when);
+    if (when[0] == '\0') {
+        sim_copy(when, sizeof when, "1970-01-01T00:00:00Z");
+    }
+    if (s->db == NULL || s->mms_peer[0] == '\0' ||
+        store_add_message(s->db, s->mms_peer, "in", "Picture message", when, "received", 1, "", &s->mms_id) != SIM_OK) {
+        emit(s, EV_ERROR, why, NULL, 0, 0, 0);
+        return;
+    }
+    s->mms_stored = 1;
+    mms_queue_delete(s);
+    emit(s, EV_ERROR, why, NULL, 0, 0, 0);
+    mms_note(s, "Picture message");
+}
+
+static void mms_store_picture(session *s, const char *body, const char *image, const char *err) {
+    char when[40];
+    const char *use_image = image != NULL ? image : "";
+    if (s->mms_stored) {
+        return;
+    }
+    iso_now(s, when, sizeof when);
+    if (when[0] == '\0') {
+        sim_copy(when, sizeof when, "1970-01-01T00:00:00Z");
+    }
+    if (s->db == NULL || s->mms_peer[0] == '\0' || body == NULL || body[0] == '\0' ||
+        store_add_mms(s->db, s->mms_peer, body, use_image, when, &s->mms_id) != SIM_OK) {
+        mms_store_fallback(s, err != NULL && err[0] != '\0' ? err : "Could not save the picture");
+        return;
+    }
+    s->mms_stored = 1;
+    mms_queue_delete(s);
+    if (err != NULL && err[0] != '\0') {
+        emit(s, EV_ERROR, err, NULL, 0, 0, 0);
+    }
+    mms_note(s, body);
+}
+
+static int save_picture(session *s, const uint8_t *img, size_t n, int kind, char *path, size_t path_n) {
+    char dir[SIM_PATH_MAX];
+    const char *ext = "gif";
+    int64_t stamp = 0;
+    int wrote;
+    FILE *fp;
+    if (kind == MMS_IMG_JPEG) {
+        ext = "jpg";
+    } else if (kind == MMS_IMG_PNG) {
+        ext = "png";
+    }
+    if (s->cfg.data_dir[0] == '\0' || img == NULL || n == 0 || path == NULL || path_n == 0) {
+        return -1;
+    }
+    wrote = snprintf(dir, sizeof dir, "%s/pictures", s->cfg.data_dir);
+    if (wrote < 0 || (size_t)wrote >= sizeof dir) {
+        return -1;
+    }
+    if (s->io.mkdirs != NULL && s->io.mkdirs(s->io.ctx, dir, 0700) != 0) {
+        return -1;
+    }
+    if (s->io.mono_ms != NULL) {
+        stamp = s->io.mono_ms(s->io.ctx);
+    }
+    s->mms_seq++;
+    wrote = snprintf(path, path_n, "%s/%lld-%d.%s", dir, (long long)stamp, s->mms_seq, ext);
+    if (wrote < 0 || (size_t)wrote >= path_n) {
+        return -1;
+    }
+    if (s->io.write_file != NULL) {
+        return s->io.write_file(s->io.ctx, path, img, n, 0600) == 0 ? 0 : -1;
+    }
+    fp = fopen(path, "wb");
+    if (fp == NULL) {
+        return -1;
+    }
+    if (fwrite(img, 1, n, fp) != n) {
+        fclose(fp);
+        remove(path);
+        return -1;
+    }
+    if (fclose(fp) != 0) {
+        remove(path);
+        return -1;
+    }
+    chmod(path, 0600);
+    return 0;
+}
+
+static void mms_finish_http(session *s) {
+    mms_picture pic;
+    char path[SIM_PATH_MAX];
+    path[0] = '\0';
+    if (s->mms_stored) {
+        return;
+    }
+    if (s->http == NULL || s->http_len == 0 || mms_retrieve((const uint8_t *)s->http, s->http_len, &pic) != SIM_OK) {
+        mms_store_fallback(s, "Could not read the picture message");
+        return;
+    }
+    if (pic.image != NULL && pic.image_len > 0 &&
+        save_picture(s, pic.image, pic.image_len, pic.image_kind, path, sizeof path) != 0) {
+        mms_store_picture(s, pic.text, "", "Could not save the picture");
+        return;
+    }
+    mms_store_picture(s, pic.text, path, NULL);
+}
+
+static void mms_take_indexes(session *s, const int *indexes, int nindex) {
+    int i;
+    s->mms_nindex = 0;
+    if (indexes == NULL || nindex <= 0) {
+        return;
+    }
+    if (nindex > SIM_PARTS_MAX) {
+        nindex = SIM_PARTS_MAX;
+    }
+    for (i = 0; i < nindex; i++) {
+        s->mms_indexes[i] = indexes[i];
+    }
+    s->mms_nindex = nindex;
+}
+
+static void mms_enqueue(session *s, int bring, int kind, const char *url) {
+    mms_job *job;
+    if (s->mms_q_n >= MMS_Q) {
+        mms_store_fallback(s, "Picture message");
+        return;
+    }
+    job = &s->mms_q[s->mms_q_n];
+    memset(job, 0, sizeof(*job));
+    job->bring = bring;
+    job->kind = kind;
+    job->nindex = s->mms_nindex;
+    if (s->mms_nindex > 0) {
+        memcpy(job->indexes, s->mms_indexes, (size_t)s->mms_nindex * sizeof job->indexes[0]);
+    }
+    sim_copy(job->peer, sizeof job->peer, s->mms_peer);
+    sim_copy(job->url, sizeof job->url, url);
+    s->mms_q_n++;
+    s->mms_nindex = 0;
+}
+
+static int start_mms_http(session *s) {
+    cmd_list list;
+    sim_status st;
+    commands_reset(s);
+    http_reset(s);
+    s->mms_fetch = 1;
+    s->mms_step = 2;
+    st = http_form("GET", s->mms_url, NULL, NULL, &list);
+    if (st != SIM_OK) {
+        s->mms_fetch = 0;
+        mms_store_fallback(s, st == SIM_TRUNCATED ? "HTTP body is too long" : "HTTP request was rejected");
+        return -1;
+    }
+    adopt_list(s, &list, 60000);
+    return begin_filled(s, ACT_MMS) == 0 ? 0 : -1;
+}
+
+static int start_mms_down(session *s) {
+    cmd_list list;
+    commands_reset(s);
+    s->mms_fetch = 0;
+    s->mms_step = 3;
+    if (data_down_plan(s->mms_kind, &list) != SIM_OK) {
+        return -1;
+    }
+    adopt_list(s, &list, 30000);
+    return begin_filled(s, ACT_MMS) == 0 ? 0 : -1;
+}
+
+static void mms_begin_job(session *s, const mms_job *job) {
+    cmd_list list;
+    s->mms_on = 1;
+    s->mms_stored = 0;
+    s->mms_fetch = 0;
+    s->mms_bring = job->bring;
+    s->mms_kind = job->kind;
+    s->mms_id = 0;
+    sim_copy(s->mms_peer, sizeof s->mms_peer, job->peer);
+    sim_copy(s->mms_url, sizeof s->mms_url, job->url);
+    mms_take_indexes(s, job->indexes, job->nindex);
+    if (job->bring) {
+        if (data_up_plan(&s->cfg, job->kind, &list) != SIM_OK) {
+            mms_store_fallback(s, "Could not build the data commands");
+            s->mms_on = 0;
+            return;
+        }
+        commands_reset(s);
+        http_reset(s);
+        s->mms_step = 1;
+        adopt_list(s, &list, 60000);
+        if (begin_filled(s, ACT_MMS) != 0 && !s->mms_stored) {
+            mms_store_fallback(s, "AT command was rejected");
+            s->mms_on = 0;
+        }
+        return;
+    }
+    if (start_mms_http(s) != 0) {
+        s->mms_on = 0;
+    }
+}
+
+static void try_mms(session *s) {
+    mms_job job;
+    if (s->mms_on || s->mms_q_n <= 0) {
+        return;
+    }
+    if (s->phase != PH_READY || !s->info.connected || s->pin_wait || s->info.paused) {
+        return;
+    }
+    if (s->req_count > 0 || (s->at != NULL && at_busy(s->at))) {
+        return;
+    }
+    job = s->mms_q[0];
+    if (s->mms_q_n > 1) {
+        memmove(&s->mms_q[0], &s->mms_q[1], (size_t)(s->mms_q_n - 1) * sizeof s->mms_q[0]);
+    }
+    s->mms_q_n--;
+    mms_begin_job(s, &job);
+}
+
+static void begin_picture(session *s, const pdu_message *msg, const int *indexes, int nindex) {
+    char url[MMS_URL];
+    char from[64];
+    char norm[SIM_NUM_MAX];
+    int bring;
+    mms_take_indexes(s, indexes, nindex);
+    s->mms_stored = 0;
+    s->mms_id = 0;
+    url[0] = '\0';
+    from[0] = '\0';
+    if (mms_notification(msg->ud_raw, (size_t)msg->ud_raw_len, url, sizeof url, from, sizeof from) != SIM_OK ||
+        url[0] == '\0') {
+        sim_copy(s->mms_peer, sizeof s->mms_peer, msg->number);
+        mms_store_fallback(s, "Could not read the picture message");
+        return;
+    }
+    if (number_normalize(from, norm, sizeof norm) == SIM_OK) {
+        sim_copy(s->mms_peer, sizeof s->mms_peer, norm);
+    } else {
+        sim_copy(s->mms_peer, sizeof s->mms_peer, msg->number);
+    }
+    if (s->mms_peer[0] == '\0') {
+        return;
+    }
+    if (s->info.data_up && !s->info.data_internal) {
+        mms_store_fallback(s, "Start the modem data stack first");
+        return;
+    }
+    if (!s->info.data_internal && s->internal_kind != 1 && s->internal_kind != 2) {
+        mms_store_fallback(s, "This modem does not support that tool");
+        return;
+    }
+    bring = s->info.data_internal ? 0 : 1;
+    mms_enqueue(s, bring, s->internal_kind, url);
+}
+
 static void on_deliver(session *s, const pdu_message *msg) {
     char text[SIM_BODY_MAX];
     int indexes[SIM_PARTS_MAX];
@@ -919,6 +1257,10 @@ static void on_deliver(session *s, const pdu_message *msg) {
     }
     if (assembled != SMS_DONE) {
         emit(s, EV_ERROR, "A multipart SMS was dropped", NULL, 0, 0, 0);
+        return;
+    }
+    if (!msg->has_concat && mms_is_notification(msg->ud_raw, (size_t)msg->ud_raw_len, msg->dest_port)) {
+        begin_picture(s, msg, indexes, nindex);
         return;
     }
     if (s->db != NULL && msg->number[0] != '\0') {
@@ -1312,6 +1654,15 @@ static void on_line(session *s, const char *line) {
     }
     if (tag == TAG_PROBE && s->script_i >= 0 && s->script_i < s->script_n && sim_has(s->script[s->script_i].cmd, "CIPOPEN")) {
         note_cip_range(s, line);
+        return;
+    }
+    if (s->mms_fetch && sim_has(line, "+HTTPREAD:")) {
+        const char *mark = strchr(line, ':');
+        int nbytes = mark != NULL ? atoi(mark + 1) : 0;
+        http_reset(s);
+        if (nbytes > 0) {
+            (void)at_want_payload(s->at, (size_t)nbytes);
+        }
         return;
     }
     if (tag == TAG_HTTPREAD || s->act == ACT_HTTP) {
@@ -1708,6 +2059,24 @@ static void on_error(session *s, const at_event *ev) {
         finish_sms(s);
         return;
     }
+    if (s->act == ACT_MMS) {
+        if (!s->mms_stored) {
+            mms_store_fallback(s, text);
+        }
+        s->mms_fetch = 0;
+        if (s->mms_bring && s->mms_step == 2 && start_mms_down(s) == 0) {
+            return;
+        }
+        if (s->mms_step == 3 && s->mms_bring) {
+            s->info.data_up = 0;
+            s->info.data_internal = 0;
+            s->info.data_ip[0] = '\0';
+        }
+        s->mms_on = 0;
+        free_stage(s);
+        go_ready(s);
+        return;
+    }
     if (s->act == ACT_INIT) {
         drop_link(s, text);
         return;
@@ -1762,7 +2131,7 @@ static void handle_at(session *s, const at_event *ev) {
         return;
     }
     if (ev->kind == AT_DATA || ev->kind == AT_PAYLOAD) {
-        if (s->act == ACT_HTTP && ev->raw_len > 0) {
+        if ((s->act == ACT_HTTP || (s->act == ACT_MMS && s->mms_fetch)) && ev->raw_len > 0) {
             http_append_bytes(s, ev->raw, ev->raw_len);
         }
         if (s->info.paused && ev->raw_len > 0) {
@@ -1980,6 +2349,44 @@ static void script_finished(session *s) {
         emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
     } else if (act == ACT_SMS_SYNC && s->sync_step == 0) {
         emit(s, EV_REFRESH, "SMS sync finished", NULL, 0, 0, 0);
+    } else if (act == ACT_MMS) {
+        if (s->mms_step == 1) {
+            s->info.data_up = 1;
+            s->info.data_internal = 1;
+            if (start_mms_http(s) != 0) {
+                if (s->mms_bring && start_mms_down(s) == 0) {
+                    return;
+                }
+                s->mms_on = 0;
+                s->mms_fetch = 0;
+                go_ready(s);
+            }
+            return;
+        }
+        if (s->mms_step == 2) {
+            s->mms_fetch = 0;
+            mms_finish_http(s);
+            if (s->mms_bring && start_mms_down(s) == 0) {
+                return;
+            }
+            s->mms_on = 0;
+            go_ready(s);
+            return;
+        }
+        if (s->mms_step == 3) {
+            if (s->mms_bring) {
+                s->info.data_up = 0;
+                s->info.data_internal = 0;
+                s->info.data_ip[0] = '\0';
+            }
+            s->mms_on = 0;
+            s->mms_fetch = 0;
+            go_ready(s);
+            return;
+        }
+        s->mms_on = 0;
+        go_ready(s);
+        return;
     }
     go_ready(s);
 }
@@ -3139,6 +3546,12 @@ static void drive(session *s) {
             return;
         }
         if (pump_maint(s)) {
+            return;
+        }
+        if (s->phase == PH_READY) {
+            try_mms(s);
+        }
+        if (s->phase != PH_READY) {
             return;
         }
         maybe_status(s);

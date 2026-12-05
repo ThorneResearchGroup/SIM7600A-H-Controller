@@ -30,6 +30,7 @@ set(SIM_CORE_SOURCES
     src/core/wav.c
     src/core/gsm7.c
     src/core/pdu.c
+    src/core/mms.c
     src/core/sms.c
     src/core/at.c
     src/core/ports.c

@@ -55,6 +55,11 @@ typedef struct {
     int pcm_to_modem;
     int pcm_from_dev;
     int pcm_reg_error;
+    int pcm_frm_error;
+    int pcm_short;
+    int pcm_zero_left;
+    uint8_t pcm_acc[320];
+    int pcm_acc_n;
     int ccfc_error;
     int radio_error;
     int pcm_last_n;
@@ -282,6 +287,8 @@ static void reply_for(fake_io *fake, const char *cmd) {
             fake->clcc[0] = '\0';
         }
         queue_text(fake, "\r\nOK\r\n");
+    } else if (fake->pcm_frm_error && strcmp(cmd, "AT+CPCMFRM=0") == 0) {
+        queue_text(fake, "\r\nERROR\r\n");
     } else if (fake->pcm_reg_error && strncmp(cmd, "AT+CPCMREG=", 11) == 0) {
         queue_text(fake, "\r\nERROR\r\n");
     } else if (fake->ccfc_error && strncmp(cmd, "AT+CCFC=", 8) == 0) {
@@ -345,12 +352,29 @@ static int fake_write(void *ctx, int fd, const void *data, size_t n) {
     const char *bytes = data;
     size_t i;
     if (fake->pcm_fd_set && fd == fake->pcm_fd) {
-        if (n == 320) {
-            memcpy(fake->pcm_last, data, 320);
-            fake->pcm_last_n = 320;
+        size_t take = n;
+        if (fake->pcm_zero_left > 0) {
+            fake->pcm_zero_left--;
+            return 0;
         }
-        fake->pcm_to_modem += (int)n;
-        return (int)n;
+        if (fake->pcm_short > 0 && take > (size_t)fake->pcm_short) {
+            take = (size_t)fake->pcm_short;
+        }
+        if (fake->pcm_acc_n < 320) {
+            int room = 320 - fake->pcm_acc_n;
+            int copy = (int)take < room ? (int)take : room;
+            if (copy > 0) {
+                memcpy(fake->pcm_acc + fake->pcm_acc_n, data, (size_t)copy);
+                fake->pcm_acc_n += copy;
+            }
+        }
+        fake->pcm_to_modem += (int)take;
+        if (fake->pcm_acc_n == 320) {
+            memcpy(fake->pcm_last, fake->pcm_acc, 320);
+            fake->pcm_last_n = 320;
+            fake->pcm_acc_n = 0;
+        }
+        return (int)take;
     }
     (void)fd;
     if (fake->bin_left > 0) {
@@ -1392,13 +1416,23 @@ static void session_nmea_ingest(void **state) {
     assert_int_equal(fake.pcm_starts, 0);
     queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
     for (i = 0; i < 40; i++) {
+        const char *frm = strstr(fake.sent, "AT+CPCMFRM=0\n");
+        const char *reg = strstr(fake.sent, "AT+CPCMREG=1\n");
         session_poll(modem, &ev);
-        if (strstr(fake.sent, "AT+CPCMREG=1\n") != NULL && fake.pcm_starts == 1) {
+        if (frm != NULL && reg != NULL && frm < reg && fake.pcm_starts == 1) {
             break;
         }
     }
-    assert_non_null(strstr(fake.sent, "AT+CPCMREG=1\n"));
+    {
+        const char *frm = strstr(fake.sent, "AT+CPCMFRM=0\n");
+        const char *reg = strstr(fake.sent, "AT+CPCMREG=1\n");
+        assert_non_null(frm);
+        assert_non_null(reg);
+        assert_true(frm < reg);
+    }
     assert_int_equal(fake.pcm_starts, 1);
+#pragma message "pcm frame clock"
+    printf("pcm frame clock\n");
     session_info_copy(modem, &info);
     assert_int_equal(info.connected, 1);
     assert_int_equal(info.call_state, 2);
@@ -1414,11 +1448,63 @@ static void session_nmea_ingest(void **state) {
     session_on_pcm(modem, frame, 16);
     assert_int_equal(fake.pcm_to_dev, 0);
     assert_int_equal(fake.pcm_to_modem, 0);
+    assert_int_equal(session_pcm_uplink(modem, NULL), 320);
+    assert_int_equal(fake.pcm_to_dev, 0);
+    assert_int_equal(fake.pcm_from_dev, 320);
+    assert_int_equal(fake.pcm_to_modem, 320);
+    assert_int_equal(fake.pcm_last_n, 320);
+    assert_int_equal(fake.pcm_last[0], 0x11);
+    assert_int_equal(fake.pcm_last[319], 0x11);
     session_on_pcm(modem, frame, 320);
     assert_int_equal(fake.pcm_to_dev, 320);
     assert_int_equal(fake.pcm_from_dev, 320);
     assert_int_equal(fake.pcm_to_modem, 320);
     assert_int_equal(fake.read_pcm, 0);
+    fake.pcm_short = 11;
+    fake.pcm_zero_left = 1;
+    fake.pcm_from_dev = 0;
+    fake.pcm_to_modem = 0;
+    fake.pcm_last_n = 0;
+    fake.pcm_acc_n = 0;
+    assert_int_equal(session_pcm_uplink(modem, NULL), 320);
+    assert_int_equal(fake.pcm_to_modem, 320);
+    assert_int_equal(fake.pcm_from_dev, 320);
+    assert_int_equal(fake.pcm_last_n, 320);
+    assert_int_equal(fake.pcm_last[0], 0x11);
+    assert_int_equal(fake.pcm_last[160], 0x11);
+    assert_int_equal(fake.pcm_last[319], 0x11);
+    fake.pcm_short = 0;
+    fake.pcm_zero_left = 0;
+    {
+        uint8_t rest[640];
+        uint8_t got[320];
+        uint8_t chunk[400];
+        size_t len = 0;
+        size_t used = 9;
+        memset(chunk, 0x5a, sizeof chunk);
+        memset(rest, 0xee, sizeof rest);
+        assert_int_equal(pcm_collect(rest, &len, sizeof rest, chunk, 100, &used, got), 0);
+        assert_int_equal(len, 100);
+        assert_int_equal(used, 100);
+        assert_int_equal(rest[0], 0x5a);
+        assert_int_equal(rest[99], 0x5a);
+        used = 9;
+        assert_int_equal(pcm_collect(rest, &len, sizeof rest, chunk, 0, &used, got), 0);
+        assert_int_equal(len, 100);
+        assert_int_equal(used, 0);
+        assert_int_equal(rest[0], 0x5a);
+        assert_int_equal(rest[99], 0x5a);
+        assert_int_equal(pcm_collect(rest, &len, sizeof rest, chunk, 300, &used, got), 1);
+        assert_int_equal(len, 80);
+        assert_int_equal(got[0], 0x5a);
+        assert_int_equal(got[319], 0x5a);
+        assert_int_equal(rest[0], 0x5a);
+        assert_int_equal(rest[79], 0x5a);
+        used = 9;
+        assert_int_equal(pcm_collect(rest, &len, sizeof rest, NULL, 0, &used, got), 0);
+        assert_int_equal(len, 80);
+        assert_int_equal(used, 0);
+    }
 
     clear_sent(&fake);
     memset(&req, 0, sizeof req);
@@ -1437,6 +1523,7 @@ static void session_nmea_ingest(void **state) {
         const char *reg = chup != NULL ? strstr(chup, "AT+CPCMREG=0\n") : NULL;
         assert_non_null(chup);
         assert_non_null(reg);
+        assert_null(strstr(fake.sent, "AT+CPCMFRM"));
     }
     assert_int_equal(fake.pcm_starts, 1);
     assert_int_equal(fake.pcm_stops, 1);
@@ -1505,6 +1592,64 @@ static void session_nmea_ingest(void **state) {
         }
     }
     fake.pcm_reg_error = 0;
+    fake.pcm_frm_error = 1;
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_ANSWER;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    {
+        int errors = 0;
+        int starts = fake.pcm_starts;
+        info.call_state = 0;
+        for (i = 0; i < 40; i++) {
+            if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR) {
+                errors++;
+            }
+            session_info_copy(modem, &info);
+            if (info.call_state == 2) {
+                break;
+            }
+        }
+        assert_int_equal(info.call_state, 2);
+        assert_int_equal(errors, 0);
+        queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
+        for (i = 0; i < 40; i++) {
+            const char *reg = strstr(fake.sent, "AT+CPCMREG=1\n");
+            if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR) {
+                errors++;
+            }
+            session_info_copy(modem, &info);
+            if (reg != NULL && fake.pcm_starts > starts) {
+                break;
+            }
+        }
+        assert_int_equal(errors, 0);
+        assert_int_equal(info.connected, 1);
+        assert_int_equal(info.call_state, 2);
+        assert_true(fake.pcm_starts > starts);
+        {
+            const char *frm = strstr(fake.sent, "AT+CPCMFRM=0\n");
+            const char *reg = strstr(fake.sent, "AT+CPCMREG=1\n");
+            assert_non_null(frm);
+            assert_non_null(reg);
+            assert_true(frm < reg);
+        }
+    }
+    fake.pcm_frm_error = 0;
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HANGUP;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_state == 0) {
+            break;
+        }
+    }
+    assert_int_equal(info.call_state, 0);
+    assert_non_null(strstr(fake.sent, "AT+CPCMREG=0\n"));
+    assert_null(strstr(fake.sent, "AT+CPCMFRM"));
     clear_sent(&fake);
     memset(&req, 0, sizeof req);
     req.kind = REQ_DIAL;
@@ -2363,6 +2508,7 @@ static void exercise_call_control(int computer) {
     int saw_normal;
     int dev_before;
     int from_before;
+    int modem_before;
     memset(&fake, 0, sizeof fake);
     arm_platform(&io, &fake);
     if (computer) {
@@ -2425,13 +2571,19 @@ static void exercise_call_control(int computer) {
             }
         }
         assert_int_equal(fake.pcm_starts, 1);
+        assert_non_null(strstr(fake.sent, "AT+CPCMFRM=0\n"));
+        assert_true(strstr(fake.sent, "AT+CPCMFRM=0\n") < strstr(fake.sent, "AT+CPCMREG=1\n"));
         assert_non_null(strstr(fake.sent, "AT+CPCMREG=1\n"));
         memset(frame, 0x22, sizeof frame);
         fake.pcm_to_dev = 0;
         fake.pcm_from_dev = 0;
+        fake.pcm_to_modem = 0;
         fake.pcm_last_n = 0;
         session_on_pcm(modem, frame, 320);
         assert_int_equal(fake.pcm_to_dev, 320);
+        assert_int_equal(fake.pcm_from_dev, 0);
+        assert_int_equal(fake.pcm_to_modem, 0);
+        assert_int_equal(session_pcm_uplink(modem, NULL), 320);
         assert_int_equal(fake.pcm_from_dev, 320);
         assert_int_equal(fake.pcm_last_n, 320);
         assert_int_equal(fake.pcm_last[0], 0x11);
@@ -2462,10 +2614,14 @@ static void exercise_call_control(int computer) {
     if (computer) {
         from_before = fake.pcm_from_dev;
         dev_before = fake.pcm_to_dev;
+        modem_before = fake.pcm_to_modem;
         memset(frame, 0x22, sizeof frame);
         session_on_pcm(modem, frame, 320);
         assert_int_equal(fake.pcm_from_dev, from_before);
         assert_int_equal(fake.pcm_to_dev, dev_before + 320);
+        assert_int_equal(fake.pcm_to_modem, modem_before);
+        assert_int_equal(session_pcm_uplink(modem, NULL), 320);
+        assert_int_equal(fake.pcm_from_dev, from_before);
         assert_int_equal(fake.pcm_last_n, 320);
         assert_int_equal(fake.pcm_last[0], 0);
         assert_int_equal(fake.pcm_last[319], 0);

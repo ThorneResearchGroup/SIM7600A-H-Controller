@@ -744,6 +744,85 @@ const char *pcm_reg_command(int on) {
     return "AT+CPCMREG=0";
 }
 
+const char *pcm_frm_command(void) {
+    return "AT+CPCMFRM=0";
+}
+
+int pcm_sample_peak(const void *data, size_t n) {
+    const unsigned char *b = data;
+    size_t i;
+    int peak = 0;
+    if (b == NULL || n < 2) {
+        return 0;
+    }
+    for (i = 0; i + 1 < n; i += 2) {
+        int sample = (int)b[i] | ((int)b[i + 1] << 8);
+        if (sample & 0x8000) {
+            sample -= 65536;
+        }
+        if (sample < 0) {
+            sample = -sample;
+        }
+        if (sample > peak) {
+            peak = sample;
+        }
+    }
+    return peak;
+}
+
+int pcm_collect(uint8_t *rest, size_t *rest_len, size_t rest_cap, const void *in, size_t in_len, size_t *used,
+                uint8_t *frame) {
+    const uint8_t *bytes = in;
+    size_t take;
+    if (used != NULL) {
+        *used = 0;
+    }
+    if (rest == NULL || rest_len == NULL || frame == NULL || rest_cap < 320 || *rest_len > rest_cap) {
+        return -1;
+    }
+    if (in_len > 0 && bytes == NULL) {
+        return -1;
+    }
+    if (in_len == 0) {
+        if (*rest_len < 320) {
+            return 0;
+        }
+    } else {
+        take = rest_cap - *rest_len;
+        if (take > in_len) {
+            take = in_len;
+        }
+        if (take == 0) {
+            if (*rest_len < 320) {
+                return -1;
+            }
+        } else {
+            memcpy(rest + *rest_len, bytes, take);
+            *rest_len += take;
+            if (used != NULL) {
+                *used = take;
+            }
+            if (*rest_len < 320) {
+                return 0;
+            }
+        }
+    }
+    memcpy(frame, rest, 320);
+    *rest_len -= 320;
+    if (*rest_len > 0) {
+        memmove(rest, rest + 320, *rest_len);
+    }
+    return 1;
+}
+
+int pcm_level_line(char *out, size_t n, int down_bytes, int down_peak, int up_bytes, int up_peak) {
+    if (out == NULL || n == 0) {
+        return -1;
+    }
+    sim_fmt(out, n, "pcm down=%d peak=%d up=%d peak=%d", down_bytes, down_peak, up_bytes, up_peak);
+    return out[0] == '\0' ? -1 : 0;
+}
+
 sim_status audio_plan(int use_pi, int have_pcm, int volume, cmd_list *out, char *note, size_t note_n) {
     char level[32];
     if (out == NULL) {

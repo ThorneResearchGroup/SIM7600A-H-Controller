@@ -2465,6 +2465,11 @@ static void on_error(session *s, const at_event *ev) {
         on_ok(s);
         return;
     }
+    if (s->act == ACT_CALL && s->script_i >= 0 && s->script_i < s->script_n &&
+        sim_eq(s->script[s->script_i].cmd, pcm_frm_command())) {
+        advance(s);
+        return;
+    }
     s->radio_set = 0;
     s->net_set = 0;
     if (call_result(ev->text, result, sizeof result)) {
@@ -3286,6 +3291,9 @@ static void script_pcm_reg(session *s, int on, int timeout_ms) {
     }
     if (s->pcm_path[0] == '\0' && s->cfg.pcm_port[0] == '\0') {
         return;
+    }
+    if (on) {
+        script_add(s, pcm_frm_command(), TAG_NONE, timeout_ms);
     }
     script_add(s, pcm_reg_command(on), TAG_NONE, timeout_ms);
 }
@@ -4686,11 +4694,10 @@ void session_on_nmea(session *s, const char *sentence) {
     pthread_mutex_unlock(&s->mu);
 }
 
-void session_on_pcm(session *s, const void *frame, size_t n) {
-    uint8_t cap[320];
-    int got;
+int session_on_pcm(session *s, const void *frame, size_t n) {
+    int played = 0;
     if (s == NULL || frame == NULL || n != 320 || s->pcm_fd < 0) {
-        return;
+        return 0;
     }
     if (s->vm_on && s->vm != NULL && s->vm_bytes + n <= VM_MAX_BYTES) {
         if (wav_write(s->vm, frame, n) == SIM_OK) {
@@ -4698,24 +4705,49 @@ void session_on_pcm(session *s, const void *frame, size_t n) {
         }
     }
     if (!s->info.call_speaker_muted && s->io.pcm_write != NULL) {
-        s->io.pcm_write(s->io.ctx, frame, n);
+        int wrote = s->io.pcm_write(s->io.ctx, frame, n);
+        if (wrote > 0) {
+            played = wrote;
+        }
     }
-    if (s->io.serial_write == NULL) {
-        return;
+    return played;
+}
+
+int session_pcm_uplink(session *s, int *peak) {
+    uint8_t cap[320];
+    size_t off = 0;
+    int got;
+    if (peak != NULL) {
+        *peak = 0;
     }
-    if (s->info.call_muted) {
-        memset(cap, 0, sizeof cap);
-        s->io.serial_write(s->io.ctx, s->pcm_fd, cap, sizeof cap);
-        return;
+    if (s == NULL || s->pcm_fd < 0 || s->io.serial_write == NULL) {
+        return 0;
     }
-    if (s->io.pcm_read == NULL) {
-        return;
+    memset(cap, 0, sizeof cap);
+    if (!s->info.call_muted && s->io.pcm_read != NULL) {
+        got = s->io.pcm_read(s->io.ctx, cap, sizeof cap);
+        if (got != (int)sizeof cap) {
+            memset(cap, 0, sizeof cap);
+        }
     }
-    got = s->io.pcm_read(s->io.ctx, cap, sizeof cap);
-    if (got != (int)sizeof cap) {
-        memset(cap, 0, sizeof cap);
+    /* A short or empty write is retried; a negative write stops the frame. */
+    while (off < sizeof cap) {
+        int wrote = s->io.serial_write(s->io.ctx, s->pcm_fd, cap + off, sizeof cap - off);
+        if (wrote < 0 || (size_t)wrote > sizeof cap - off) {
+            if (peak != NULL) {
+                *peak = pcm_sample_peak(cap, off);
+            }
+            return (int)off;
+        }
+        if (wrote == 0) {
+            continue;
+        }
+        off += (size_t)wrote;
     }
-    s->io.serial_write(s->io.ctx, s->pcm_fd, cap, sizeof cap);
+    if (peak != NULL) {
+        *peak = pcm_sample_peak(cap, off);
+    }
+    return (int)off;
 }
 
 const char *session_payload(const session *s, size_t *len) {

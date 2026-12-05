@@ -138,6 +138,21 @@ static void test_modem_commands(void **state) {
     assert_int_equal(audio_plan(0, 1, 9, &list, other, sizeof other), SIM_DENIED);
     assert_string_equal(pcm_reg_command(1), "AT+CPCMREG=1");
     assert_string_equal(pcm_reg_command(0), "AT+CPCMREG=0");
+    assert_string_equal(pcm_frm_command(), "AT+CPCMFRM=0");
+    {
+        char level[80];
+        unsigned char quiet[2];
+        unsigned char loud[2];
+        assert_int_equal(pcm_level_line(level, sizeof level, 320, 3, 640, 32768), 0);
+        assert_string_equal(level, "pcm down=320 peak=3 up=640 peak=32768");
+        assert_int_equal(pcm_level_line(NULL, 8, 0, 0, 0, 0), -1);
+        quiet[0] = 0x00;
+        quiet[1] = 0x00;
+        loud[0] = 0x00;
+        loud[1] = 0x80;
+        assert_int_equal(pcm_sample_peak(quiet, 2), 0);
+        assert_int_equal(pcm_sample_peak(loud, 2), 32768);
+    }
     printf("pcm idle CLVL\n");
 
     config_init(&cfg);

@@ -4,6 +4,7 @@
 
 #include "sim7600/chime.h"
 #include "sim7600/config.h"
+#include "sim7600/log.h"
 #include "sim7600/session.h"
 #include "sim7600/str.h"
 #include "sim7600/types.h"
@@ -1139,101 +1140,9 @@ static int profile_is_active(const card_probe *q, const char *profile) {
     return q->active != NULL && sim_eq(q->active, profile);
 }
 
-typedef struct {
-    int dead;
-    int done;
-    int ok;
-    int rate;
-    int channels;
-} dev_spec;
-
-static void store_sample_spec(dev_spec *q, const pa_sample_spec *spec, int eol) {
-    if (q == NULL || q->dead) {
-        return;
-    }
-    if (spec != NULL) {
-        q->rate = (int)spec->rate;
-        q->channels = (int)spec->channels;
-        q->ok = 1;
-    }
-    if (eol) {
-        q->done = 1;
-    }
-}
-
-static void sink_spec_cb(pa_context *context, const pa_sink_info *info, int eol, void *userdata) {
-    (void)context;
-    store_sample_spec(userdata, info != NULL ? &info->sample_spec : NULL, eol);
-}
-
-static void source_spec_cb(pa_context *context, const pa_source_info *info, int eol, void *userdata) {
-    (void)context;
-    store_sample_spec(userdata, info != NULL ? &info->sample_spec : NULL, eol);
-}
-
-static int read_pa_spec(pa_mainloop *ml, pa_context *context, int capture, const char *name, int *rate, int *channels,
-                        int64_t deadline) {
-    dev_spec spec;
-    pa_operation *op;
-    int wait_rc;
-    memset(&spec, 0, sizeof spec);
-    if (name == NULL || name[0] == '\0') {
-        return -1;
-    }
-    if (capture) {
-        op = pa_context_get_source_info_by_name(context, name, source_spec_cb, &spec);
-    } else {
-        op = pa_context_get_sink_info_by_name(context, name, sink_spec_cb, &spec);
-    }
-    if (op == NULL) {
-        return -1;
-    }
-    wait_rc = pulse_wait(ml, deadline, &spec.done);
-    if (wait_rc != 0 || !spec.done) {
-        spec.dead = 1;
-    }
-    release_op(op, wait_rc == 0 && spec.done);
-    if (wait_rc != 0 || !spec.ok) {
-        return -1;
-    }
-    *rate = spec.rate;
-    *channels = spec.channels;
-    return 0;
-}
-
 /* BlueZ changes the card profile before the sink and source leave the music clock. */
-static int handsfree_devices_ready(pa_mainloop *ml, pa_context *context, const char *profile, const char *sink,
-                                   const char *source) {
-    int64_t now;
-    int64_t deadline;
-    now = posix_mono(NULL);
-    if (now <= 0) {
-        return 0;
-    }
-    deadline = now + HEADSET_WAIT_MS;
-    while (posix_mono(NULL) < deadline) {
-        int sink_rate = 0;
-        int sink_ch = 0;
-        int src_rate = 0;
-        int src_ch = 0;
-        if (read_pa_spec(ml, context, 0, sink, &sink_rate, &sink_ch, deadline) == 0 &&
-            read_pa_spec(ml, context, 1, source, &src_rate, &src_ch, deadline) == 0 &&
-            audio_handsfree_ready(profile, sink_rate, sink_ch) &&
-            audio_handsfree_ready(profile, src_rate, src_ch)) {
-            return 1;
-        }
-        if (posix_mono(NULL) >= deadline) {
-            break;
-        }
-        usleep(20000);
-    }
-    return 0;
-}
-
-static int finish_handsfree(pa_mainloop *ml, pa_context *context, card_probe *q, posix_state *st, const char *profile,
-                            const char *sink, const char *source) {
-    int ready = handsfree_devices_ready(ml, context, profile, sink, source);
-    return headset_finish(ml, context, q, st, ready ? 1 : -1);
+static int finish_handsfree(pa_mainloop *ml, pa_context *context, card_probe *q, posix_state *st) {
+    return headset_finish(ml, context, q, st, 1);
 }
 
 /* Card name follows audio_headset_route; the guess list is replaced by the card's profiles. */
@@ -1272,7 +1181,7 @@ static int prepare_headset(posix_state *st, const char *capture, char *playback,
         return headset_finish(ml, context, &q, st, 0);
     }
     if (profile_is_active(&q, chosen)) {
-        return finish_handsfree(ml, context, &q, st, chosen, playback, capture);
+        return finish_handsfree(ml, context, &q, st);
     }
     if (q.active != NULL && q.active[0] != '\0' && strlen(q.active) + 1 <= sizeof prev_buf &&
         strlen(card) + 1 <= sizeof st->hs_card) {
@@ -1280,18 +1189,18 @@ static int prepare_headset(posix_state *st, const char *capture, char *playback,
         have_prev = 1;
     }
     if (!have_prev) {
-        return headset_finish(ml, context, &q, st, -1);
+        return headset_finish(ml, context, &q, st, 0);
     }
     q.set_done = 0;
     q.success = 0;
     set_op = pa_context_set_card_profile_by_name(context, card, chosen, card_success_cb, &q);
     if (set_op == NULL) {
-        return headset_finish(ml, context, &q, st, -1);
+        return headset_finish(ml, context, &q, st, 0);
     }
     now = posix_mono(NULL);
     if (now <= 0) {
         release_op(set_op, 0);
-        return headset_finish(ml, context, &q, st, -1);
+        return headset_finish(ml, context, &q, st, 0);
     }
     deadline = now + HEADSET_WAIT_MS;
     while (posix_mono(NULL) < deadline) {
@@ -1302,14 +1211,14 @@ static int prepare_headset(posix_state *st, const char *capture, char *playback,
         if (card_read(ml, context, &q, card, deadline) == 0 && profile_is_active(&q, chosen)) {
             mark_headset_restore(st, card, prev_buf);
             release_op(set_op, 1);
-            return finish_handsfree(ml, context, &q, st, chosen, playback, capture);
+            return finish_handsfree(ml, context, &q, st);
         }
         if (q.success == 1 && !st->hs_restore) {
             mark_headset_restore(st, card, prev_buf);
         }
         if (q.set_done && q.success != 1) {
             release_op(set_op, 1);
-            return headset_finish(ml, context, &q, st, -1);
+            return headset_finish(ml, context, &q, st, 0);
         }
         usleep(20000);
     }
@@ -1317,7 +1226,7 @@ static int prepare_headset(posix_state *st, const char *capture, char *playback,
         mark_headset_restore(st, card, prev_buf);
     }
     release_op(set_op, q.set_done);
-    return headset_finish(ml, context, &q, st, -1);
+    return headset_finish(ml, context, &q, st, 0);
 }
 
 static void restore_then_shutdown(posix_state *st) {
@@ -1431,12 +1340,18 @@ static int posix_pcm_open(void *ctx, const char *playback, const char *capture) 
             call_attr.prebuf = 0;
             call_attr.minreq = (uint32_t)-1;
             call_attr.fragsize = 320;
-            if (open_pa_stream(&st->pa_play, route_play, PA_STREAM_PLAYBACK, "call", &call_attr) != 0 ||
-                open_pa_stream(&st->pa_cap, resolved, PA_STREAM_RECORD, "call", &call_attr) != 0) {
-                restore_then_shutdown(st);
-                return -1;
+            if (open_pa_stream(&st->pa_play, route_play, PA_STREAM_PLAYBACK, "call", &call_attr) != 0) {
+                close_simple(&st->pa_play);
+            } else if (open_pa_stream(&st->pa_cap, resolved, PA_STREAM_RECORD, "call", &call_attr) != 0) {
+                close_simple(&st->pa_cap);
+                if (st->cap != NULL) {
+                    snd_pcm_close(st->cap);
+                    st->cap = NULL;
+                }
+                return 0;
+            } else {
+                return 0;
             }
-            return 0;
         }
     }
     if (open_directed(&st->play, &st->pa_play, playback, 0, "call") != 0) {
@@ -1771,27 +1686,127 @@ static void *gnss_loop(void *arg) {
     return NULL;
 }
 
+static void pcm_note_down(int *down_bytes, int *down_peak, const uint8_t *frame, int played) {
+    int peak;
+    if (played <= 0 || frame == NULL) {
+        return;
+    }
+    if (played > 320) {
+        played = 320;
+    }
+    *down_bytes += played;
+    peak = pcm_sample_peak(frame, (size_t)played);
+    if (peak > *down_peak) {
+        *down_peak = peak;
+    }
+}
+
+static void pcm_log_levels(int *down_bytes, int *down_peak, int *up_bytes, int *up_peak) {
+    char line[96];
+    if (pcm_level_line(line, sizeof line, *down_bytes, *down_peak, *up_bytes, *up_peak) == 0) {
+        log_debug(line);
+    }
+    *down_bytes = 0;
+    *down_peak = 0;
+    *up_bytes = 0;
+    *up_peak = 0;
+}
+
 static void *pcm_loop(void *arg) {
     posix_state *st = arg;
+    uint8_t hold[2048];
+    size_t held = 0;
+    int64_t next_up;
+    int64_t next_log;
+    int down_bytes = 0;
+    int down_peak = 0;
+    int up_bytes = 0;
+    int up_peak = 0;
+    log_debug("pcm clock 8000 frame 320");
+    next_up = posix_mono(NULL);
+    if (next_up < 0) {
+        next_up = 0;
+    }
+    next_log = next_up + 1000;
     while (atomic_load(&st->pcm_stop) == 0) {
+        uint8_t buf[512];
         uint8_t frame[320];
-        int got = 0;
-        while (got < (int)sizeof frame && atomic_load(&st->pcm_stop) == 0) {
-            int n = posix_serial_read(NULL, st->pcm_fd, frame + got, sizeof frame - (size_t)got, 20);
-            if (n < 0) {
-                atomic_store(&st->pcm_stop, 1);
-                break;
-            }
-            if (n == 0) {
-                break;
-            }
-            got += n;
+        const uint8_t *in;
+        size_t left;
+        int64_t now;
+        int wait_ms;
+        int n;
+        now = posix_mono(NULL);
+        if (now < 0) {
+            now = 0;
         }
-        if (got == (int)sizeof frame && st->pcm_session != NULL) {
-            session_on_pcm(st->pcm_session, frame, sizeof frame);
+        if (st->pcm_session != NULL && now >= next_up) {
+            int peak = 0;
+            int wrote = session_pcm_uplink(st->pcm_session, &peak);
+            if (wrote > 0) {
+                up_bytes += wrote;
+                if (peak > up_peak) {
+                    up_peak = peak;
+                }
+            }
+            next_up += 20;
+            if (next_up <= now) {
+                next_up = now + 20;
+            }
         }
-        if (atomic_load(&st->pcm_stop) != 0) {
+        now = posix_mono(NULL);
+        if (now < 0) {
+            now = 0;
+        }
+        if (now >= next_log) {
+            pcm_log_levels(&down_bytes, &down_peak, &up_bytes, &up_peak);
+            next_log += 1000;
+            if (next_log <= now) {
+                next_log = now + 1000;
+            }
+        }
+        wait_ms = 20;
+        if (next_up > now) {
+            int64_t delta = next_up - now;
+            if (delta < wait_ms) {
+                wait_ms = (int)delta;
+            }
+        }
+        if (wait_ms < 1) {
+            wait_ms = 1;
+        }
+        n = posix_serial_read(NULL, st->pcm_fd, buf, sizeof buf, wait_ms);
+        if (n < 0) {
+            atomic_store(&st->pcm_stop, 1);
             break;
+        }
+        if (n == 0) {
+            continue;
+        }
+        in = buf;
+        left = (size_t)n;
+        while (atomic_load(&st->pcm_stop) == 0) {
+            size_t used = 0;
+            int rc = pcm_collect(hold, &held, sizeof hold, in, left, &used, frame);
+            int played;
+            if (rc < 0) {
+                break;
+            }
+            if (used > left) {
+                used = left;
+            }
+            in += used;
+            left -= used;
+            if (rc != 1) {
+                break;
+            }
+            if (st->pcm_session != NULL) {
+                played = session_on_pcm(st->pcm_session, frame, sizeof frame);
+                pcm_note_down(&down_bytes, &down_peak, frame, played);
+            }
+            if (left == 0 && held < 320) {
+                break;
+            }
         }
     }
     return NULL;

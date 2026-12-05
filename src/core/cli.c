@@ -82,6 +82,7 @@ static int command_id(const char *name) {
         {"calls", CLI_CALLS},
         {"dial", CLI_DIAL},
         {"answer", CLI_ANSWER},
+        {"voicemail", CLI_VOICEMAIL},
         {"hangup", CLI_HANGUP},
         {"dtmf", CLI_DTMF},
         {"decline", CLI_DECLINE},
@@ -261,6 +262,7 @@ static int parse_rest(int id, int argc, char **argv, int at, cli_opts *out) {
     case CLI_CONTACTS:
     case CLI_CALLS:
     case CLI_ANSWER:
+    case CLI_VOICEMAIL:
     case CLI_HANGUP:
     case CLI_DECLINE:
     case CLI_IMPORT_PB:
@@ -606,6 +608,9 @@ sim_status cli_request(const cli_opts *opt, sim_request *req) {
         return SIM_OK;
     case CLI_ANSWER:
         req->kind = REQ_ANSWER;
+        return SIM_OK;
+    case CLI_VOICEMAIL:
+        req->kind = REQ_VOICEMAIL;
         return SIM_OK;
     case CLI_HANGUP:
         req->kind = REQ_HANGUP;

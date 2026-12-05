@@ -16,6 +16,7 @@ typedef struct {
     char status[16];
     int segments;
     char refs[64];
+    char audio[SIM_PATH_MAX];
 } store_message;
 
 typedef struct {
@@ -43,6 +44,7 @@ sim_status store_probe_sql(store *db, const char *sql);
 sim_status store_add_message(store *db, const char *peer, const char *direction, const char *body,
                              const char *created, const char *status, int segments, const char *refs,
                              int64_t *id);
+sim_status store_add_voicemail(store *db, const char *peer, const char *path, const char *created, int64_t *id);
 sim_status store_update_message(store *db, int64_t id, const char *status, const char *refs);
 sim_status store_delete_messages(store *db, const char *peer);
 int store_messages(store *db, const char *peer, store_message *out, int max);

@@ -40,6 +40,7 @@ static void print_help(const char *argv0) {
     printf("  calls\n");
     printf("  dial <number>\n");
     printf("  answer\n");
+    printf("  voicemail\n");
     printf("  hangup\n");
     printf("  dtmf <key>\n");
     printf("  decline\n");

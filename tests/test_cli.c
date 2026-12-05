@@ -190,6 +190,7 @@ static void test_cli_send(void **state) {
     CHECK(CLI_CALLS, 0, "", "", "", "", 0, 0, "calls");
     CHECK(CLI_DIAL, REQ_DIAL, "4164537757", "", "", "", 0, 0, "dial", "4164537757");
     CHECK(CLI_ANSWER, REQ_ANSWER, "", "", "", "", 0, 0, "answer");
+    CHECK(CLI_VOICEMAIL, REQ_VOICEMAIL, "", "", "", "", 0, 0, "voicemail");
     CHECK(CLI_HANGUP, REQ_HANGUP, "", "", "", "", 0, 0, "hangup");
     CHECK(CLI_DTMF, REQ_DTMF, "5", "", "", "", 0, 0, "dtmf", "5");
     CHECK(CLI_DECLINE, REQ_DECLINE, "", "", "", "", 0, 0, "decline");

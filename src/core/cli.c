@@ -123,6 +123,9 @@ static int command_id(const char *name) {
         {"call-waiting", CLI_CALL_WAITING},
         {"barring", CLI_BARRING},
         {"search", CLI_SEARCH},
+        {"airplane", CLI_AIRPLANE},
+        {"network", CLI_NETWORK},
+        {"operator", CLI_OPERATOR},
     };
     size_t i;
     for (i = 0; i < sizeof table / sizeof table[0]; i++) {
@@ -195,6 +198,22 @@ static int join_from(int argc, char **argv, int at, char *dst, size_t n, cli_opt
         return -1;
     }
     return 0;
+}
+
+static int digit_span(const char *text, size_t min_n, size_t max_n) {
+    size_t i;
+    if (text == NULL) {
+        return 0;
+    }
+    for (i = 0; text[i] != '\0'; i++) {
+        if (text[i] < '0' || text[i] > '9') {
+            return 0;
+        }
+        if (i >= max_n) {
+            return 0;
+        }
+    }
+    return i >= min_n;
 }
 
 static int parse_span(const char *text, int min_v, int max_v, int *out) {
@@ -598,6 +617,49 @@ static int parse_rest(int id, int argc, char **argv, int at, cli_opts *out) {
             return -1;
         }
         return one_text(argc, argv, at + 2, out, "missing password");
+    case CLI_AIRPLANE:
+        if (need_tok(argc, argv, at, out, "missing airplane", &tok) != 0) {
+            return -1;
+        }
+        if (sim_eq(tok, "on")) {
+            out->n1 = 1;
+        } else if (sim_eq(tok, "off")) {
+            out->n1 = 0;
+        } else {
+            fail(out, "invalid airplane");
+            return -1;
+        }
+        return no_more(argc, at + 1, out);
+    case CLI_NETWORK:
+        if (need_tok(argc, argv, at, out, "missing network", &tok) != 0) {
+            return -1;
+        }
+        if (sim_eq(tok, "auto")) {
+            out->n1 = 2;
+        } else if (sim_eq(tok, "lte")) {
+            out->n1 = 38;
+        } else if (sim_eq(tok, "3g")) {
+            out->n1 = 14;
+        } else if (sim_eq(tok, "2g")) {
+            out->n1 = 13;
+        } else {
+            fail(out, "invalid network");
+            return -1;
+        }
+        return no_more(argc, at + 1, out);
+    case CLI_OPERATOR:
+        if (need_tok(argc, argv, at, out, "missing operator", &tok) != 0) {
+            return -1;
+        }
+        if (sim_eq(tok, "auto")) {
+            out->text[0] = '\0';
+            return no_more(argc, at + 1, out);
+        }
+        if (!digit_span(tok, 5, 6) || copy_fit(out->text, sizeof out->text, tok, out) != 0) {
+            fail(out, "invalid operator");
+            return -1;
+        }
+        return no_more(argc, at + 1, out);
     case CLI_SEARCH:
         return join_from(argc, argv, at, out->text, sizeof out->text, out, "missing text");
     default:
@@ -934,6 +996,18 @@ sim_status cli_request(const cli_opts *opt, sim_request *req) {
         req->kind = REQ_BARRING;
         req->n1 = opt->n1;
         req->n2 = opt->n2;
+        fill_text(req, opt);
+        return SIM_OK;
+    case CLI_AIRPLANE:
+        req->kind = REQ_AIRPLANE;
+        req->n1 = opt->n1;
+        return SIM_OK;
+    case CLI_NETWORK:
+        req->kind = REQ_NETWORK;
+        req->n1 = opt->n1;
+        return SIM_OK;
+    case CLI_OPERATOR:
+        req->kind = REQ_OPERATOR;
         fill_text(req, opt);
         return SIM_OK;
     case CLI_SEARCH:

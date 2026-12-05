@@ -79,7 +79,12 @@ enum {
     REQ_BARRING,
     REQ_CALLER_ID,
     REQ_CALL_WAITING,
-    REQ_QUIT
+    REQ_QUIT,
+    REQ_AIRPLANE,
+    REQ_NETWORK,
+    REQ_OPERATOR,
+    REQ_HANDSET,
+    REQ_IDENTITY
 };
 
 typedef struct {
@@ -129,6 +134,12 @@ typedef struct {
     char call_waiting[SIM_NUM_MAX];
     char data_ip[64];
     char unsupported[256];
+    int radio_online;
+    int network_mode;
+    char imei[24];
+    char iccid[32];
+    char cell[160];
+    char clock[32];
 } session_info;
 
 typedef struct session session;

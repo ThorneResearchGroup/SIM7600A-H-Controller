@@ -92,6 +92,7 @@ struct Ui {
     int volume_sent;
     int audio_sent;
     int audio_filling;
+    int handset_hold;
     int ring_chimed;
     int model_ready;
     unsigned model_rev;
@@ -264,6 +265,14 @@ struct Ui {
     GtkWidget *set_mailbox;
     GtkWidget *set_mmsc;
     GtkWidget *set_mms_proxy;
+    GtkWidget *set_airplane;
+    GtkWidget *set_network;
+    GtkWidget *set_cell;
+    GtkWidget *set_operator;
+    GtkWidget *about_window;
+    GtkWidget *about_imei;
+    GtkWidget *about_iccid;
+    GtkWidget *about_clock;
 };
 
 typedef struct {
@@ -940,12 +949,41 @@ static void on_quit_action(GSimpleAction *action, GVariant *param, gpointer user
 
 static void on_about(GSimpleAction *action, GVariant *param, gpointer user) {
     Ui *ui = user;
+    sim_request req;
     (void)action;
     (void)param;
-    gtk_show_about_dialog(GTK_WINDOW(ui->main_window), "program-name", "SIM7600 Messenger", "version", SIM_APP_VERSION,
-                          "comments", "This is not an emergency telephone.", "license-type", GTK_LICENSE_MIT_X11,
-                          "logo-icon-name", "sim7600-messenger", "website",
-                          "https://github.com/ThorneResearchGroup/SIM7600A-H-Controller", NULL);
+    if (ui->about_window == NULL) {
+        GtkWidget *box = vbox_new();
+        GtkWidget *name = gtk_label_new("SIM7600 Messenger");
+        GtkWidget *version = gtk_label_new(SIM_APP_VERSION);
+        GtkWidget *note = gtk_label_new("This is not an emergency telephone.");
+        ui->about_imei = gtk_label_new("IMEI");
+        ui->about_iccid = gtk_label_new("ICCID");
+        ui->about_clock = gtk_label_new("Modem clock");
+        gtk_label_set_xalign(GTK_LABEL(name), 0);
+        gtk_label_set_xalign(GTK_LABEL(version), 0);
+        gtk_label_set_xalign(GTK_LABEL(note), 0);
+        gtk_label_set_xalign(GTK_LABEL(ui->about_imei), 0);
+        gtk_label_set_xalign(GTK_LABEL(ui->about_iccid), 0);
+        gtk_label_set_xalign(GTK_LABEL(ui->about_clock), 0);
+        gtk_label_set_wrap(GTK_LABEL(ui->about_imei), TRUE);
+        gtk_label_set_wrap(GTK_LABEL(ui->about_iccid), TRUE);
+        gtk_label_set_wrap(GTK_LABEL(ui->about_clock), TRUE);
+        gtk_label_set_selectable(GTK_LABEL(ui->about_imei), TRUE);
+        gtk_label_set_selectable(GTK_LABEL(ui->about_iccid), TRUE);
+        gtk_label_set_selectable(GTK_LABEL(ui->about_clock), TRUE);
+        gtk_box_append(GTK_BOX(box), name);
+        gtk_box_append(GTK_BOX(box), version);
+        gtk_box_append(GTK_BOX(box), ui->about_imei);
+        gtk_box_append(GTK_BOX(box), ui->about_iccid);
+        gtk_box_append(GTK_BOX(box), ui->about_clock);
+        gtk_box_append(GTK_BOX(box), note);
+        remember_tool(ui, &ui->about_window, "About", box, 420, 280);
+    } else {
+        gtk_window_present(GTK_WINDOW(ui->about_window));
+    }
+    req = req_kind(REQ_IDENTITY);
+    push_req(ui, &req);
 }
 
 static void mark_seen(Ui *ui, const char *peer, int call_focused) {
@@ -3251,8 +3289,107 @@ static GtkWidget *tls_row(Ui *ui, const char *name, GtkWidget *entry, const char
     return row;
 }
 
+static int network_index(int mode) {
+    if (mode == 2) {
+        return 0;
+    }
+    if (mode == 38) {
+        return 1;
+    }
+    if (mode == 14) {
+        return 2;
+    }
+    if (mode == 13) {
+        return 3;
+    }
+    return -1;
+}
+
+static int network_mode_from(guint sel) {
+    if (sel == 0) {
+        return 2;
+    }
+    if (sel == 1) {
+        return 38;
+    }
+    if (sel == 2) {
+        return 14;
+    }
+    if (sel == 3) {
+        return 13;
+    }
+    return -1;
+}
+
+static int operator_digits(const char *text) {
+    size_t i;
+    size_t n;
+    if (text == NULL) {
+        return 0;
+    }
+    n = strlen(text);
+    if (n != 5 && n != 6) {
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        if (text[i] < '0' || text[i] > '9') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void on_airplane(GtkSwitch *sw, GParamSpec *pspec, gpointer user) {
+    Ui *ui = user;
+    (void)pspec;
+    if (ui->handset_hold) {
+        return;
+    }
+    send_n1(ui, REQ_AIRPLANE, gtk_switch_get_active(sw) ? 1 : 0);
+}
+
+static void on_network_mode(GtkDropDown *drop, GParamSpec *pspec, gpointer user) {
+    Ui *ui = user;
+    int mode;
+    (void)pspec;
+    if (ui->handset_hold) {
+        return;
+    }
+    mode = network_mode_from(gtk_drop_down_get_selected(drop));
+    if (mode < 0) {
+        return;
+    }
+    send_n1(ui, REQ_NETWORK, mode);
+}
+
+static void on_this_network(GtkButton *button, gpointer user) {
+    Ui *ui = user;
+    const char *text;
+    sim_request req;
+    (void)button;
+    if (ui->set_operator == NULL) {
+        return;
+    }
+    text = editable_text(ui->set_operator);
+    if (!operator_digits(text)) {
+        show_notice(ui, "Enter 5 or 6 digits");
+        return;
+    }
+    req = req_kind(REQ_OPERATOR);
+    sim_copy(req.text, sizeof req.text, text);
+    push_req(ui, &req);
+}
+
+static void on_operator_auto(GtkButton *button, gpointer user) {
+    sim_request req;
+    (void)button;
+    req = req_kind(REQ_OPERATOR);
+    push_req(user, &req);
+}
+
 static void show_settings(GSimpleAction *action, GVariant *param, gpointer user) {
     Ui *ui = user;
+    const char *nets[] = {"Automatic", "LTE", "3G", "2G", NULL};
     const char *auth[] = {"None", "PAP", "CHAP", NULL};
     const char *routes[] = {"LAN preferred", "LTE preferred", "Never default", NULL};
     const char *quits[] = {"Leave the link", "Hang up", NULL};
@@ -3295,6 +3432,10 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
         ui->set_mailbox = gtk_entry_new();
         ui->set_mmsc = gtk_entry_new();
         ui->set_mms_proxy = gtk_entry_new();
+        ui->set_airplane = gtk_switch_new();
+        ui->set_network = gtk_drop_down_new_from_strings(nets);
+        ui->set_cell = gtk_label_new("");
+        ui->set_operator = gtk_entry_new();
         gtk_check_button_set_group(GTK_CHECK_BUTTON(ui->set_audio_pi), GTK_CHECK_BUTTON(ui->set_audio_hat));
         gtk_scale_set_digits(GTK_SCALE(ui->set_volume), 0);
         gtk_spin_button_set_value(GTK_SPIN_BUTTON(ui->set_baud), g_have_file_modem ? g_file_baud : ui->cfg->baud);
@@ -3331,6 +3472,12 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
         gtk_editable_set_text(GTK_EDITABLE(ui->set_mmsc), ui->cfg->mmsc);
         gtk_entry_set_placeholder_text(GTK_ENTRY(ui->set_mms_proxy), "host:port");
         gtk_editable_set_text(GTK_EDITABLE(ui->set_mms_proxy), ui->cfg->mms_proxy);
+        gtk_label_set_xalign(GTK_LABEL(ui->set_cell), 0);
+        gtk_label_set_wrap(GTK_LABEL(ui->set_cell), TRUE);
+        gtk_widget_set_hexpand(ui->set_cell, TRUE);
+        gtk_entry_set_placeholder_text(GTK_ENTRY(ui->set_operator), "5 or 6 digits");
+        g_signal_connect(ui->set_airplane, "notify::active", G_CALLBACK(on_airplane), ui);
+        g_signal_connect(ui->set_network, "notify::selected", G_CALLBACK(on_network_mode), ui);
         g_signal_connect(ui->set_volume, "value-changed", G_CALLBACK(on_volume), ui);
         g_signal_connect(ui->set_audio_hat, "toggled", G_CALLBACK(on_audio), ui);
         g_signal_connect(ui->set_audio_pi, "toggled", G_CALLBACK(on_audio), ui);
@@ -3338,14 +3485,28 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
         g_signal_connect(ui->set_capture, "notify::selected", G_CALLBACK(on_audio_device), ui);
         g_signal_connect(apply, "clicked", G_CALLBACK(on_apply_settings), ui);
         {
+            GtkWidget *hand_body;
             GtkWidget *modem_body;
             GtkWidget *audio_body;
             GtkWidget *data_body;
             GtkWidget *accounts_body;
+            GtkWidget *handset = section_frame("Handset", &hand_body);
             GtkWidget *modem = section_frame("Modem", &modem_body);
             GtkWidget *audio = section_frame("Audio", &audio_body);
             GtkWidget *data = section_frame("Data", &data_body);
             GtkWidget *accounts = section_frame("Accounts", &accounts_body);
+            GtkWidget *this_net = gtk_button_new_with_label("This network");
+            GtkWidget *auto_net = gtk_button_new_with_label("Automatic");
+            GtkWidget *op_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+            g_signal_connect(this_net, "clicked", G_CALLBACK(on_this_network), ui);
+            g_signal_connect(auto_net, "clicked", G_CALLBACK(on_operator_auto), ui);
+            gtk_box_append(GTK_BOX(op_row), this_net);
+            gtk_box_append(GTK_BOX(op_row), auto_net);
+            gtk_box_append(GTK_BOX(hand_body), labeled("Airplane", ui->set_airplane));
+            gtk_box_append(GTK_BOX(hand_body), labeled("Network", ui->set_network));
+            gtk_box_append(GTK_BOX(hand_body), ui->set_cell);
+            gtk_box_append(GTK_BOX(hand_body), ui->set_operator);
+            gtk_box_append(GTK_BOX(hand_body), op_row);
             gtk_box_append(GTK_BOX(modem_body), gtk_label_new("Port changes apply on the next connection."));
             gtk_box_append(GTK_BOX(modem_body), labeled("Baud", ui->set_baud));
             gtk_box_append(GTK_BOX(modem_body), labeled("AT port", ui->set_port));
@@ -3380,6 +3541,7 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
             gtk_box_append(GTK_BOX(accounts_body), tls_row(ui, "TLS CA", ui->set_ca, "tls-ca.pem"));
             gtk_box_append(GTK_BOX(accounts_body), tls_row(ui, "TLS cert", ui->set_cert, "tls-cert.pem"));
             gtk_box_append(GTK_BOX(accounts_body), tls_row(ui, "TLS key", ui->set_key, "tls-key.pem"));
+            gtk_box_append(GTK_BOX(box), handset);
             gtk_box_append(GTK_BOX(box), modem);
             gtk_box_append(GTK_BOX(box), audio);
             gtk_box_append(GTK_BOX(box), data);
@@ -3388,10 +3550,14 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
         gtk_box_append(GTK_BOX(box), apply);
         refresh_audio_choices(ui);
         remember_tool(ui, &ui->settings_window, "Settings", scrolled(box), 520, 640);
-        return;
+    } else {
+        refresh_audio_choices(ui);
+        gtk_window_present(GTK_WINDOW(ui->settings_window));
     }
-    refresh_audio_choices(ui);
-    gtk_window_present(GTK_WINDOW(ui->settings_window));
+    {
+        sim_request req = req_kind(REQ_HANDSET);
+        push_req(ui, &req);
+    }
 }
 
 static int extra_is_phone(const char *extra) {
@@ -3735,6 +3901,52 @@ static void refresh_ui(Ui *ui) {
     }
     if (ui->mail_view != NULL && info.last_tool[0] != '\0') {
         set_view_text(ui->mail_view, info.last_tool);
+    }
+    if (ui->set_airplane != NULL) {
+        int airplane = info.radio_online ? 0 : 1;
+        if (gtk_switch_get_active(GTK_SWITCH(ui->set_airplane)) != airplane) {
+            ui->handset_hold = 1;
+            gtk_switch_set_active(GTK_SWITCH(ui->set_airplane), airplane);
+            ui->handset_hold = 0;
+        }
+    }
+    if (ui->set_network != NULL) {
+        int idx = network_index(info.network_mode);
+        if (idx >= 0 && (int)gtk_drop_down_get_selected(GTK_DROP_DOWN(ui->set_network)) != idx) {
+            ui->handset_hold = 1;
+            gtk_drop_down_set_selected(GTK_DROP_DOWN(ui->set_network), (guint)idx);
+            ui->handset_hold = 0;
+        }
+    }
+    if (ui->set_cell != NULL) {
+        gtk_label_set_text(GTK_LABEL(ui->set_cell), info.cell);
+    }
+    if (ui->about_imei != NULL) {
+        char line[80];
+        if (info.imei[0] != '\0') {
+            sim_fmt(line, sizeof line, "IMEI %s", info.imei);
+        } else {
+            sim_copy(line, sizeof line, "IMEI");
+        }
+        gtk_label_set_text(GTK_LABEL(ui->about_imei), line);
+    }
+    if (ui->about_iccid != NULL) {
+        char line[80];
+        if (info.iccid[0] != '\0') {
+            sim_fmt(line, sizeof line, "ICCID %s", info.iccid);
+        } else {
+            sim_copy(line, sizeof line, "ICCID");
+        }
+        gtk_label_set_text(GTK_LABEL(ui->about_iccid), line);
+    }
+    if (ui->about_clock != NULL) {
+        char line[80];
+        if (info.clock[0] != '\0') {
+            sim_fmt(line, sizeof line, "Modem clock %s", info.clock);
+        } else {
+            sim_copy(line, sizeof line, "Modem clock");
+        }
+        gtk_label_set_text(GTK_LABEL(ui->about_clock), line);
     }
     g_free(rows);
     g_free(chat_copy);

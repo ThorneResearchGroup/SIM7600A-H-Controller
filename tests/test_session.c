@@ -56,6 +56,7 @@ typedef struct {
     int pcm_from_dev;
     int pcm_reg_error;
     int ccfc_error;
+    int radio_error;
     int pcm_last_n;
     uint8_t pcm_last[320];
     char clcc[180];
@@ -254,6 +255,20 @@ static void reply_for(fake_io *fake, const char *cmd) {
         queue_text(fake, "\r\nERROR\r\n");
     } else if (fake->ccfc_error && strncmp(cmd, "AT+CCFC=", 8) == 0) {
         queue_text(fake, "\r\nERROR\r\n");
+    } else if (fake->radio_error && strncmp(cmd, "AT+CFUN=", 8) == 0) {
+        queue_text(fake, "\r\nERROR\r\n");
+    } else if (strcmp(cmd, "AT+CFUN?") == 0) {
+        queue_text(fake, "\r\n+CFUN: 1\r\n\r\nOK\r\n");
+    } else if (strcmp(cmd, "AT+CNMP?") == 0) {
+        queue_text(fake, "\r\n+CNMP: 38\r\n\r\nOK\r\n");
+    } else if (strcmp(cmd, "AT+CPSI?") == 0) {
+        queue_text(fake, "\r\n+CPSI: LTE,Online,310-260\r\n\r\nOK\r\n");
+    } else if (strcmp(cmd, "AT+CGSN") == 0) {
+        queue_text(fake, "\r\n356789012345678\r\n\r\nOK\r\n");
+    } else if (strcmp(cmd, "AT+CICCID") == 0) {
+        queue_text(fake, "\r\n+CICCID: 89014103211118510720\r\n\r\nOK\r\n");
+    } else if (strcmp(cmd, "AT+CCLK?") == 0) {
+        queue_text(fake, "\r\n+CCLK: \"24/12/05,12:00:00-20\"\r\n\r\nOK\r\n");
     } else {
         if (fake->inject[0] != '\0') {
             int carrier = strstr(fake->inject, "NO CARRIER") != NULL;
@@ -2498,6 +2513,109 @@ static void session_forward_setup(void **state) {
     session_free(modem);
 }
 
+static void session_radio(void **state) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    session *modem;
+    sim_request req;
+    session_event ev;
+    session_info info;
+    int i;
+    int saw = 0;
+    (void)state;
+    sim_alloc_reset();
+    memset(&fake, 0, sizeof fake);
+    arm_platform(&io, &fake);
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+    assert_non_null(strstr(fake.sent, "AT+CTZU=1\n"));
+    assert_null(strstr(fake.sent, "AT+CFUN"));
+    assert_null(strstr(fake.sent, "AT+CNMP"));
+
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_AIRPLANE;
+    req.n1 = 1;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (strstr(fake.sent, "AT+CFUN=4\n") != NULL && info.radio_online == 0 && info.connected) {
+            saw = 1;
+            break;
+        }
+    }
+    assert_int_equal(saw, 1);
+    assert_int_equal(info.connected, 1);
+    assert_int_equal(info.radio_online, 0);
+
+    clear_sent(&fake);
+    fake.radio_error = 1;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_AIRPLANE;
+    req.n1 = 0;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    saw = 0;
+    for (i = 0; i < 40; i++) {
+        if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR && strcmp(ev.text, "ERROR") == 0) {
+            saw = 1;
+        }
+        session_info_copy(modem, &info);
+        if (saw && strstr(fake.sent, "AT+CFUN=1\n") != NULL) {
+            break;
+        }
+    }
+    assert_int_equal(saw, 1);
+    assert_int_equal(info.connected, 1);
+    assert_int_equal(info.radio_online, 0);
+    assert_non_null(strstr(fake.sent, "AT+CFUN=1\n"));
+
+    fake.radio_error = 0;
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_IDENTITY;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.imei[0] = '\0';
+    info.iccid[0] = '\0';
+    info.clock[0] = '\0';
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.imei[0] != '\0' && info.iccid[0] != '\0' && info.clock[0] != '\0') {
+            break;
+        }
+    }
+    assert_string_equal(info.imei, "356789012345678");
+    assert_string_equal(info.iccid, "89014103211118510720");
+    assert_string_equal(info.clock, "24/12/05,12:00:00-20");
+    assert_int_equal(info.connected, 1);
+
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HANDSET;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.cell[0] = '\0';
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (strstr(fake.sent, "AT+CFUN?\n") != NULL && strstr(fake.sent, "AT+CNMP?\n") != NULL &&
+            strstr(fake.sent, "AT+CPSI?\n") != NULL && info.cell[0] != '\0' && info.network_mode == 38 &&
+            info.radio_online == 1) {
+            break;
+        }
+    }
+    assert_non_null(strstr(fake.sent, "AT+CFUN?\n"));
+    assert_non_null(strstr(fake.sent, "AT+CNMP?\n"));
+    assert_non_null(strstr(fake.sent, "AT+CPSI?\n"));
+    assert_string_equal(info.cell, "LTE,Online,310-260");
+    assert_int_equal(info.network_mode, 38);
+    assert_int_equal(info.radio_online, 1);
+    assert_int_equal(info.connected, 1);
+    session_free(modem);
+}
+
 static void session_call_control(void **state) {
     (void)state;
     sim_alloc_reset();
@@ -2515,6 +2633,7 @@ int main(void) {
         cmocka_unit_test(test_session_mms_send),
         cmocka_unit_test(session_call_control),
         cmocka_unit_test(session_forward_setup),
+        cmocka_unit_test(session_radio),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

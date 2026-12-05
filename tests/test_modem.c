@@ -5,8 +5,6 @@
 #include "sim7600/modem.h"
 #include "sim7600/str.h"
 
-#pragma message "pcm idle CLVL"
-
 static void finish_nmea(char *sentence) {
     unsigned checksum = 0;
     char *cursor;
@@ -394,12 +392,59 @@ static void test_modem_commands(void **state) {
         assert_string_equal(round.mailbox, "");
         assert_int_equal(round.baud, 9600);
     }
-    printf("forward hide waiting\n");
+    assert_int_equal(cfun_command(0, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CFUN=4");
+    assert_int_equal(cfun_command(1, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CFUN=1");
+    assert_int_equal(cfun_command(2, cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(cfun_line("+CFUN: 4", &stat), SIM_OK);
+    assert_int_equal(stat, 4);
+    assert_int_equal(cnmp_command(38, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CNMP=38");
+    assert_int_equal(cnmp_command(2, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CNMP=2");
+    assert_int_equal(cnmp_command(14, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CNMP=14");
+    assert_int_equal(cnmp_command(13, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CNMP=13");
+    assert_int_equal(cnmp_command(7, cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(cnmp_line("+CNMP: 38", &stat), SIM_OK);
+    assert_int_equal(stat, 38);
+    assert_int_equal(cops_command("302720", cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+COPS=1,2,\"302720\"");
+    assert_int_equal(cops_command("30272", cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+COPS=1,2,\"30272\"");
+    assert_int_equal(cops_command(NULL, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+COPS=0");
+    assert_int_equal(cops_command("", cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+COPS=0");
+    assert_int_equal(cops_command("3027", cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(cops_command("3027201", cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(cops_command("30272a", cmd, sizeof cmd), SIM_DENIED);
+    {
+        const char *cpsi = "+CPSI: LTE,Online,310-260,0x1234,12345,12";
+        assert_int_equal(cpsi_line(cpsi, other, sizeof other), SIM_OK);
+        assert_string_equal(other, "LTE,Online,310-260,0x1234,12345,12");
+        assert_non_null(strstr(cpsi, other));
+    }
+    assert_int_equal(cgsn_line("356789012345678", other, sizeof other), SIM_OK);
+    assert_string_equal(other, "356789012345678");
+    assert_int_equal(cgsn_line("35678901234567", other, sizeof other), SIM_ERR);
+    assert_int_equal(cgsn_line("+CGSN: 356789012345678", other, sizeof other), SIM_ERR);
+    assert_int_equal(ciccid_line("+CICCID: 89014103211118510720", other, sizeof other), SIM_OK);
+    assert_string_equal(other, "89014103211118510720");
+    assert_int_equal(ciccid_line("89014103211118510720", other, sizeof other), SIM_OK);
+    assert_string_equal(other, "89014103211118510720");
+    assert_int_equal(ciccid_line("8901410321111851", other, sizeof other), SIM_ERR);
+    assert_int_equal(cclk_line("+CCLK: \"24/12/05,12:00:00-20\"", other, sizeof other), SIM_OK);
+    assert_string_equal(other, "24/12/05,12:00:00-20");
 }
 
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_modem_commands),
     };
-    return cmocka_run_group_tests(tests, NULL, NULL);
+    int rc = cmocka_run_group_tests(tests, NULL, NULL);
+    printf("airplane lte\n");
+    return rc;
 }

@@ -77,7 +77,13 @@ enum {
     TAG_HTTPREAD,
     TAG_FSMEM,
     TAG_DATAQ,
-    TAG_CEER
+    TAG_CEER,
+    TAG_CFUN,
+    TAG_CNMP,
+    TAG_CPSI,
+    TAG_CGSN,
+    TAG_CICCID,
+    TAG_CCLK
 };
 
 typedef struct {
@@ -240,6 +246,10 @@ struct session {
     int svc_kind;
     int svc_code;
     char svc_text[192];
+    int radio_set;
+    int radio_set_online;
+    int net_set;
+    int net_set_mode;
 };
 
 static const int k_backoff[] = {1000, 2000, 4000, 8000, 15000};
@@ -1857,6 +1867,46 @@ static void on_line(session *s, const char *line) {
         bump_rev(s);
         return;
     }
+    if (tag == TAG_CFUN) {
+        int value = 0;
+        if (cfun_line(line, &value) == SIM_OK) {
+            s->info.radio_online = value == 1 ? 1 : 0;
+            bump_rev(s);
+        }
+        return;
+    }
+    if (tag == TAG_CNMP) {
+        int mode = 0;
+        if (cnmp_line(line, &mode) == SIM_OK) {
+            s->info.network_mode = mode;
+            bump_rev(s);
+        }
+        return;
+    }
+    if (tag == TAG_CPSI) {
+        if (cpsi_line(line, s->info.cell, sizeof s->info.cell) == SIM_OK) {
+            bump_rev(s);
+        }
+        return;
+    }
+    if (tag == TAG_CGSN) {
+        if (cgsn_line(line, s->info.imei, sizeof s->info.imei) == SIM_OK) {
+            bump_rev(s);
+        }
+        return;
+    }
+    if (tag == TAG_CICCID) {
+        if (ciccid_line(line, s->info.iccid, sizeof s->info.iccid) == SIM_OK) {
+            bump_rev(s);
+        }
+        return;
+    }
+    if (tag == TAG_CCLK) {
+        if (cclk_line(line, s->info.clock, sizeof s->info.clock) == SIM_OK) {
+            bump_rev(s);
+        }
+        return;
+    }
     if (tag == TAG_CEREG || tag == TAG_CREG) {
         int stat = 0;
         if (parse_reg(line, &stat) == SIM_OK) {
@@ -2320,6 +2370,8 @@ static void on_error(session *s, const at_event *ev) {
         on_ok(s);
         return;
     }
+    s->radio_set = 0;
+    s->net_set = 0;
     if (call_result(ev->text, result, sizeof result)) {
         apply_unsolicited_call(s, result);
         return;
@@ -2670,6 +2722,16 @@ static void script_finished(session *s) {
             emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
         }
     } else if (act == ACT_STATUS || act == ACT_USER) {
+        if (act == ACT_USER && s->radio_set) {
+            s->info.radio_online = s->radio_set_online ? 1 : 0;
+            bump_rev(s);
+        }
+        if (act == ACT_USER && s->net_set) {
+            s->info.network_mode = s->net_set_mode;
+            bump_rev(s);
+        }
+        s->radio_set = 0;
+        s->net_set = 0;
         if (act == ACT_USER && s->svc_note && s->svc_kind == 1) {
             emit(s, EV_CALL, s->svc_text[0] != '\0' ? s->svc_text : "off", NULL, s->svc_code, 8, 0);
         }
@@ -2904,6 +2966,7 @@ static void build_init(session *s) {
     script_add(s, "AT", TAG_NONE, 5000);
     script_add(s, "ATE0", TAG_NONE, 5000);
     script_add(s, "AT+CMEE=2", TAG_NONE, 5000);
+    script_add(s, "AT+CTZU=1", TAG_NONE, 5000);
     script_add(s, "AT+CMGF=0", TAG_NONE, 5000);
     script_add(s, session_sms_cnmi(), TAG_NONE, 5000);
     script_add(s, "AT+CLIP=1", TAG_NONE, 5000);
@@ -3196,6 +3259,94 @@ static void send_outgoing_mms(session *s, const sim_request *req) {
     if (start_mms_post(s) != 0) {
         s->mms_on = 0;
     }
+}
+
+static int idle_at(session *s) {
+    if (s->phase != PH_READY || (s->at != NULL && at_busy(s->at))) {
+        emit(s, EV_ERROR, "Modem is busy", NULL, 0, 0, 0);
+        return 0;
+    }
+    return 1;
+}
+
+static void radio_fail(session *s) {
+    s->radio_set = 0;
+    s->net_set = 0;
+    emit(s, EV_ERROR, "That value is not valid", NULL, 0, 0, 0);
+}
+
+static void start_handset(session *s, const sim_request *req) {
+    char cmd[SIM_CMD_LEN];
+    if (!idle_at(s)) {
+        return;
+    }
+    s->radio_set = 0;
+    s->net_set = 0;
+    cmd[0] = '\0';
+    if (req->kind == REQ_AIRPLANE) {
+        int online = req->n1 ? 0 : 1;
+        if (cfun_command(online, cmd, sizeof cmd) != SIM_OK) {
+            radio_fail(s);
+            return;
+        }
+        s->radio_set = 1;
+        s->radio_set_online = online;
+        commands_reset(s);
+        if (script_add(s, cmd, TAG_CFUN, 15000) != 0) {
+            radio_fail(s);
+            return;
+        }
+        memset(cmd, 0, sizeof cmd);
+        begin_filled(s, ACT_USER);
+        return;
+    }
+    if (req->kind == REQ_NETWORK) {
+        if (cnmp_command(req->n1, cmd, sizeof cmd) != SIM_OK) {
+            radio_fail(s);
+            return;
+        }
+        s->net_set = 1;
+        s->net_set_mode = req->n1;
+        commands_reset(s);
+        if (script_add(s, cmd, TAG_CNMP, 15000) != 0) {
+            radio_fail(s);
+            return;
+        }
+        memset(cmd, 0, sizeof cmd);
+        begin_filled(s, ACT_USER);
+        return;
+    }
+    if (req->kind == REQ_OPERATOR) {
+        if (cops_command(req->text[0] == '\0' ? NULL : req->text, cmd, sizeof cmd) != SIM_OK) {
+            radio_fail(s);
+            return;
+        }
+        commands_reset(s);
+        if (script_add(s, cmd, TAG_NONE, 15000) != 0) {
+            radio_fail(s);
+            return;
+        }
+        memset(cmd, 0, sizeof cmd);
+        begin_filled(s, ACT_USER);
+        return;
+    }
+    if (req->kind == REQ_HANDSET) {
+        commands_reset(s);
+        if (script_add(s, "AT+CFUN?", TAG_CFUN, 15000) != 0 || script_add(s, "AT+CNMP?", TAG_CNMP, 15000) != 0 ||
+            script_add(s, "AT+CPSI?", TAG_CPSI, 15000) != 0) {
+            radio_fail(s);
+            return;
+        }
+        begin_filled(s, ACT_USER);
+        return;
+    }
+    commands_reset(s);
+    if (script_add(s, "AT+CGSN", TAG_CGSN, 5000) != 0 || script_add(s, "AT+CICCID", TAG_CICCID, 5000) != 0 ||
+        script_add(s, "AT+CCLK?", TAG_CCLK, 5000) != 0) {
+        radio_fail(s);
+        return;
+    }
+    begin_filled(s, ACT_USER);
 }
 
 static void start_one(session *s, const sim_request *req) {
@@ -3870,6 +4021,11 @@ static void start_one(session *s, const sim_request *req) {
         begin_filled(s, ACT_USER);
         return;
     }
+    if (req->kind == REQ_AIRPLANE || req->kind == REQ_NETWORK || req->kind == REQ_OPERATOR ||
+        req->kind == REQ_HANDSET || req->kind == REQ_IDENTITY) {
+        start_handset(s, req);
+        return;
+    }
     if (req->kind == REQ_FORWARD || req->kind == REQ_BARRING || req->kind == REQ_CALLER_ID ||
         req->kind == REQ_CALL_WAITING) {
         sim_status st = SIM_DENIED;
@@ -4196,6 +4352,7 @@ session *session_new(const platform *io, const app_config *cfg, store *db) {
     s->mms_body_at = -1;
     s->modem_index = -1;
     s->info.rssi = -1;
+    s->info.radio_online = 1;
     s->info.pin_left = -1;
     s->info.puk_left = -1;
     s->next_status = 15000;

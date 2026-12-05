@@ -249,10 +249,10 @@ int audio_headset_route(const char *capture, const char *const *profiles, int co
     if (profiles == NULL || count < 1) {
         return -1;
     }
-    if (profile_listed(profiles, count, "headset-head-unit")) {
-        picked = "headset-head-unit";
-    } else if (profile_listed(profiles, count, "headset-head-unit-cvsd")) {
+    if (profile_listed(profiles, count, "headset-head-unit-cvsd")) {
         picked = "headset-head-unit-cvsd";
+    } else if (profile_listed(profiles, count, "headset-head-unit")) {
+        picked = "headset-head-unit";
     } else {
         return -1;
     }
@@ -262,6 +262,19 @@ int audio_headset_route(const char *capture, const char *const *profiles, int co
         clear_route_out(profile, profile_n);
         clear_route_out(playback, playback_n);
         return -1;
+    }
+    return 0;
+}
+
+int audio_handsfree_ready(const char *profile, int rate, int channels) {
+    if (channels != 1) {
+        return 0;
+    }
+    if (sim_eq(profile, "headset-head-unit-cvsd")) {
+        return rate == 8000;
+    }
+    if (sim_eq(profile, "headset-head-unit")) {
+        return rate == 16000;
     }
     return 0;
 }

@@ -1025,6 +1025,7 @@ static void foundation_branch_cover(void **state) {
         {
             const char *profiles[] = {"a2dp-sink", "headset-head-unit-cvsd", "headset-head-unit"};
             const char *cvsd_only[] = {"headset-head-unit-cvsd"};
+            const char *msbc_only[] = {"headset-head-unit"};
             char card[128];
             char route_profile[128];
             char route_play[128];
@@ -1032,13 +1033,21 @@ static void foundation_branch_cover(void **state) {
                                                  route_profile, sizeof route_profile, route_play, sizeof route_play),
                              0);
             assert_string_equal(card, "bluez_card.AA_BB_CC_DD_EE_FF");
-            assert_string_equal(route_profile, "headset-head-unit");
+            assert_string_equal(route_profile, "headset-head-unit-cvsd");
             assert_string_equal(route_play, "bluez_output.AA:BB:CC:DD:EE:FF");
             printf("headset route %s %s %s\n", card, route_profile, route_play);
             assert_int_equal(audio_headset_route("bluez_input.AA:BB:CC:DD:EE:FF", cvsd_only, 1, card, sizeof card,
                                                  route_profile, sizeof route_profile, route_play, sizeof route_play),
                              0);
             assert_string_equal(route_profile, "headset-head-unit-cvsd");
+            assert_int_equal(audio_headset_route("bluez_input.AA:BB:CC:DD:EE:FF", msbc_only, 1, card, sizeof card,
+                                                 route_profile, sizeof route_profile, route_play, sizeof route_play),
+                             0);
+            assert_string_equal(route_profile, "headset-head-unit");
+            assert_int_equal(audio_handsfree_ready("headset-head-unit-cvsd", 8000, 1), 1);
+            assert_int_equal(audio_handsfree_ready("headset-head-unit-cvsd", 48000, 2), 0);
+            assert_int_equal(audio_handsfree_ready("headset-head-unit-cvsd", 16000, 1), 0);
+            assert_int_equal(audio_handsfree_ready("headset-head-unit", 16000, 1), 1);
             assert_int_equal(audio_headset_route("alsa_input.usb-mic", profiles, 3, card, sizeof card, route_profile,
                                                  sizeof route_profile, route_play, sizeof route_play),
                              -1);

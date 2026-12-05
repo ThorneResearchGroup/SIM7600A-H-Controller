@@ -577,12 +577,13 @@ static int open_alsa_stream(snd_pcm_t **out, const char *name, snd_pcm_stream_t 
     return 0;
 }
 
-static int open_pa_stream(pa_simple **out, const char *device, pa_stream_direction_t dir, const char *stream) {
+static int open_pa_stream(pa_simple **out, const char *device, pa_stream_direction_t dir, const char *stream,
+                          const pa_buffer_attr *attr) {
     pa_sample_spec spec;
     spec.format = PA_SAMPLE_S16LE;
     spec.rate = 8000;
     spec.channels = 1;
-    *out = pa_simple_new(NULL, "sim7600-messenger", dir, device, stream, &spec, NULL, NULL, NULL);
+    *out = pa_simple_new(NULL, "sim7600-messenger", dir, device, stream, &spec, NULL, attr, NULL);
     return *out != NULL ? 0 : -1;
 }
 
@@ -596,7 +597,7 @@ static int open_directed(snd_pcm_t **alsa, pa_simple **pa, const char *device, i
     if (sim_eq(name, "default")) {
         return open_alsa_stream(alsa, "default", SND_PCM_STREAM_PLAYBACK, 0);
     }
-    return open_pa_stream(pa, name, capture ? PA_STREAM_RECORD : PA_STREAM_PLAYBACK, stream);
+    return open_pa_stream(pa, name, capture ? PA_STREAM_RECORD : PA_STREAM_PLAYBACK, stream, NULL);
 }
 
 enum { AUDIO_ENUM_MS = 2000 };
@@ -880,7 +881,7 @@ static int open_resolved_capture(snd_pcm_t **alsa, pa_simple **pa, const char *c
     if (probed != 0) {
         return -1;
     }
-    return open_pa_stream(pa, chosen, PA_STREAM_RECORD, stream);
+    return open_pa_stream(pa, chosen, PA_STREAM_RECORD, stream, NULL);
 }
 
 enum { HEADSET_WAIT_MS = 3000 };
@@ -1138,6 +1139,103 @@ static int profile_is_active(const card_probe *q, const char *profile) {
     return q->active != NULL && sim_eq(q->active, profile);
 }
 
+typedef struct {
+    int dead;
+    int done;
+    int ok;
+    int rate;
+    int channels;
+} dev_spec;
+
+static void store_sample_spec(dev_spec *q, const pa_sample_spec *spec, int eol) {
+    if (q == NULL || q->dead) {
+        return;
+    }
+    if (spec != NULL) {
+        q->rate = (int)spec->rate;
+        q->channels = (int)spec->channels;
+        q->ok = 1;
+    }
+    if (eol) {
+        q->done = 1;
+    }
+}
+
+static void sink_spec_cb(pa_context *context, const pa_sink_info *info, int eol, void *userdata) {
+    (void)context;
+    store_sample_spec(userdata, info != NULL ? &info->sample_spec : NULL, eol);
+}
+
+static void source_spec_cb(pa_context *context, const pa_source_info *info, int eol, void *userdata) {
+    (void)context;
+    store_sample_spec(userdata, info != NULL ? &info->sample_spec : NULL, eol);
+}
+
+static int read_pa_spec(pa_mainloop *ml, pa_context *context, int capture, const char *name, int *rate, int *channels,
+                        int64_t deadline) {
+    dev_spec spec;
+    pa_operation *op;
+    int wait_rc;
+    memset(&spec, 0, sizeof spec);
+    if (name == NULL || name[0] == '\0') {
+        return -1;
+    }
+    if (capture) {
+        op = pa_context_get_source_info_by_name(context, name, source_spec_cb, &spec);
+    } else {
+        op = pa_context_get_sink_info_by_name(context, name, sink_spec_cb, &spec);
+    }
+    if (op == NULL) {
+        return -1;
+    }
+    wait_rc = pulse_wait(ml, deadline, &spec.done);
+    if (wait_rc != 0 || !spec.done) {
+        spec.dead = 1;
+    }
+    release_op(op, wait_rc == 0 && spec.done);
+    if (wait_rc != 0 || !spec.ok) {
+        return -1;
+    }
+    *rate = spec.rate;
+    *channels = spec.channels;
+    return 0;
+}
+
+/* BlueZ changes the card profile before the sink and source leave the music clock. */
+static int handsfree_devices_ready(pa_mainloop *ml, pa_context *context, const char *profile, const char *sink,
+                                   const char *source) {
+    int64_t now;
+    int64_t deadline;
+    now = posix_mono(NULL);
+    if (now <= 0) {
+        return 0;
+    }
+    deadline = now + HEADSET_WAIT_MS;
+    while (posix_mono(NULL) < deadline) {
+        int sink_rate = 0;
+        int sink_ch = 0;
+        int src_rate = 0;
+        int src_ch = 0;
+        if (read_pa_spec(ml, context, 0, sink, &sink_rate, &sink_ch, deadline) == 0 &&
+            read_pa_spec(ml, context, 1, source, &src_rate, &src_ch, deadline) == 0 &&
+            audio_handsfree_ready(profile, sink_rate, sink_ch) &&
+            audio_handsfree_ready(profile, src_rate, src_ch)) {
+            return 1;
+        }
+        if (posix_mono(NULL) >= deadline) {
+            break;
+        }
+        usleep(20000);
+    }
+    return 0;
+}
+
+static int finish_handsfree(pa_mainloop *ml, pa_context *context, card_probe *q, posix_state *st, const char *profile,
+                            const char *sink, const char *source) {
+    int ready = handsfree_devices_ready(ml, context, profile, sink, source);
+    return headset_finish(ml, context, q, st, ready ? 1 : -1);
+}
+
 /* Card name follows audio_headset_route; the guess list is replaced by the card's profiles. */
 static int prepare_headset(posix_state *st, const char *capture, char *playback, size_t playback_n) {
     const char *guess_profiles[] = {"headset-head-unit"};
@@ -1174,7 +1272,7 @@ static int prepare_headset(posix_state *st, const char *capture, char *playback,
         return headset_finish(ml, context, &q, st, 0);
     }
     if (profile_is_active(&q, chosen)) {
-        return headset_finish(ml, context, &q, st, 1);
+        return finish_handsfree(ml, context, &q, st, chosen, playback, capture);
     }
     if (q.active != NULL && q.active[0] != '\0' && strlen(q.active) + 1 <= sizeof prev_buf &&
         strlen(card) + 1 <= sizeof st->hs_card) {
@@ -1204,7 +1302,7 @@ static int prepare_headset(posix_state *st, const char *capture, char *playback,
         if (card_read(ml, context, &q, card, deadline) == 0 && profile_is_active(&q, chosen)) {
             mark_headset_restore(st, card, prev_buf);
             release_op(set_op, 1);
-            return headset_finish(ml, context, &q, st, 1);
+            return finish_handsfree(ml, context, &q, st, chosen, playback, capture);
         }
         if (q.success == 1 && !st->hs_restore) {
             mark_headset_restore(st, card, prev_buf);
@@ -1327,8 +1425,14 @@ static int posix_pcm_open(void *ctx, const char *playback, const char *capture) 
             return -1;
         }
         if (headset > 0) {
-            if (open_pa_stream(&st->pa_play, route_play, PA_STREAM_PLAYBACK, "call") != 0 ||
-                open_pa_stream(&st->pa_cap, resolved, PA_STREAM_RECORD, "call") != 0) {
+            pa_buffer_attr call_attr;
+            call_attr.maxlength = (uint32_t)-1;
+            call_attr.tlength = 640;
+            call_attr.prebuf = 0;
+            call_attr.minreq = (uint32_t)-1;
+            call_attr.fragsize = 320;
+            if (open_pa_stream(&st->pa_play, route_play, PA_STREAM_PLAYBACK, "call", &call_attr) != 0 ||
+                open_pa_stream(&st->pa_cap, resolved, PA_STREAM_RECORD, "call", &call_attr) != 0) {
                 restore_then_shutdown(st);
                 return -1;
             }

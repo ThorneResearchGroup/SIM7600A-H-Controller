@@ -60,5 +60,6 @@ int audio_capture_source(const char *configured, const char *default_source, con
                          char *out, size_t out_n);
 int audio_headset_route(const char *capture, const char *const *profiles, int count, char *card, size_t card_n,
                         char *profile, size_t profile_n, char *playback, size_t playback_n);
+int audio_handsfree_ready(const char *profile, int rate, int channels);
 
 #endif

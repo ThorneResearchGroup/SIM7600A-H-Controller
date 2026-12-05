@@ -186,6 +186,86 @@ int audio_capture_source(const char *configured, const char *default_source, con
     return -1;
 }
 
+static void clear_route_out(char *out, size_t out_n) {
+    if (out != NULL && out_n > 0) {
+        out[0] = '\0';
+    }
+}
+
+static int profile_listed(const char *const *profiles, int count, const char *name) {
+    int i;
+    if (profiles == NULL || name == NULL || count < 1) {
+        return 0;
+    }
+    for (i = 0; i < count; i++) {
+        if (sim_eq(profiles[i], name)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int write_joined(char *out, size_t out_n, const char *prefix, const char *addr, int colon_to_underscore) {
+    size_t pre;
+    size_t n;
+    size_t i;
+    pre = strlen(prefix);
+    n = strlen(addr);
+    if (pre >= out_n || n >= out_n - pre) {
+        return 0;
+    }
+    memcpy(out, prefix, pre);
+    if (!colon_to_underscore) {
+        memcpy(out + pre, addr, n + 1);
+        return 1;
+    }
+    for (i = 0; i < n; i++) {
+        out[pre + i] = addr[i] == ':' ? '_' : addr[i];
+    }
+    out[pre + n] = '\0';
+    return 1;
+}
+
+int audio_headset_route(const char *capture, const char *const *profiles, int count, char *card, size_t card_n,
+                        char *profile, size_t profile_n, char *playback, size_t playback_n) {
+    static const char prefix[] = "bluez_input.";
+    const char *addr;
+    const char *picked = NULL;
+    int args_ok;
+    args_ok = card != NULL && profile != NULL && playback != NULL && card_n > 1 && profile_n > 1 && playback_n > 1;
+    clear_route_out(card, card_n);
+    clear_route_out(profile, profile_n);
+    clear_route_out(playback, playback_n);
+    if (!args_ok) {
+        return -1;
+    }
+    if (audio_source_is_monitor(capture) || !starts_with(capture, prefix)) {
+        return -1;
+    }
+    addr = capture + (sizeof prefix - 1);
+    if (addr[0] == '\0') {
+        return -1;
+    }
+    if (profiles == NULL || count < 1) {
+        return -1;
+    }
+    if (profile_listed(profiles, count, "headset-head-unit")) {
+        picked = "headset-head-unit";
+    } else if (profile_listed(profiles, count, "headset-head-unit-cvsd")) {
+        picked = "headset-head-unit-cvsd";
+    } else {
+        return -1;
+    }
+    if (!write_joined(card, card_n, "bluez_card.", addr, 1) || !copy_chosen(picked, profile, profile_n) ||
+        !write_joined(playback, playback_n, "bluez_output.", addr, 0)) {
+        clear_route_out(card, card_n);
+        clear_route_out(profile, profile_n);
+        clear_route_out(playback, playback_n);
+        return -1;
+    }
+    return 0;
+}
+
 static sim_status copy_fit_field(char *dst, size_t n, const char *value) {
     if (value == NULL || strlen(value) >= n) {
         return SIM_ERR;

@@ -46,6 +46,9 @@ enum {
     REQ_VOICEMAIL,
     REQ_HANGUP,
     REQ_DTMF,
+    REQ_MUTE,
+    REQ_SPEAKER_MUTE,
+    REQ_HOLD,
     REQ_DECLINE,
     REQ_IMPORT_PB,
     REQ_WRITE_PB,
@@ -115,6 +118,10 @@ typedef struct {
     int call_state;
     int64_t call_id;
     int call_answered;
+    int call_muted;
+    int call_speaker_muted;
+    int call_held;
+    char call_waiting[SIM_NUM_MAX];
     char data_ip[64];
     char unsupported[256];
 } session_info;

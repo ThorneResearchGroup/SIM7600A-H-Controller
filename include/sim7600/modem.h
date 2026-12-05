@@ -78,9 +78,15 @@ sim_status dial_command(const char *number, char *out, size_t n);
 sim_status answer_command(char *out, size_t n);
 sim_status hangup_command(char *out, size_t n);
 sim_status dtmf_command(const char *tone, char *out, size_t n);
+sim_status mute_command(int on, char *out, size_t n);
+sim_status speaker_mute_command(int on, char *out, size_t n);
+sim_status hold_command(int action, char *out, size_t n);
 int call_is_ring(const char *line);
 int call_voice(const char *line);
 sim_status call_clip(const char *line, char *number, size_t n);
+sim_status call_waiting_line(const char *line, char *number, size_t n);
+sim_status call_list_line(const char *line, int *stat, char *number, size_t n);
+sim_status call_error_line(const char *line, char *text, size_t n);
 int call_result(const char *line, char *result, size_t n);
 
 sim_status pb_select_command(const char *memory, char *out, size_t n);

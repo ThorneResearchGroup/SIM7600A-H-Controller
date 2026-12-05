@@ -85,6 +85,12 @@ static int command_id(const char *name) {
         {"voicemail", CLI_VOICEMAIL},
         {"hangup", CLI_HANGUP},
         {"dtmf", CLI_DTMF},
+        {"mute", CLI_MUTE},
+        {"speaker", CLI_SPEAKER},
+        {"hold", CLI_HOLD},
+        {"join", CLI_JOIN},
+        {"reject-waiting", CLI_REJECT_WAITING},
+        {"transfer", CLI_TRANSFER},
         {"decline", CLI_DECLINE},
         {"pin", CLI_PIN},
         {"puk", CLI_PUK},
@@ -264,6 +270,10 @@ static int parse_rest(int id, int argc, char **argv, int at, cli_opts *out) {
     case CLI_ANSWER:
     case CLI_VOICEMAIL:
     case CLI_HANGUP:
+    case CLI_HOLD:
+    case CLI_JOIN:
+    case CLI_REJECT_WAITING:
+    case CLI_TRANSFER:
     case CLI_DECLINE:
     case CLI_IMPORT_PB:
     case CLI_DATA_UP:
@@ -294,6 +304,32 @@ static int parse_rest(int id, int argc, char **argv, int at, cli_opts *out) {
     case CLI_DTMF:
     case CLI_DELETE_PB:
         return one_text(argc, argv, at, out, "missing number");
+    case CLI_MUTE:
+        if (need_tok(argc, argv, at, out, "missing mute", &tok) != 0) {
+            return -1;
+        }
+        if (sim_eq(tok, "on")) {
+            out->n1 = 1;
+        } else if (sim_eq(tok, "off")) {
+            out->n1 = 0;
+        } else {
+            fail(out, "invalid mute");
+            return -1;
+        }
+        return no_more(argc, at + 1, out);
+    case CLI_SPEAKER:
+        if (need_tok(argc, argv, at, out, "missing speaker", &tok) != 0) {
+            return -1;
+        }
+        if (sim_eq(tok, "off")) {
+            out->n1 = 1;
+        } else if (sim_eq(tok, "on")) {
+            out->n1 = 0;
+        } else {
+            fail(out, "invalid speaker");
+            return -1;
+        }
+        return no_more(argc, at + 1, out);
     case CLI_SAVE_CONTACT:
     case CLI_WRITE_PB:
         return number_then_join(argc, argv, at, out, out->text, sizeof out->text, out->name, sizeof out->name,
@@ -635,6 +671,30 @@ sim_status cli_request(const cli_opts *opt, sim_request *req) {
     case CLI_DTMF:
         req->kind = REQ_DTMF;
         fill_text(req, opt);
+        return SIM_OK;
+    case CLI_MUTE:
+        req->kind = REQ_MUTE;
+        req->n1 = opt->n1;
+        return SIM_OK;
+    case CLI_SPEAKER:
+        req->kind = REQ_SPEAKER_MUTE;
+        req->n1 = opt->n1;
+        return SIM_OK;
+    case CLI_HOLD:
+        req->kind = REQ_HOLD;
+        req->n1 = 2;
+        return SIM_OK;
+    case CLI_JOIN:
+        req->kind = REQ_HOLD;
+        req->n1 = 3;
+        return SIM_OK;
+    case CLI_REJECT_WAITING:
+        req->kind = REQ_HOLD;
+        req->n1 = 0;
+        return SIM_OK;
+    case CLI_TRANSFER:
+        req->kind = REQ_HOLD;
+        req->n1 = 4;
         return SIM_OK;
     case CLI_DECLINE:
         req->kind = REQ_DECLINE;

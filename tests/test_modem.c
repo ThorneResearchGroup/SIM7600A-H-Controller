@@ -268,6 +268,40 @@ static void test_modem_commands(void **state) {
     assert_string_equal(name, "10.0.0.2");
     assert_int_equal(parse_cgpaddr("+IPADDR: 10.1.1.1", name, sizeof name), SIM_OK);
     assert_string_equal(name, "10.1.1.1");
+
+    assert_int_equal(mute_command(1, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CMUT=1");
+    assert_int_equal(mute_command(0, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CMUT=0");
+    assert_int_equal(mute_command(2, cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(mute_command(-1, cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(speaker_mute_command(1, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+VMUTE=1");
+    assert_int_equal(speaker_mute_command(0, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+VMUTE=0");
+    assert_int_equal(speaker_mute_command(3, cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(hold_command(0, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CHLD=0");
+    assert_int_equal(hold_command(1, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CHLD=1");
+    assert_int_equal(hold_command(2, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CHLD=2");
+    assert_int_equal(hold_command(3, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CHLD=3");
+    assert_int_equal(hold_command(4, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CHLD=4");
+    assert_int_equal(hold_command(5, cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(hold_command(-1, cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(call_waiting_line("+CCWA: \"+15551212\",145,1", number, sizeof number), SIM_OK);
+    assert_string_equal(number, "+15551212");
+    stat = -1;
+    assert_int_equal(call_list_line("+CLCC: 1,0,1,0,0,\"+15550099\",145", &stat, number, sizeof number), SIM_OK);
+    assert_int_equal(stat, 1);
+    assert_string_equal(number, "+15550099");
+    assert_int_equal(call_error_line("+CEER: \"Normal call clearing\"", name, sizeof name), SIM_OK);
+    assert_non_null(strstr(name, "Normal"));
+    assert_string_equal(name, "Normal call clearing");
+    printf("call mute hold\n");
 }
 
 int main(void) {

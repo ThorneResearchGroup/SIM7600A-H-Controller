@@ -8,6 +8,7 @@ enum {
     CLI_GUI = 0,
     CLI_STATUS,
     CLI_SEND,
+    CLI_PICTURE,
     CLI_MESSAGES,
     CLI_SYNC,
     CLI_DELETE_MESSAGES,

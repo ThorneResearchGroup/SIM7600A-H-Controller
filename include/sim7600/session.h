@@ -37,6 +37,7 @@ enum {
     REQ_PIN,
     REQ_PUK,
     REQ_SEND_SMS,
+    REQ_SEND_MMS,
     REQ_SYNC_SMS,
     REQ_DELETE_MESSAGES,
     REQ_SAVE_CONTACT,

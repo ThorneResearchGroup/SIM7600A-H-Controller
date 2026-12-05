@@ -220,6 +220,7 @@ struct session {
     unsigned rev;
     int mms_on;
     int mms_fetch;
+    int mms_post;
     int mms_step;
     int mms_bring;
     int mms_kind;
@@ -232,6 +233,9 @@ struct session {
     int64_t mms_id;
     int mms_q_n;
     mms_job mms_q[MMS_Q];
+    uint8_t *mms_body;
+    size_t mms_body_len;
+    int mms_body_at;
     int svc_note;
     int svc_kind;
     int svc_code;
@@ -245,6 +249,8 @@ static const char *k_pause =
     "SMS, calls, data-mode changes, GNSS, USSD, HTTP, FTP, and mail stay paused until then.";
 
 static void emit(session *s, int kind, const char *text, const char *extra, int code, int n1, int64_t id);
+static void free_mms_body(session *s);
+static void mms_mark_failed(session *s, const char *err);
 static void stop_gnss_thread(session *s);
 static void stop_pcm_thread(session *s);
 static void start_pcm_thread(session *s);
@@ -418,6 +424,23 @@ static void free_stage(session *s) {
     s->stage_at = -1;
 }
 
+static void free_mms_body(session *s) {
+    sim_free(s->mms_body);
+    s->mms_body = NULL;
+    s->mms_body_len = 0;
+    s->mms_body_at = -1;
+}
+
+static void mms_mark_failed(session *s, const char *err) {
+    if (s->db != NULL && s->mms_id > 0) {
+        store_update_message(s->db, s->mms_id, "failed", "");
+    }
+    emit(s, EV_ERROR, err != NULL && err[0] != '\0' ? err : "Modem command failed", NULL, 0, 0, 0);
+    emit(s, EV_REFRESH, NULL, NULL, 0, 0, s->mms_id);
+    free_mms_body(s);
+    s->mms_post = 0;
+}
+
 static void free_snap(session *s) {
     sim_free(s->snap);
     s->snap = NULL;
@@ -552,12 +575,17 @@ static void drop_link(session *s, const char *msg) {
     s->expect_pdu = 0;
     s->inbox_n = 0;
     s->del_n = 0;
+    if (s->mms_post && s->db != NULL && s->mms_id > 0) {
+        store_update_message(s->db, s->mms_id, "failed", "");
+    }
     s->mms_on = 0;
     s->mms_fetch = 0;
+    s->mms_post = 0;
     s->mms_q_n = 0;
     s->mms_stored = 0;
     sms_assembly_clear(&s->assembly);
     free_stage(s);
+    free_mms_body(s);
     free_snap(s);
     sim_copy(s->info.error, sizeof s->info.error, text);
     arm_backoff(s);
@@ -575,11 +603,14 @@ static void fail_action(session *s, const char *msg) {
         return;
     }
     if (s->act == ACT_MMS) {
-        if (!s->mms_stored) {
+        if (s->mms_post) {
+            mms_mark_failed(s, msg != NULL ? msg : "Modem command failed");
+        } else if (!s->mms_stored) {
             mms_store_fallback(s, msg != NULL ? msg : "Modem command failed");
         }
         s->mms_on = 0;
         s->mms_fetch = 0;
+        s->mms_post = 0;
         go_ready(s);
         return;
     }
@@ -1190,6 +1221,54 @@ static int start_mms_down(session *s) {
     }
     adopt_list(s, &list, 30000);
     return begin_filled(s, ACT_MMS) == 0 ? 0 : -1;
+}
+
+static int mms_finish_send(session *s) {
+    int ok = 0;
+    if (s->http != NULL && s->http_len > 0 && mms_send_status((const uint8_t *)s->http, s->http_len) == SIM_OK) {
+        ok = 1;
+    }
+    if (s->db != NULL && s->mms_id > 0) {
+        store_update_message(s->db, s->mms_id, ok ? "sent" : "failed", "");
+    }
+    if (!ok) {
+        emit(s, EV_ERROR, "Picture was rejected", NULL, 0, 0, 0);
+    }
+    emit(s, EV_REFRESH, NULL, NULL, 0, 0, s->mms_id);
+    free_mms_body(s);
+    s->mms_post = 0;
+    return ok;
+}
+
+static int start_mms_post(session *s) {
+    cmd_list list;
+    sim_status st;
+    const char *why;
+    int rc;
+    if (s->mms_body == NULL || s->mms_body_len == 0 || s->mms_body_len > 300u * 1024u) {
+        mms_mark_failed(s, "The picture is too large");
+        return -1;
+    }
+    commands_reset(s);
+    http_reset(s);
+    s->mms_post = 1;
+    s->mms_fetch = 0;
+    s->mms_step = 2;
+    st = http_form_body("POST", s->cfg.mmsc, "application/vnd.wap.mms-message", s->mms_body, (int)s->mms_body_len,
+                        s->cfg.mms_proxy, &list);
+    if (st != SIM_OK) {
+        why = (s->cfg.mms_proxy[0] != '\0') ? "MMS proxy is not valid" : "HTTP request was rejected";
+        mms_mark_failed(s, why);
+        return -1;
+    }
+    adopt_list(s, &list, 60000);
+    s->mms_body_at = list.prompt;
+    log_msg(s, s->cfg.mmsc);
+    rc = begin_filled(s, ACT_MMS);
+    if (rc != 0 && s->mms_post) {
+        mms_mark_failed(s, "Could not build the picture");
+    }
+    return rc == 0 ? 0 : -1;
 }
 
 static void mms_begin_job(session *s, const mms_job *job) {
@@ -1853,7 +1932,7 @@ static void on_line(session *s, const char *line) {
         note_cip_range(s, line);
         return;
     }
-    if (s->mms_fetch && sim_has(line, "+HTTPREAD:")) {
+    if ((s->mms_fetch || s->mms_post) && sim_has(line, "+HTTPREAD:")) {
         const char *mark = strchr(line, ':');
         int nbytes = mark != NULL ? atoi(mark + 1) : 0;
         http_reset(s);
@@ -1926,7 +2005,10 @@ static void on_prompt(session *s) {
         fail_action(s, "Unexpected modem prompt");
         return;
     }
-    if (s->stage != NULL && s->script_i == s->stage_at) {
+    if (s->mms_body != NULL && s->script_i == s->mms_body_at) {
+        data = s->mms_body;
+        n = s->mms_body_len;
+    } else if (s->stage != NULL && s->script_i == s->stage_at) {
         data = s->stage;
         n = s->stage_len;
     } else {
@@ -2293,6 +2375,13 @@ static void on_error(session *s, const at_event *ev) {
         return;
     }
     if (s->act == ACT_MMS) {
+        if (s->mms_post) {
+            mms_mark_failed(s, text);
+            s->mms_fetch = 0;
+            s->mms_on = 0;
+            go_ready(s);
+            return;
+        }
         if (!s->mms_stored) {
             mms_store_fallback(s, text);
         }
@@ -2364,7 +2453,7 @@ static void handle_at(session *s, const at_event *ev) {
         return;
     }
     if (ev->kind == AT_DATA || ev->kind == AT_PAYLOAD) {
-        if ((s->act == ACT_HTTP || (s->act == ACT_MMS && s->mms_fetch)) && ev->raw_len > 0) {
+        if ((s->act == ACT_HTTP || (s->act == ACT_MMS && (s->mms_fetch || s->mms_post))) && ev->raw_len > 0) {
             http_append_bytes(s, ev->raw, ev->raw_len);
         }
         if (s->info.paused && ev->raw_len > 0) {
@@ -2591,6 +2680,17 @@ static void script_finished(session *s) {
         if (s->mms_step == 1) {
             s->info.data_up = 1;
             s->info.data_internal = 1;
+            if (s->mms_post) {
+                if (start_mms_post(s) != 0) {
+                    if (s->mms_bring && s->mms_post == 0 && start_mms_down(s) == 0) {
+                        return;
+                    }
+                    s->mms_on = 0;
+                    s->mms_fetch = 0;
+                    go_ready(s);
+                }
+                return;
+            }
             if (start_mms_http(s) != 0) {
                 if (s->mms_bring && start_mms_down(s) == 0) {
                     return;
@@ -2602,9 +2702,15 @@ static void script_finished(session *s) {
             return;
         }
         if (s->mms_step == 2) {
-            s->mms_fetch = 0;
-            mms_finish_http(s);
-            if (s->mms_bring && start_mms_down(s) == 0) {
+            int post = s->mms_post;
+            int sent_ok = 0;
+            if (post) {
+                sent_ok = mms_finish_send(s);
+            } else {
+                s->mms_fetch = 0;
+                mms_finish_http(s);
+            }
+            if ((!post || sent_ok) && s->mms_bring && start_mms_down(s) == 0) {
                 return;
             }
             s->mms_on = 0;
@@ -2927,6 +3033,171 @@ static void script_pcm_reg(session *s, int on, int timeout_ms) {
     script_add(s, pcm_reg_command(on), TAG_NONE, timeout_ms);
 }
 
+#define MMS_POST_MAX (300u * 1024u)
+
+static int load_picture_file(session *s, const char *path, uint8_t **out, size_t *out_n) {
+    int64_t sz = 0;
+    size_t got = 0;
+    uint8_t *buf;
+    if (path == NULL || path[0] == '\0' || s->io.file_size == NULL || s->io.read_file == NULL) {
+        return -1;
+    }
+    if (s->io.file_size(s->io.ctx, path, &sz) != 0 || sz <= 0) {
+        return -1;
+    }
+    if ((uint64_t)sz > MMS_POST_MAX) {
+        return -2;
+    }
+    buf = sim_alloc((size_t)sz + 1);
+    if (buf == NULL) {
+        return -1;
+    }
+    if (s->io.read_file(s->io.ctx, path, (char *)buf, (size_t)sz + 1, &got) != 0 || got == 0 || got > MMS_POST_MAX) {
+        sim_free(buf);
+        return got > MMS_POST_MAX ? -2 : -1;
+    }
+    *out = buf;
+    *out_n = got;
+    return 0;
+}
+
+static int image_kind_file(const uint8_t *b, size_t n, const char *path) {
+    const char *dot = NULL;
+    const char *name = path;
+    if (b != NULL && n >= 6 && (memcmp(b, "GIF89a", 6) == 0 || memcmp(b, "GIF87a", 6) == 0)) {
+        return MMS_IMG_GIF;
+    }
+    if (b != NULL && n >= 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff) {
+        return MMS_IMG_JPEG;
+    }
+    if (b != NULL && n >= 8 && b[0] == 0x89 && memcmp(b + 1, "PNG\r\n\x1a\n", 7) == 0) {
+        return MMS_IMG_PNG;
+    }
+    if (name != NULL) {
+        dot = strrchr(name, '.');
+    }
+    if (dot == NULL) {
+        return MMS_IMG_NONE;
+    }
+    if (sim_eq(dot, ".gif") || sim_eq(dot, ".GIF")) {
+        return MMS_IMG_GIF;
+    }
+    if (sim_eq(dot, ".jpg") || sim_eq(dot, ".jpeg") || sim_eq(dot, ".JPG") || sim_eq(dot, ".JPEG")) {
+        return MMS_IMG_JPEG;
+    }
+    if (sim_eq(dot, ".png") || sim_eq(dot, ".PNG")) {
+        return MMS_IMG_PNG;
+    }
+    return MMS_IMG_NONE;
+}
+
+static int begin_mms_up(session *s) {
+    cmd_list list;
+    int rc;
+    if (data_up_plan(&s->cfg, s->mms_kind, &list) != SIM_OK) {
+        mms_mark_failed(s, "Could not build the data commands");
+        return -1;
+    }
+    commands_reset(s);
+    s->mms_body_at = -1;
+    s->mms_step = 1;
+    s->mms_fetch = 0;
+    adopt_list(s, &list, 60000);
+    rc = begin_filled(s, ACT_MMS);
+    if (rc != 0 && s->mms_post) {
+        mms_mark_failed(s, "Could not build the data commands");
+    }
+    return rc == 0 ? 0 : -1;
+}
+
+static void send_outgoing_mms(session *s, const sim_request *req) {
+    char number[SIM_NUM_MAX];
+    char when[40];
+    char path[SIM_PATH_MAX];
+    uint8_t *img = NULL;
+    size_t img_n = 0;
+    uint8_t *pdu = NULL;
+    size_t pdu_n = 0;
+    int kind;
+    int loaded;
+    sim_status built;
+    if (norm_or_error(s, req->extra, number, sizeof number) != 0) {
+        return;
+    }
+    loaded = load_picture_file(s, req->path, &img, &img_n);
+    if (loaded == -2) {
+        emit(s, EV_ERROR, "The picture is too large", NULL, 0, 0, 0);
+        return;
+    }
+    if (loaded != 0) {
+        emit(s, EV_ERROR, "Could not read the picture", NULL, 0, 0, 0);
+        return;
+    }
+    kind = image_kind_file(img, img_n, req->path);
+    if (kind == MMS_IMG_NONE) {
+        sim_free(img);
+        emit(s, EV_ERROR, "The picture is not a png, jpeg, or gif", NULL, 0, 0, 0);
+        return;
+    }
+    if (s->cfg.mmsc[0] == '\0') {
+        sim_free(img);
+        emit(s, EV_ERROR, "Set the MMSC address in Settings", NULL, 0, 0, 0);
+        return;
+    }
+    path[0] = '\0';
+    if (save_picture(s, img, img_n, kind, path, sizeof path) != 0) {
+        path[0] = '\0';
+        emit(s, EV_ERROR, "Could not save the picture", NULL, 0, 0, 0);
+    }
+    iso_now(s, when, sizeof when);
+    if (when[0] == '\0') {
+        sim_copy(when, sizeof when, "1970-01-01T00:00:00Z");
+    }
+    s->mms_id = 0;
+    if (s->db == NULL || store_add_outgoing_mms(s->db, number, req->text, path, when, &s->mms_id) != SIM_OK) {
+        sim_free(img);
+        emit(s, EV_ERROR, "Could not store the outgoing picture", NULL, 0, 0, 0);
+        return;
+    }
+    sim_copy(s->mms_peer, sizeof s->mms_peer, number);
+    s->mms_stored = 1;
+    emit(s, EV_REFRESH, NULL, NULL, 0, 0, s->mms_id);
+    pdu = sim_alloc(MMS_POST_MAX);
+    built = pdu == NULL ? SIM_ERR : mms_build_send(number, req->text, img, img_n, kind, pdu, MMS_POST_MAX, &pdu_n);
+    sim_free(img);
+    if (built != SIM_OK || pdu_n == 0 || pdu_n > MMS_POST_MAX) {
+        sim_free(pdu);
+        mms_mark_failed(s, "The picture is too large");
+        return;
+    }
+    free_mms_body(s);
+    s->mms_body = pdu;
+    s->mms_body_len = pdu_n;
+    s->mms_body_at = -1;
+    if (s->info.data_up && !s->info.data_internal) {
+        mms_mark_failed(s, "Start the modem data stack first");
+        return;
+    }
+    if (!s->info.data_internal && s->internal_kind != 1 && s->internal_kind != 2) {
+        mms_mark_failed(s, "This modem does not support that tool");
+        return;
+    }
+    s->mms_on = 1;
+    s->mms_post = 1;
+    s->mms_fetch = 0;
+    s->mms_bring = s->info.data_internal ? 0 : 1;
+    s->mms_kind = s->internal_kind;
+    if (s->mms_bring) {
+        if (begin_mms_up(s) != 0) {
+            s->mms_on = 0;
+        }
+        return;
+    }
+    if (start_mms_post(s) != 0) {
+        s->mms_on = 0;
+    }
+}
+
 static void start_one(session *s, const sim_request *req) {
     char cmd[SIM_CMD_LEN];
     char number[SIM_NUM_MAX];
@@ -3071,6 +3342,10 @@ static void start_one(session *s, const sim_request *req) {
         log_sms_line(number, strlen(req->text), line, sizeof line);
         log_msg(s, line);
         send_first_cmgs(s);
+        return;
+    }
+    if (req->kind == REQ_SEND_MMS) {
+        send_outgoing_mms(s, req);
         return;
     }
     if (req->kind == REQ_SYNC_SMS) {
@@ -3918,6 +4193,7 @@ session *session_new(const platform *io, const app_config *cfg, store *db) {
     s->lease.pid = -1;
     s->lease.fd = -1;
     s->stage_at = -1;
+    s->mms_body_at = -1;
     s->modem_index = -1;
     s->info.rssi = -1;
     s->info.pin_left = -1;
@@ -3949,6 +4225,7 @@ void session_free(session *s) {
     sim_free(s->http);
     sim_free(s->sock_log);
     free_stage(s);
+    free_mms_body(s);
     free_snap(s);
     pthread_mutex_destroy(&s->mu);
     sim_free(s);

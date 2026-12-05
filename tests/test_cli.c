@@ -178,6 +178,9 @@ static void test_cli_send(void **state) {
     assert_int_equal(cli_parse(2, bad, 1000, &opt), SIM_ERR);
     assert_string_equal(opt.error, "unknown command");
 
+    CHECK(CLI_PICTURE, REQ_SEND_MMS, "hello there", "+15551212", "", "/tmp/a.gif", 0, 0, "picture", "+15551212",
+          "/tmp/a.gif", "hello", "there");
+    CHECK(CLI_PICTURE, REQ_SEND_MMS, "", "+15551212", "", "/tmp/a.gif", 0, 0, "picture", "+15551212", "/tmp/a.gif");
     CHECK(CLI_STATUS, 0, "", "", "", "", 0, 0, "status");
     CHECK(CLI_MESSAGES, 0, "", "", "", "", 0, 0, "messages");
     CHECK(CLI_MESSAGES, 0, "", "", "", "", 0, 0, "messages", "4164537757");

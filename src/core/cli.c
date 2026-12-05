@@ -73,6 +73,7 @@ static int command_id(const char *name) {
     } table[] = {
         {"status", CLI_STATUS},
         {"send", CLI_SEND},
+        {"picture", CLI_PICTURE},
         {"messages", CLI_MESSAGES},
         {"sync", CLI_SYNC},
         {"delete-messages", CLI_DELETE_MESSAGES},
@@ -291,6 +292,24 @@ static int parse_rest(int id, int argc, char **argv, int at, cli_opts *out) {
     case CLI_SEND:
         return number_then_join(argc, argv, at, out, out->extra, sizeof out->extra, out->text, sizeof out->text,
                                 "missing text");
+    case CLI_PICTURE:
+        if (need_tok(argc, argv, at, out, "missing number", &tok) != 0) {
+            return -1;
+        }
+        if (copy_fit(out->extra, sizeof out->extra, tok, out) != 0) {
+            return -1;
+        }
+        if (need_tok(argc, argv, at + 1, out, "missing path", &tok) != 0) {
+            return -1;
+        }
+        if (copy_fit(out->path, sizeof out->path, tok, out) != 0) {
+            return -1;
+        }
+        if (at + 2 >= argc) {
+            out->text[0] = '\0';
+            return 0;
+        }
+        return join_from(argc, argv, at + 2, out->text, sizeof out->text, out, "missing text");
     case CLI_MESSAGES:
         if (at >= argc) {
             return 0;
@@ -722,6 +741,12 @@ sim_status cli_request(const cli_opts *opt, sim_request *req) {
     case CLI_SEND:
         req->kind = REQ_SEND_SMS;
         fill_extra(req, opt);
+        fill_text(req, opt);
+        return SIM_OK;
+    case CLI_PICTURE:
+        req->kind = REQ_SEND_MMS;
+        fill_extra(req, opt);
+        fill_path(req, opt);
         fill_text(req, opt);
         return SIM_OK;
     case CLI_SYNC:

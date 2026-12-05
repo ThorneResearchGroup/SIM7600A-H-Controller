@@ -125,6 +125,8 @@ sim_status ussd_parse(const char *line, char *text, size_t n, int *status);
 
 int http_allowed(const char *command);
 sim_status http_form(const char *method, const char *url, const char *headers, const char *body, cmd_list *out);
+sim_status http_form_body(const char *method, const char *url, const char *content_type, const void *body, int body_len,
+                          const char *proxy, cmd_list *out);
 int cmgs_tpdu_len(const char *hex);
 
 sim_status ftp_plan(const app_config *cfg, int action, int active, int resume, const char *remote, cmd_list *out);

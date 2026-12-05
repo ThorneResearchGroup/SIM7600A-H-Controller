@@ -372,10 +372,115 @@ static int read_some(const platform *io, int fd, char *buf, size_t n) {
     return got;
 }
 
+static int grant_tty_path(const char *path) {
+    const char *rest;
+    int digits;
+    if (path == NULL) {
+        return 0;
+    }
+    if (strncmp(path, "/dev/ttyUSB", 11) == 0) {
+        rest = path + 11;
+    } else if (strncmp(path, "/dev/ttyACM", 11) == 0) {
+        rest = path + 11;
+    } else {
+        return 0;
+    }
+    digits = 0;
+    while (rest[digits] >= '0' && rest[digits] <= '9') {
+        digits++;
+        if (digits > 3) {
+            return 0;
+        }
+    }
+    return digits >= 1 && rest[digits] == '\0';
+}
+
+static int script_add(char *dst, size_t cap, size_t *used, const char *text) {
+    size_t len = strlen(text);
+    if (*used >= cap || len >= cap - *used) {
+        return -1;
+    }
+    memcpy(dst + *used, text, len);
+    *used += len;
+    dst[*used] = '\0';
+    return 0;
+}
+
+static void grant_close(const platform *io, int fd) {
+    if (fd >= 0 && io->close_fd != NULL) {
+        io->close_fd(io->ctx, fd);
+    }
+}
+
+sim_status ports_grant(const platform *io, const port_node *nodes, int n) {
+    static const char rule[] =
+        "SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"1e0e\", ATTRS{idProduct}==\"9001\", "
+        "GROUP=\"plugdev\", MODE=\"0660\"";
+    char script[4096];
+    char *argv[6];
+    size_t used = 0;
+    int i;
+    int accepted = 0;
+    int pid = -1;
+    int fd = -1;
+    int status = 1;
+    if (n < 0 || (n > 0 && nodes == NULL)) {
+        return SIM_ERR;
+    }
+    for (i = 0; i < n; i++) {
+        if (grant_tty_path(nodes[i].path)) {
+            accepted = 1;
+            break;
+        }
+    }
+    if (!accepted) {
+        return SIM_ERR;
+    }
+    if (io == NULL || io->spawn == NULL || io->wait_pid == NULL) {
+        return SIM_ERR;
+    }
+    script[0] = '\0';
+    if (script_add(script, sizeof script, &used, "set -e\nprintf '%s\\n' '") != 0 ||
+        script_add(script, sizeof script, &used, rule) != 0 ||
+        script_add(script, sizeof script, &used, "' > /etc/udev/rules.d/80-sim7600-messenger.rules\n") != 0 ||
+        script_add(script, sizeof script, &used, "udevadm control --reload-rules || true\n") != 0) {
+        return SIM_ERR;
+    }
+    for (i = 0; i < n; i++) {
+        if (!grant_tty_path(nodes[i].path)) {
+            continue;
+        }
+        if (script_add(script, sizeof script, &used, "chgrp plugdev ") != 0 ||
+            script_add(script, sizeof script, &used, nodes[i].path) != 0 ||
+            script_add(script, sizeof script, &used, "\nchmod 0660 ") != 0 ||
+            script_add(script, sizeof script, &used, nodes[i].path) != 0 ||
+            script_add(script, sizeof script, &used, "\n") != 0) {
+            return SIM_ERR;
+        }
+    }
+    argv[0] = "sudo";
+    argv[1] = "-n";
+    argv[2] = "sh";
+    argv[3] = "-c";
+    argv[4] = script;
+    argv[5] = NULL;
+    if (io->spawn(io->ctx, argv, &pid, &fd) != 0 || pid < 0) {
+        grant_close(io, fd);
+        return SIM_ERR;
+    }
+    if (io->wait_pid(io->ctx, pid, 5000, &status) != 0 || status != 0) {
+        grant_close(io, fd);
+        return SIM_ERR;
+    }
+    grant_close(io, fd);
+    return SIM_OK;
+}
+
 sim_status ports_classify(const platform *io, const port_node *nodes, int n, int baud, port_choice *out) {
     port_probe probes[PORT_SLOTS];
     int limit;
     int i;
+    int denied = 0;
     if (out == NULL) {
         return SIM_ERR;
     }
@@ -409,10 +514,14 @@ sim_status ports_classify(const platform *io, const port_node *nodes, int n, int
             log_tty_skip(nodes[i].path);
             continue;
         }
+        errno = 0;
         open_rc = io->serial_open(io->ctx, nodes[i].path, baud, &fd);
         open_err = errno;
         if (open_rc != 0 || fd < 0) {
             log_tty_open(nodes[i].path, nodes[i].iface, 0, open_err);
+            if (open_rc != 0 && open_err == EACCES) {
+                denied = 1;
+            }
             continue;
         }
         log_tty_open(nodes[i].path, nodes[i].iface, 1, 0);
@@ -434,5 +543,8 @@ sim_status ports_classify(const platform *io, const port_node *nodes, int n, int
     }
     ports_choose(probes, limit, out);
     log_choice(out);
+    if (out->at[0] == '\0' && denied) {
+        return SIM_DENIED;
+    }
     return SIM_OK;
 }

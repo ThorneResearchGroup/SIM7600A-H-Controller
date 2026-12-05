@@ -40,5 +40,6 @@ typedef struct {
 void ports_choose(const port_probe *rows, int n, port_choice *out);
 sim_status ports_scan(const platform *io, const char *sysfs, port_scan *out);
 sim_status ports_classify(const platform *io, const port_node *nodes, int n, int baud, port_choice *out);
+sim_status ports_grant(const platform *io, const port_node *nodes, int n);
 
 #endif

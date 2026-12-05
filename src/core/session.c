@@ -1835,10 +1835,16 @@ static int apply_choice(session *s, const port_scan *scan) {
     port_choice choice;
     memset(&choice, 0, sizeof choice);
     if (s->cfg.port[0] == '\0') {
+        sim_status st;
         if (scan->n <= 0) {
             return -1;
         }
-        if (ports_classify(&s->io, scan->nodes, scan->n, s->cfg.baud, &choice) != SIM_OK || choice.at[0] == '\0') {
+        st = ports_classify(&s->io, scan->nodes, scan->n, s->cfg.baud, &choice);
+        if (st == SIM_DENIED) {
+            (void)ports_grant(&s->io, scan->nodes, scan->n);
+            st = ports_classify(&s->io, scan->nodes, scan->n, s->cfg.baud, &choice);
+        }
+        if (st != SIM_OK || choice.at[0] == '\0') {
             return -1;
         }
         sim_copy(choice.netdev, sizeof choice.netdev, scan->netdev);

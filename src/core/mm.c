@@ -9,13 +9,13 @@ enum {
     MM_READ_CAP = 32
 };
 
-int mm_inhibited(const char *text) {
-    static const char key[] = "successfully inhibited";
-    size_t n = sizeof key - 1;
+static int has_phrase(const char *text, const char *key) {
+    size_t n;
     size_t i;
-    if (text == NULL) {
+    if (text == NULL || key == NULL) {
         return 0;
     }
+    n = strlen(key);
     for (i = 0; text[i] != '\0'; i++) {
         size_t k;
         for (k = 0; k < n; k++) {
@@ -32,6 +32,14 @@ int mm_inhibited(const char *text) {
         }
     }
     return 0;
+}
+
+int mm_inhibited(const char *text) {
+    return has_phrase(text, "successfully inhibited");
+}
+
+int mm_reset_ok(const char *text) {
+    return has_phrase(text, "successfully reset");
 }
 
 sim_status mm_argv(int which, const char *device, char *arg, size_t arg_n, char **argv, int argv_n) {
@@ -112,7 +120,7 @@ static void stop_process(const platform *io, int pid, int fd) {
     io->wait_pid(io->ctx, pid, 1000, &status);
 }
 
-static int pull_until(const platform *io, int fd, char *buf, size_t cap) {
+static int pull_until(const platform *io, int fd, char *buf, size_t cap, int (*hit)(const char *)) {
     size_t n = 0;
     int reads = 0;
     buf[0] = '\0';
@@ -131,7 +139,7 @@ static int pull_until(const platform *io, int fd, char *buf, size_t cap) {
         }
         n += (size_t)got;
         buf[n] = '\0';
-        if (mm_inhibited(buf)) {
+        if (hit(buf)) {
             return 1;
         }
     }
@@ -188,10 +196,68 @@ sim_status mm_claim(const platform *io, const char *device, mm_lease *out) {
             stop_process(io, pid, fd);
             continue;
         }
-        if (pull_until(io, fd, buf, sizeof buf)) {
+        if (pull_until(io, fd, buf, sizeof buf, mm_inhibited)) {
             out->pid = pid;
             out->fd = fd;
             out->held = 1;
+            return SIM_OK;
+        }
+        stop_process(io, pid, fd);
+    }
+    return SIM_ERR;
+}
+
+sim_status mm_reset(const platform *io) {
+    int which;
+    if (io == NULL) {
+        return SIM_ERR;
+    }
+    if (io->spawn == NULL) {
+        return SIM_ERR;
+    }
+    if (io->read_fd == NULL) {
+        return SIM_ERR;
+    }
+    if (io->signal_pid == NULL) {
+        return SIM_ERR;
+    }
+    if (io->wait_pid == NULL) {
+        return SIM_ERR;
+    }
+    for (which = 0; which < 2; which++) {
+        char *argv[7];
+        char buf[1024];
+        int pid = -1;
+        int fd = -1;
+        if (which == 0) {
+            argv[0] = "mmcli";
+            argv[1] = "-m";
+            argv[2] = "any";
+            argv[3] = "--reset";
+            argv[4] = NULL;
+        } else {
+            argv[0] = "sudo";
+            argv[1] = "-n";
+            argv[2] = "mmcli";
+            argv[3] = "-m";
+            argv[4] = "any";
+            argv[5] = "--reset";
+            argv[6] = NULL;
+        }
+        if (io->spawn(io->ctx, (char *const *)argv, &pid, &fd) != 0) {
+            stop_process(io, pid, fd);
+            continue;
+        }
+        if (pid < 0) {
+            stop_process(io, pid, fd);
+            continue;
+        }
+        if (fd < 0) {
+            stop_process(io, pid, fd);
+            continue;
+        }
+        if (pull_until(io, fd, buf, sizeof buf, mm_reset_ok)) {
+            stop_process(io, pid, fd);
             return SIM_OK;
         }
         stop_process(io, pid, fd);

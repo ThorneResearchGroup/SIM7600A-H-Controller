@@ -2623,6 +2623,75 @@ static void session_call_control(void **state) {
     exercise_call_control(0);
 }
 
+static void test_session_picture_chat(void **state) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    session *modem;
+    store *db;
+    sim_request req;
+    session_event ev;
+    session_info info;
+    store_message messages[8];
+    char dir[] = "/tmp/sim7600-picture-chat-sess-XXXXXX";
+    char db_path[512];
+    char gif[512];
+    char err[160];
+    int n = 0;
+    int i;
+    (void)state;
+    sim_alloc_reset();
+    assert_non_null(mkdtemp(dir));
+    snprintf(db_path, sizeof db_path, "%s/one.sqlite3", dir);
+    snprintf(gif, sizeof gif, "%s/tiny.gif", dir);
+    write_gif(gif);
+    db = store_open(db_path);
+    assert_non_null(db);
+    modem = boot_mms(&fake, &io, &cfg, db, dir);
+    assert_string_equal(cfg.mmsc, "");
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_SEND_MMS;
+    sim_copy(req.extra, sizeof req.extra, "+15551212");
+    sim_copy(req.path, sizeof req.path, gif);
+    sim_copy(req.text, sizeof req.text, "hello");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    err[0] = '\0';
+    for (i = 0; i < 40; i++) {
+        if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR) {
+            sim_copy(err, sizeof err, ev.text);
+        }
+        n = session_messages(modem, "+15551212", messages, 8);
+        if (n >= 1 && strcmp(messages[n - 1].direction, "out") == 0 && strcmp(messages[n - 1].body, "hello") == 0 &&
+            strcmp(messages[n - 1].status, "failed") == 0 && err[0] != '\0') {
+            break;
+        }
+    }
+    assert_true(n >= 1);
+    assert_string_equal(messages[n - 1].direction, "out");
+    assert_string_equal(messages[n - 1].body, "hello");
+    assert_string_equal(messages[n - 1].status, "failed");
+    assert_gif(messages[n - 1].image);
+    assert_string_equal(err, "Set the MMSC address in Settings");
+    assert_null(strstr(fake.sent, "AT+HTTPINIT\n"));
+    session_info_copy(modem, &info);
+    assert_int_equal(info.connected, 1);
+    session_free(modem);
+    n = store_messages(db, "+15551212", messages, 8);
+    for (i = 0; i < n; i++) {
+        if (messages[i].image[0] != '\0') {
+            remove(messages[i].image);
+        }
+    }
+    store_close(db);
+    unlink(db_path);
+    remove(gif);
+    snprintf(gif, sizeof gif, "%s/pictures", dir);
+    rmdir(gif);
+    rmdir(dir);
+    printf("picture in chat\n");
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_session_sms),
@@ -2634,6 +2703,7 @@ int main(void) {
         cmocka_unit_test(session_call_control),
         cmocka_unit_test(session_forward_setup),
         cmocka_unit_test(session_radio),
+        cmocka_unit_test(test_session_picture_chat),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

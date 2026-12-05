@@ -147,6 +147,12 @@ struct session {
     int call_focused;
     int call_ok_active;
     char call_result_pending[16];
+    int usb_arm;
+    int usb_reg;
+    int usb_hold;
+    int pcm_reg_ok;
+    int voice_reg_out;
+    int voice_reg_on;
     char sms_hex[SIM_PARTS_MAX][400];
     int sms_mrs[SIM_PARTS_MAX];
     int sms_parts;
@@ -202,6 +208,7 @@ static const char *k_pause =
 static void emit(session *s, int kind, const char *text, const char *extra, int code, int n1, int64_t id);
 static void stop_gnss_thread(session *s);
 static void stop_pcm_thread(session *s);
+static void start_pcm_thread(session *s);
 static void sync_gnss_thread(session *s);
 static void sync_pcm_thread(session *s);
 static void go_ready(session *s);
@@ -416,6 +423,7 @@ static void go_ready(session *s) {
     s->payload_len = 0;
     s->payload_sent = 0;
     s->call_ok_active = 0;
+    s->voice_reg_out = 0;
 }
 
 static void close_quiet(session *s) {
@@ -444,6 +452,12 @@ static void close_quiet(session *s) {
     mm_release(&s->io, &s->lease);
     s->info.paused = 0;
     s->want_transparent = 0;
+    s->usb_arm = 0;
+    s->usb_reg = 0;
+    s->usb_hold = 0;
+    s->pcm_reg_ok = 0;
+    s->voice_reg_out = 0;
+    s->voice_reg_on = 0;
 }
 
 static void arm_backoff(session *s) {
@@ -800,6 +814,18 @@ static void arm_voicemail(session *s) {
     s->vm_on = 1;
 }
 
+static void close_pcm_port(session *s) {
+    stop_pcm_thread(s);
+    if (s->pcm_fd >= 0 && s->io.serial_close != NULL) {
+        s->io.serial_close(s->io.ctx, s->pcm_fd);
+    }
+    s->pcm_fd = -1;
+    if (s->pcm_on && s->io.pcm_close != NULL) {
+        s->io.pcm_close(s->io.ctx);
+    }
+    s->pcm_on = 0;
+}
+
 static void finish_call(session *s, const char *result) {
     char when[40];
     if (s->info.call_id <= 0 && s->db != NULL) {
@@ -814,16 +840,11 @@ static void finish_call(session *s, const char *result) {
     if (s->db != NULL && s->info.call_id > 0) {
         store_finish_call(s->db, s->info.call_id, result, when);
     }
-    stop_pcm_thread(s);
+    close_pcm_port(s);
     commit_voicemail(s);
-    if (s->pcm_fd >= 0 && s->io.serial_close != NULL) {
-        s->io.serial_close(s->io.ctx, s->pcm_fd);
-    }
-    s->pcm_fd = -1;
-    if (s->pcm_on && s->io.pcm_close != NULL) {
-        s->io.pcm_close(s->io.ctx);
-    }
-    s->pcm_on = 0;
+    s->pcm_reg_ok = 0;
+    s->usb_arm = 0;
+    s->usb_hold = 1;
     s->info.call_state = 0;
     s->info.call_answered = 0;
     s->info.call_id = 0;
@@ -848,10 +869,18 @@ static void open_pcm(session *s) {
     }
 }
 
+static void start_call_pcm(session *s) {
+    if (!s->pcm_reg_ok || s->usb_hold || s->info.call_state != 2) {
+        return;
+    }
+    open_pcm(s);
+    start_pcm_thread(s);
+}
+
 static void call_active(session *s) {
     s->info.call_state = 2;
     s->info.call_answered = 1;
-    sync_pcm_thread(s);
+    start_call_pcm(s);
     emit(s, EV_CALL, s->info.call_peer, NULL, 0, 2, s->info.call_id);
 }
 
@@ -1110,8 +1139,67 @@ static int parse_fsmem_c(const char *line, int64_t *free_out) {
     return 1;
 }
 
+static int script_has_pcm(const session *s, int on) {
+    int i;
+    const char *cmd = pcm_reg_command(on);
+    for (i = s->script_i; i < s->script_n; i++) {
+        if (i < 0) {
+            continue;
+        }
+        if (sim_eq(s->script[i].cmd, cmd)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void on_voice_line(session *s, int kind) {
+    if (kind == 1) {
+        if (!s->cfg.audio_pi) {
+            return;
+        }
+        if (s->pcm_path[0] == '\0' && s->cfg.pcm_port[0] == '\0') {
+            return;
+        }
+        s->usb_arm = 1;
+        s->usb_hold = 0;
+        if (s->pcm_reg_ok || s->pcm_running || s->pcm_fd >= 0) {
+            return;
+        }
+        if (s->voice_reg_out && s->voice_reg_on) {
+            return;
+        }
+        if (s->usb_reg == 1) {
+            return;
+        }
+        s->usb_reg = 1;
+        return;
+    }
+    close_pcm_port(s);
+    s->usb_hold = 1;
+    s->pcm_reg_ok = 0;
+    if (s->usb_arm || s->voice_reg_out || s->usb_reg == 1) {
+        if (!script_has_pcm(s, 0)) {
+            s->usb_reg = 2;
+        }
+    }
+    s->usb_arm = 0;
+}
+
+static int take_voice(session *s, const char *line) {
+    int kind = call_voice(line);
+    if (kind == 0) {
+        return 0;
+    }
+    on_voice_line(s, kind);
+    return 1;
+}
+
 static void on_line(session *s, const char *line) {
     int tag;
+    if (take_voice(s, line)) {
+        return;
+    }
     if (s->expect_pdu) {
         on_pdu(s, line);
         s->expect_pdu = 0;
@@ -1237,6 +1325,9 @@ static void on_line(session *s, const char *line) {
 
 static void on_urc(session *s, const char *line) {
     char result[16];
+    if (take_voice(s, line)) {
+        return;
+    }
     if (s->expect_pdu) {
         on_pdu(s, line);
         s->expect_pdu = 0;
@@ -1433,6 +1524,29 @@ static int fsmem_accept(session *s) {
     return 1;
 }
 
+static void note_pcm_reg_ok(session *s) {
+    const char *cmd;
+    if (s->script_i < 0 || s->script_i >= s->script_n) {
+        return;
+    }
+    cmd = s->script[s->script_i].cmd;
+    if (sim_eq(cmd, pcm_reg_command(0))) {
+        s->voice_reg_out = 0;
+        s->pcm_reg_ok = 0;
+        return;
+    }
+    if (!sim_eq(cmd, pcm_reg_command(1))) {
+        return;
+    }
+    s->voice_reg_out = 0;
+    if (s->usb_hold) {
+        s->pcm_reg_ok = 0;
+        return;
+    }
+    s->pcm_reg_ok = 1;
+    start_call_pcm(s);
+}
+
 static void on_ok(session *s) {
     int tag = current_tag(s);
     if (tag == TAG_PROBE) {
@@ -1523,6 +1637,7 @@ static void on_ok(session *s) {
         s->act = ACT_INIT;
         return;
     }
+    note_pcm_reg_ok(s);
     advance(s);
 }
 
@@ -1600,16 +1715,22 @@ static void on_error(session *s, const at_event *ev) {
     if (s->act == ACT_CALL) {
         char failed[SIM_CMD_LEN];
         int reg_on;
+        int reg_off;
         failed[0] = '\0';
         if (s->script_i >= 0 && s->script_i < s->script_n) {
             sim_copy(failed, sizeof failed, s->script[s->script_i].cmd);
         }
         reg_on = sim_eq(failed, pcm_reg_command(1));
-        if (reg_on || sim_eq(failed, pcm_reg_command(0))) {
+        reg_off = sim_eq(failed, pcm_reg_command(0));
+        if (reg_on || reg_off) {
             emit(s, EV_ERROR, text, NULL, ev->code, 0, 0);
-            if (reg_on && s->call_ok_active) {
-                call_active(s);
-            } else if (!reg_on && s->call_result_pending[0] != '\0') {
+            s->voice_reg_out = 0;
+            s->pcm_reg_ok = 0;
+            if (reg_on) {
+                if (s->usb_reg == 1) {
+                    s->usb_reg = 0;
+                }
+            } else if (s->call_result_pending[0] != '\0') {
                 finish_call(s, s->call_result_pending);
             }
             go_ready(s);
@@ -2336,7 +2457,6 @@ static void start_one(session *s, const sim_request *req) {
         s->call_result_pending[0] = '\0';
         commands_reset(s);
         script_add(s, cmd, TAG_NONE, 120000);
-        script_pcm_reg(s, 1, 120000);
         emit(s, EV_CALL, number, NULL, 0, 3, s->info.call_id);
         begin_filled(s, ACT_CALL);
         return;
@@ -2358,7 +2478,6 @@ static void start_one(session *s, const sim_request *req) {
         s->call_result_pending[0] = '\0';
         commands_reset(s);
         script_add(s, cmd, TAG_NONE, 30000);
-        script_pcm_reg(s, 1, 30000);
         begin_filled(s, ACT_CALL);
         return;
     }
@@ -2375,6 +2494,9 @@ static void start_one(session *s, const sim_request *req) {
         commands_reset(s);
         script_add(s, cmd, TAG_NONE, 15000);
         script_pcm_reg(s, 0, 15000);
+        s->usb_reg = 0;
+        s->voice_reg_on = 0;
+        s->voice_reg_out = script_has_pcm(s, 0);
         begin_filled(s, ACT_CALL);
         return;
     }
@@ -2945,6 +3067,35 @@ static int pop_request(session *s, sim_request *req) {
     return 1;
 }
 
+static void maybe_usb_audio(session *s) {
+    int turn_on;
+    if (s->phase != PH_READY || !s->info.connected || s->pin_wait || s->info.paused) {
+        return;
+    }
+    if (s->req_count > 0) {
+        return;
+    }
+    if (s->usb_reg == 1 && (s->usb_hold || s->pcm_reg_ok || s->pcm_fd >= 0)) {
+        s->usb_reg = 0;
+        return;
+    }
+    if (s->usb_reg != 1 && s->usb_reg != 2) {
+        return;
+    }
+    turn_on = s->usb_reg == 1;
+    s->usb_reg = 0;
+    commands_reset(s);
+    script_pcm_reg(s, turn_on, turn_on ? 30000 : 15000);
+    if (s->script_n <= 0) {
+        return;
+    }
+    s->call_ok_active = 0;
+    s->call_result_pending[0] = '\0';
+    s->voice_reg_on = turn_on;
+    s->voice_reg_out = 1;
+    begin_filled(s, ACT_CALL);
+}
+
 static void drive(session *s) {
     if (s->phase == PH_WAIT) {
         at_event ev;
@@ -2976,7 +3127,17 @@ static void drive(session *s) {
         maybe_backoff(s);
         return;
     }
+    if (s->phase == PH_READY && s->info.connected && !s->info.paused && s->at != NULL) {
+        at_event ev;
+        if (at_poll(s->at, &ev) > 0) {
+            handle_at(s, &ev);
+        }
+    }
     if (s->phase == PH_READY) {
+        maybe_usb_audio(s);
+        if (s->phase != PH_READY) {
+            return;
+        }
         if (pump_maint(s)) {
             return;
         }

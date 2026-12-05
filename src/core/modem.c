@@ -264,6 +264,19 @@ int call_is_ring(const char *line) {
     return 0;
 }
 
+int call_voice(const char *line) {
+    if (line == NULL) {
+        return 0;
+    }
+    if (strncmp(line, "VOICE CALL: BEGIN", 17) == 0) {
+        return 1;
+    }
+    if (strncmp(line, "VOICE CALL: END", 15) == 0) {
+        return 2;
+    }
+    return 0;
+}
+
 sim_status call_clip(const char *line, char *number, size_t n) {
     const char *p;
     char field[SIM_NUM_MAX];

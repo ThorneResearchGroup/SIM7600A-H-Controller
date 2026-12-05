@@ -979,6 +979,12 @@ static void session_plan_gaps(void **state) {
     assert_string_equal(calls[count - 1].result, "declined");
     assert_non_null(strstr(fake.sent, "AT+CHUP\n"));
     assert_null(strstr(fake.sent, "AT+CPCMREG"));
+    clear_sent(&fake);
+    queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
+    for (i = 0; i < 20; i++) {
+        session_poll(modem, &ev);
+    }
+    assert_null(strstr(fake.sent, "AT+CPCMREG"));
 
     sim_copy(fake.inject, sizeof fake.inject, "\r\nRING\r\n+CLIP: \"+15551212\",145,,,,0\r\n");
     memset(&req, 0, sizeof req);
@@ -1288,14 +1294,22 @@ static void session_nmea_ingest(void **state) {
         }
     }
     assert_int_equal(info.call_state, 2);
-    {
-        const char *ata = strstr(fake.sent, "ATA\n");
-        const char *reg = ata != NULL ? strstr(ata, "AT+CPCMREG=1\n") : NULL;
-        assert_non_null(ata);
-        assert_non_null(reg);
-        assert_null(strstr(fake.sent, "AT+CPCMREG=0"));
+    assert_non_null(strstr(fake.sent, "ATA\n"));
+    assert_null(strstr(fake.sent, "AT+CPCMREG"));
+    assert_int_equal(fake.pcm_starts, 0);
+    queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        if (strstr(fake.sent, "AT+CPCMREG=1\n") != NULL && fake.pcm_starts == 1) {
+            break;
+        }
     }
+    assert_non_null(strstr(fake.sent, "AT+CPCMREG=1\n"));
     assert_int_equal(fake.pcm_starts, 1);
+    session_info_copy(modem, &info);
+    assert_int_equal(info.connected, 1);
+    assert_int_equal(info.call_state, 2);
+    assert_null(strstr(fake.sent, "AT+CPCMREG=0"));
     assert_int_equal(fake.pcm_stops, 0);
     for (i = 0; i < 8; i++) {
         session_poll(modem, &ev);
@@ -1337,12 +1351,13 @@ static void session_nmea_ingest(void **state) {
     assert_int_equal(fake.read_pcm, 0);
 
     clear_sent(&fake);
-    fake.pcm_reg_error = 1;
+    fake.pcm_reg_error = 0;
     memset(&req, 0, sizeof req);
     req.kind = REQ_ANSWER;
     assert_int_equal(session_request(modem, &req), SIM_OK);
     {
         int errors = 0;
+        int starts = fake.pcm_starts;
         info.call_state = 0;
         for (i = 0; i < 40; i++) {
             if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR && strcmp(ev.text, "ERROR") == 0) {
@@ -1355,13 +1370,21 @@ static void session_nmea_ingest(void **state) {
         }
         assert_int_equal(info.call_state, 2);
         assert_int_equal(info.connected, 1);
-        assert_int_equal(errors, 1);
-        {
-            const char *ata = strstr(fake.sent, "ATA\n");
-            const char *reg = ata != NULL ? strstr(ata, "AT+CPCMREG=1\n") : NULL;
-            assert_non_null(ata);
-            assert_non_null(reg);
+        assert_int_equal(errors, 0);
+        assert_non_null(strstr(fake.sent, "ATA\n"));
+        assert_null(strstr(fake.sent, "AT+CPCMREG"));
+        fake.pcm_reg_error = 1;
+        queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
+        for (i = 0; i < 40; i++) {
+            if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR && strcmp(ev.text, "ERROR") == 0) {
+                errors++;
+            }
+            session_info_copy(modem, &info);
         }
+        assert_int_equal(errors, 1);
+        assert_int_equal(info.connected, 1);
+        assert_int_equal(info.call_state, 2);
+        assert_int_equal(fake.pcm_starts, starts);
     }
     clear_sent(&fake);
     memset(&req, 0, sizeof req);
@@ -1403,12 +1426,16 @@ static void session_nmea_ingest(void **state) {
         }
     }
     assert_int_equal(info.call_state, 2);
-    {
-        const char *dial = strstr(fake.sent, "ATD+15551212;\n");
-        const char *reg = dial != NULL ? strstr(dial, "AT+CPCMREG=1\n") : NULL;
-        assert_non_null(dial);
-        assert_non_null(reg);
+    assert_non_null(strstr(fake.sent, "ATD+15551212;\n"));
+    assert_null(strstr(fake.sent, "AT+CPCMREG"));
+    queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        if (strstr(fake.sent, "AT+CPCMREG=1\n") != NULL) {
+            break;
+        }
     }
+    assert_non_null(strstr(fake.sent, "AT+CPCMREG=1\n"));
     memset(&req, 0, sizeof req);
     req.kind = REQ_HANGUP;
     assert_int_equal(session_request(modem, &req), SIM_OK);

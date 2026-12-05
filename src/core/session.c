@@ -1597,6 +1597,25 @@ static void on_error(session *s, const at_event *ev) {
         drop_link(s, text);
         return;
     }
+    if (s->act == ACT_CALL) {
+        char failed[SIM_CMD_LEN];
+        int reg_on;
+        failed[0] = '\0';
+        if (s->script_i >= 0 && s->script_i < s->script_n) {
+            sim_copy(failed, sizeof failed, s->script[s->script_i].cmd);
+        }
+        reg_on = sim_eq(failed, pcm_reg_command(1));
+        if (reg_on || sim_eq(failed, pcm_reg_command(0))) {
+            emit(s, EV_ERROR, text, NULL, ev->code, 0, 0);
+            if (reg_on && s->call_ok_active) {
+                call_active(s);
+            } else if (!reg_on && s->call_result_pending[0] != '\0') {
+                finish_call(s, s->call_result_pending);
+            }
+            go_ready(s);
+            return;
+        }
+    }
     emit(s, EV_ERROR, text, NULL, ev->code, 0, 0);
     free_stage(s);
     free_snap(s);
@@ -2131,6 +2150,16 @@ static int norm_or_error(session *s, const char *in, char *out, size_t n) {
     return 0;
 }
 
+static void script_pcm_reg(session *s, int on, int timeout_ms) {
+    if (!s->cfg.audio_pi) {
+        return;
+    }
+    if (s->pcm_path[0] == '\0' && s->cfg.pcm_port[0] == '\0') {
+        return;
+    }
+    script_add(s, pcm_reg_command(on), TAG_NONE, timeout_ms);
+}
+
 static void start_one(session *s, const sim_request *req) {
     char cmd[SIM_CMD_LEN];
     char number[SIM_NUM_MAX];
@@ -2307,6 +2336,7 @@ static void start_one(session *s, const sim_request *req) {
         s->call_result_pending[0] = '\0';
         commands_reset(s);
         script_add(s, cmd, TAG_NONE, 120000);
+        script_pcm_reg(s, 1, 120000);
         emit(s, EV_CALL, number, NULL, 0, 3, s->info.call_id);
         begin_filled(s, ACT_CALL);
         return;
@@ -2328,6 +2358,7 @@ static void start_one(session *s, const sim_request *req) {
         s->call_result_pending[0] = '\0';
         commands_reset(s);
         script_add(s, cmd, TAG_NONE, 30000);
+        script_pcm_reg(s, 1, 30000);
         begin_filled(s, ACT_CALL);
         return;
     }
@@ -2343,6 +2374,7 @@ static void start_one(session *s, const sim_request *req) {
         s->call_ok_active = 0;
         commands_reset(s);
         script_add(s, cmd, TAG_NONE, 15000);
+        script_pcm_reg(s, 0, 15000);
         begin_filled(s, ACT_CALL);
         return;
     }

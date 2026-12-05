@@ -26,6 +26,7 @@ set(SIM_CORE_SOURCES
     src/core/config.c
     src/core/log.c
     src/core/store.c
+    src/core/wav.c
     src/core/gsm7.c
     src/core/pdu.c
     src/core/sms.c

@@ -11,9 +11,11 @@
 #include "sim7600/sms.h"
 #include "sim7600/str.h"
 #include "sim7600/text.h"
+#include "sim7600/wav.h"
 
 #include <limits.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -98,6 +100,11 @@ struct session {
     int pcm_on;
     int gnss_running;
     int pcm_running;
+    int vm_on;
+    int vm_seq;
+    size_t vm_bytes;
+    wav_file *vm;
+    char vm_path[SIM_PATH_MAX];
     pthread_mutex_t mu;
     int phase;
     int act;
@@ -700,6 +707,91 @@ static void transcript_add(session *s, const char *text, size_t n) {
     s->sock_log[s->sock_len] = '\0';
 }
 
+#define VM_MAX_BYTES 960000u
+
+static void commit_voicemail(session *s) {
+    wav_file *file;
+    size_t bytes;
+    char path[SIM_PATH_MAX];
+    char when[40];
+    const char *peer;
+    int on;
+    file = s->vm;
+    bytes = s->vm_bytes;
+    on = s->vm_on;
+    sim_copy(path, sizeof path, s->vm_path);
+    s->vm = NULL;
+    s->vm_bytes = 0;
+    s->vm_on = 0;
+    s->vm_path[0] = '\0';
+    if (!on && file == NULL) {
+        return;
+    }
+    if (file != NULL) {
+        (void)wav_finish(file);
+    }
+    if (bytes == 0) {
+        if (path[0] != '\0') {
+            (void)remove(path);
+        }
+        emit(s, EV_ERROR, "Voicemail was empty", NULL, 0, 0, 0);
+        return;
+    }
+    peer = s->info.call_peer[0] != '\0' ? s->info.call_peer : "unknown";
+    iso_now(s, when, sizeof when);
+    if (when[0] == '\0') {
+        sim_copy(when, sizeof when, "1970-01-01T00:00:00Z");
+    }
+    if (s->db == NULL || store_add_voicemail(s->db, peer, path, when, NULL) != SIM_OK) {
+        emit(s, EV_ERROR, "Could not save voicemail", NULL, 0, 0, 0);
+        return;
+    }
+    emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
+}
+
+static void arm_voicemail(session *s) {
+    char dir[SIM_PATH_MAX];
+    char path[SIM_PATH_MAX];
+    int64_t stamp = 0;
+    int n;
+    if (s->vm != NULL) {
+        (void)wav_finish(s->vm);
+        s->vm = NULL;
+    }
+    s->vm_bytes = 0;
+    s->vm_on = 0;
+    s->vm_path[0] = '\0';
+    if (s->cfg.data_dir[0] == '\0') {
+        emit(s, EV_ERROR, "Could not save voicemail", NULL, 0, 0, 0);
+        return;
+    }
+    n = snprintf(dir, sizeof dir, "%s/voicemail", s->cfg.data_dir);
+    if (n < 0 || (size_t)n >= sizeof dir) {
+        emit(s, EV_ERROR, "Could not save voicemail", NULL, 0, 0, 0);
+        return;
+    }
+    if (s->io.mkdirs != NULL && s->io.mkdirs(s->io.ctx, dir, 0700) != 0) {
+        emit(s, EV_ERROR, "Could not save voicemail", NULL, 0, 0, 0);
+        return;
+    }
+    if (s->io.mono_ms != NULL) {
+        stamp = s->io.mono_ms(s->io.ctx);
+    }
+    s->vm_seq++;
+    n = snprintf(path, sizeof path, "%s/%lld-%d.wav", dir, (long long)stamp, s->vm_seq);
+    if (n < 0 || (size_t)n >= sizeof path) {
+        emit(s, EV_ERROR, "Could not save voicemail", NULL, 0, 0, 0);
+        return;
+    }
+    s->vm = wav_create(path);
+    if (s->vm == NULL) {
+        emit(s, EV_ERROR, "Could not save voicemail", NULL, 0, 0, 0);
+        return;
+    }
+    sim_copy(s->vm_path, sizeof s->vm_path, path);
+    s->vm_on = 1;
+}
+
 static void finish_call(session *s, const char *result) {
     char when[40];
     if (s->info.call_id <= 0 && s->db != NULL) {
@@ -715,6 +807,7 @@ static void finish_call(session *s, const char *result) {
         store_finish_call(s->db, s->info.call_id, result, when);
     }
     stop_pcm_thread(s);
+    commit_voicemail(s);
     if (s->pcm_fd >= 0 && s->io.serial_close != NULL) {
         s->io.serial_close(s->io.ctx, s->pcm_fd);
     }
@@ -2206,7 +2299,18 @@ static void start_one(session *s, const sim_request *req) {
         begin_filled(s, ACT_CALL);
         return;
     }
-    if (req->kind == REQ_ANSWER) {
+    if (req->kind == REQ_ANSWER || req->kind == REQ_VOICEMAIL) {
+        if (req->kind == REQ_VOICEMAIL) {
+            if (s->info.call_state != 1) {
+                emit(s, EV_ERROR, "There is no ringing call", NULL, 0, 0, 0);
+                return;
+            }
+            if (!s->cfg.audio_pi || s->pcm_path[0] == '\0') {
+                emit(s, EV_ERROR, "Voicemail needs the PCM port", NULL, 0, 0, 0);
+                return;
+            }
+            arm_voicemail(s);
+        }
         answer_command(cmd, sizeof cmd);
         s->call_ok_active = 1;
         s->call_result_pending[0] = '\0';
@@ -2866,6 +2970,7 @@ void session_free(session *s) {
         return;
     }
     close_quiet(s);
+    commit_voicemail(s);
     at_close(s->at);
     sim_free(s->http);
     sim_free(s->sock_log);
@@ -2933,6 +3038,11 @@ void session_on_pcm(session *s, const void *frame, size_t n) {
     int got;
     if (s == NULL || frame == NULL || n != 320 || s->pcm_fd < 0) {
         return;
+    }
+    if (s->vm_on && s->vm != NULL && s->vm_bytes + n <= VM_MAX_BYTES) {
+        if (wav_write(s->vm, frame, n) == SIM_OK) {
+            s->vm_bytes += n;
+        }
     }
     if (s->io.pcm_write != NULL) {
         s->io.pcm_write(s->io.ctx, frame, n);

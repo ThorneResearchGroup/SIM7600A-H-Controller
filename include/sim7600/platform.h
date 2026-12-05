@@ -37,6 +37,7 @@ struct platform {
     int (*start_pcm)(void *ctx, struct session *sess, int fd);
     void (*stop_pcm)(void *ctx);
     int (*canon_path)(void *ctx, const char *path, char *out, size_t n);
+    int (*play_wav)(void *ctx, const char *path);
 };
 
 typedef struct posix_state posix_state;

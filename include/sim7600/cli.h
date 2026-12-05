@@ -17,6 +17,7 @@ enum {
     CLI_CALLS,
     CLI_DIAL,
     CLI_ANSWER,
+    CLI_VOICEMAIL,
     CLI_HANGUP,
     CLI_DTMF,
     CLI_DECLINE,

@@ -43,6 +43,7 @@ enum {
     REQ_SEEN,
     REQ_DIAL,
     REQ_ANSWER,
+    REQ_VOICEMAIL,
     REQ_HANGUP,
     REQ_DTMF,
     REQ_DECLINE,

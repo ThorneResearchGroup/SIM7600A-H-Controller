@@ -38,6 +38,12 @@ struct posix_state {
     int pcm_on;
     atomic_int gnss_stop;
     atomic_int pcm_stop;
+    snd_pcm_t *wav_play;
+    pthread_t wav_thread;
+    int wav_on;
+    atomic_int wav_stop;
+    uint8_t *wav_pcm;
+    size_t wav_len;
 };
 
 static int64_t posix_mono(void *ctx) {
@@ -591,6 +597,175 @@ static void posix_pcm_close(void *ctx) {
     pcm_shutdown(ctx);
 }
 
+static unsigned le_u32(const unsigned char *p) {
+    return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+}
+
+static unsigned le_u16(const unsigned char *p) {
+    return (unsigned)p[0] | ((unsigned)p[1] << 8);
+}
+
+static int load_wav_pcm(const char *path, uint8_t **out, size_t *out_n) {
+    FILE *fp;
+    unsigned char lead[12];
+    int fmt_ok = 0;
+    uint8_t *data = NULL;
+    if (path == NULL || path[0] == '\0' || out == NULL || out_n == NULL) {
+        return -1;
+    }
+    fp = fopen(path, "rb");
+    if (fp == NULL) {
+        return -1;
+    }
+    if (fread(lead, 1, sizeof lead, fp) != sizeof lead || memcmp(lead, "RIFF", 4) != 0 ||
+        memcmp(lead + 8, "WAVE", 4) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    for (;;) {
+        unsigned char chunk[8];
+        unsigned size;
+        size_t nread = fread(chunk, 1, sizeof chunk, fp);
+        if (nread == 0) {
+            break;
+        }
+        if (nread != sizeof chunk) {
+            free(data);
+            fclose(fp);
+            return -1;
+        }
+        size = le_u32(chunk + 4);
+        if (memcmp(chunk, "fmt ", 4) == 0) {
+            unsigned char fmt[16];
+            if (size < 16 || fread(fmt, 1, sizeof fmt, fp) != sizeof fmt) {
+                free(data);
+                fclose(fp);
+                return -1;
+            }
+            fmt_ok = le_u16(fmt) == 1 && le_u16(fmt + 2) == 1 && le_u32(fmt + 4) == 8000 && le_u16(fmt + 14) == 16;
+            if (size > 16 && fseek(fp, (long)(size - 16), SEEK_CUR) != 0) {
+                free(data);
+                fclose(fp);
+                return -1;
+            }
+        } else if (memcmp(chunk, "data", 4) == 0) {
+            if (size == 0 || size > 2u * 1024u * 1024u || (size % 2u) != 0) {
+                free(data);
+                fclose(fp);
+                return -1;
+            }
+            data = malloc(size);
+            if (data == NULL || fread(data, 1, size, fp) != size) {
+                free(data);
+                fclose(fp);
+                return -1;
+            }
+            *out = data;
+            *out_n = size;
+            data = NULL;
+            break;
+        } else if (fseek(fp, (long)size, SEEK_CUR) != 0) {
+            free(data);
+            fclose(fp);
+            return -1;
+        }
+        if ((size % 2u) != 0 && fseek(fp, 1, SEEK_CUR) != 0) {
+            free(data);
+            fclose(fp);
+            return -1;
+        }
+    }
+    fclose(fp);
+    free(data);
+    if (!fmt_ok || *out == NULL) {
+        free(*out);
+        *out = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+static void stop_wav_play(posix_state *st) {
+    if (st == NULL || !st->wav_on) {
+        return;
+    }
+    atomic_store(&st->wav_stop, 1);
+    if (st->wav_play != NULL) {
+        snd_pcm_drop(st->wav_play);
+    }
+    pthread_join(st->wav_thread, NULL);
+    if (st->wav_play != NULL) {
+        snd_pcm_close(st->wav_play);
+        st->wav_play = NULL;
+    }
+    free(st->wav_pcm);
+    st->wav_pcm = NULL;
+    st->wav_len = 0;
+    st->wav_on = 0;
+}
+
+static void *wav_play_loop(void *arg) {
+    posix_state *st = arg;
+    size_t off = 0;
+    while (st->wav_pcm != NULL && off + 1 < st->wav_len && atomic_load(&st->wav_stop) == 0) {
+        size_t bytes = st->wav_len - off;
+        snd_pcm_sframes_t frames;
+        if (bytes > 640) {
+            bytes = 640;
+        }
+        bytes &= ~(size_t)1;
+        if (bytes < 2 || st->wav_play == NULL) {
+            break;
+        }
+        frames = snd_pcm_writei(st->wav_play, st->wav_pcm + off, bytes / 2);
+        if (frames < 0) {
+            if (snd_pcm_recover(st->wav_play, (int)frames, 1) < 0) {
+                break;
+            }
+            continue;
+        }
+        if (frames == 0) {
+            break;
+        }
+        off += (size_t)frames * 2;
+    }
+    return NULL;
+}
+
+static int posix_play_wav(void *ctx, const char *path) {
+    posix_state *st = ctx;
+    uint8_t *pcm = NULL;
+    size_t n = 0;
+    if (st == NULL || load_wav_pcm(path, &pcm, &n) != 0) {
+        return -1;
+    }
+    stop_wav_play(st);
+    if (snd_pcm_open(&st->wav_play, "default", SND_PCM_STREAM_PLAYBACK, 0) < 0) {
+        st->wav_play = NULL;
+        free(pcm);
+        return -1;
+    }
+    if (snd_pcm_set_params(st->wav_play, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, 8000, 1, 20000) < 0) {
+        snd_pcm_close(st->wav_play);
+        st->wav_play = NULL;
+        free(pcm);
+        return -1;
+    }
+    st->wav_pcm = pcm;
+    st->wav_len = n;
+    atomic_store(&st->wav_stop, 0);
+    if (pthread_create(&st->wav_thread, NULL, wav_play_loop, st) != 0) {
+        snd_pcm_close(st->wav_play);
+        st->wav_play = NULL;
+        free(st->wav_pcm);
+        st->wav_pcm = NULL;
+        st->wav_len = 0;
+        return -1;
+    }
+    st->wav_on = 1;
+    return 0;
+}
+
 static void sleep_ms(int ms) {
     struct timespec ts;
     if (ms <= 0) {
@@ -756,6 +931,7 @@ void platform_posix_init(platform *out, posix_state *state) {
     out->stop_gnss = posix_stop_gnss;
     out->start_pcm = posix_start_pcm;
     out->stop_pcm = posix_stop_pcm;
+    out->play_wav = posix_play_wav;
 }
 
 posix_state *posix_state_new(void) {
@@ -766,6 +942,7 @@ void posix_state_free(posix_state *state) {
     if (state == NULL) {
         return;
     }
+    stop_wav_play(state);
     posix_stop_gnss(state);
     posix_stop_pcm(state);
     pcm_shutdown(state);

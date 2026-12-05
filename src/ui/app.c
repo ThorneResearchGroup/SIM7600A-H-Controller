@@ -158,6 +158,7 @@ struct Ui {
     GtkWidget *call_tones_label;
     char call_tones[33];
     GtkWidget *call_answer;
+    GtkWidget *call_voicemail;
     GtkWidget *call_decline;
     GtkWidget *call_hangup;
 
@@ -266,6 +267,7 @@ static void open_chat(Ui *ui, const char *number);
 static void present_call(Ui *ui);
 static void confirm_req(Ui *ui, GtkWindow *parent, const char *text, const sim_request *req);
 static void on_answer(GtkButton *button, gpointer user);
+static void on_voicemail(GtkButton *button, gpointer user);
 static void on_decline(GtkButton *button, gpointer user);
 static void on_hangup(GtkButton *button, gpointer user);
 static void on_dtmf_key(GtkButton *button, gpointer user);
@@ -1083,7 +1085,9 @@ static void ensure_chat_window(Ui *ui, int slot, const char *number) {
     gtk_window_set_default_size(GTK_WINDOW(chat->window), width, height);
     gtk_window_set_transient_for(GTK_WINDOW(chat->window), GTK_WINDOW(ui->main_window));
     box = vbox_new();
-    chat->log = view_new();
+    chat->log = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_hexpand(chat->log, TRUE);
+    gtk_widget_set_valign(chat->log, GTK_ALIGN_START);
     chat->counter = gtk_label_new("GSM   units 0   parts 0");
     gtk_label_set_xalign(GTK_LABEL(chat->counter), 0);
     composer = gtk_text_view_new();
@@ -1172,12 +1176,17 @@ static void on_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user)
     }
 }
 
-static void scroll_log_bottom(GtkWidget *view) {
-    GtkTextBuffer *buf;
-    GtkTextIter end;
-    buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
-    gtk_text_buffer_get_end_iter(buf, &end);
-    gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(view), &end, 0.0, TRUE, 0.0, 1.0);
+static void scroll_log_bottom(GtkWidget *widget) {
+    GtkWidget *walk = widget;
+    GtkAdjustment *adj;
+    while (walk != NULL && !GTK_IS_SCROLLED_WINDOW(walk)) {
+        walk = gtk_widget_get_parent(walk);
+    }
+    if (walk == NULL) {
+        return;
+    }
+    adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(walk));
+    gtk_adjustment_set_value(adj, gtk_adjustment_get_upper(adj));
 }
 
 static gboolean scroll_log_idle(gpointer data) {
@@ -1187,20 +1196,64 @@ static gboolean scroll_log_idle(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
-static void fill_log(GtkWidget *view, const UiChat *chat) {
-    GString *text = g_string_new("");
+static GtkWidget *log_label(const char *text) {
+    GtkWidget *lab = gtk_label_new(text != NULL ? text : "");
+    gtk_label_set_xalign(GTK_LABEL(lab), 0);
+    gtk_label_set_wrap(GTK_LABEL(lab), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(lab), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_selectable(GTK_LABEL(lab), TRUE);
+    gtk_widget_set_hexpand(lab, TRUE);
+    gtk_widget_set_halign(lab, GTK_ALIGN_START);
+    return lab;
+}
+
+static void on_play_voicemail(GtkButton *button, gpointer user) {
+    Ui *ui = user;
+    const char *path = g_object_get_data(G_OBJECT(button), "path");
+    if (ui == NULL || ui->io == NULL || ui->io->play_wav == NULL || path == NULL || path[0] == '\0') {
+        return;
+    }
+    if (ui->io->play_wav(ui->io->ctx, path) != 0) {
+        show_notice(ui, "Could not play voicemail");
+    }
+}
+
+static void box_clear(GtkWidget *box) {
+    GtkWidget *child = gtk_widget_get_first_child(box);
+    while (child != NULL) {
+        GtkWidget *next = gtk_widget_get_next_sibling(child);
+        gtk_box_remove(GTK_BOX(box), child);
+        child = next;
+    }
+}
+
+static void fill_log(Ui *ui, GtkWidget *view, const UiChat *chat) {
     int i;
+    box_clear(view);
     for (i = 0; i < chat->nmsgs; i++) {
         char when[40];
         char status[32];
         const store_message *msg = &chat->msgs[i];
         const char *who = sim_eq(msg->direction, "out") ? "You" : msg->peer;
+        GString *text = g_string_new("");
         format_local(msg->created, when, sizeof when);
         title_word(msg->status, status, sizeof status);
-        g_string_append_printf(text, "%s  %s  %s\n%s\n\n", when, who, status, msg->body);
+        if (msg->audio[0] != '\0') {
+            GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+            GtkWidget *play = gtk_button_new_with_label("Play");
+            g_string_printf(text, "%s  %s  %s\nVoicemail", when, who, status);
+            gtk_widget_set_valign(play, GTK_ALIGN_END);
+            g_object_set_data_full(G_OBJECT(play), "path", g_strdup(msg->audio), g_free);
+            g_signal_connect(play, "clicked", G_CALLBACK(on_play_voicemail), ui);
+            gtk_box_append(GTK_BOX(row), log_label(text->str));
+            gtk_box_append(GTK_BOX(row), play);
+            gtk_box_append(GTK_BOX(view), row);
+        } else {
+            g_string_printf(text, "%s  %s  %s\n%s", when, who, status, msg->body);
+            gtk_box_append(GTK_BOX(view), log_label(text->str));
+        }
+        g_string_free(text, TRUE);
     }
-    set_view_text(view, text->str);
-    g_string_free(text, TRUE);
     scroll_log_bottom(view);
     if (g_idle_add(scroll_log_idle, g_object_ref(view)) == 0) {
         g_object_unref(view);
@@ -1306,15 +1359,19 @@ static void present_call(Ui *ui) {
     gtk_label_set_xalign(GTK_LABEL(ui->call_tones_label), 0);
     gtk_label_set_wrap(GTK_LABEL(ui->call_tones_label), TRUE);
     ui->call_answer = gtk_button_new_with_label("Answer");
+    ui->call_voicemail = gtk_button_new_with_label("Voicemail");
     ui->call_decline = gtk_button_new_with_label("Decline");
     ui->call_hangup = gtk_button_new_with_label("Hang up");
+    gtk_widget_set_visible(ui->call_voicemail, FALSE);
     g_signal_connect(ui->call_answer, "clicked", G_CALLBACK(on_answer), ui);
+    g_signal_connect(ui->call_voicemail, "clicked", G_CALLBACK(on_voicemail), ui);
     g_signal_connect(ui->call_decline, "clicked", G_CALLBACK(on_decline), ui);
     g_signal_connect(ui->call_hangup, "clicked", G_CALLBACK(on_hangup), ui);
     gtk_box_append(GTK_BOX(box), ui->call_label);
     gtk_box_append(GTK_BOX(box), ui->call_pad);
     gtk_box_append(GTK_BOX(box), ui->call_tones_label);
     gtk_box_append(GTK_BOX(box), ui->call_answer);
+    gtk_box_append(GTK_BOX(box), ui->call_voicemail);
     gtk_box_append(GTK_BOX(box), ui->call_decline);
     gtk_box_append(GTK_BOX(box), ui->call_hangup);
     gtk_window_set_child(GTK_WINDOW(ui->call_window), box);
@@ -1333,6 +1390,11 @@ static void present_call(Ui *ui) {
 static void on_answer(GtkButton *button, gpointer user) {
     (void)button;
     send_simple(user, REQ_ANSWER);
+}
+
+static void on_voicemail(GtkButton *button, gpointer user) {
+    (void)button;
+    send_simple(user, REQ_VOICEMAIL);
 }
 
 static void on_decline(GtkButton *button, gpointer user) {
@@ -1406,6 +1468,9 @@ static void sync_call(Ui *ui, const session_info *info) {
     }
     gtk_label_set_text(GTK_LABEL(ui->call_label), line);
     gtk_widget_set_sensitive(ui->call_answer, info->call_state == 1);
+    if (ui->call_voicemail != NULL) {
+        gtk_widget_set_visible(ui->call_voicemail, info->call_state == 1);
+    }
     gtk_widget_set_sensitive(ui->call_decline, info->call_state == 1);
     gtk_widget_set_sensitive(ui->call_hangup, info->call_state == 2 || info->call_state == 3);
     sync_call_pad(ui, info->call_state);
@@ -2909,7 +2974,7 @@ static void refresh_ui(Ui *ui) {
             const char *tail_status = tail != NULL ? tail->status : "";
             if (chat_copy->nmsgs != ui->chat_ui[i].shown_n || tail_id != ui->chat_ui[i].shown_tail ||
                 !sim_eq(tail_status, ui->chat_ui[i].shown_status)) {
-                fill_log(ui->chat_ui[i].log, chat_copy);
+                fill_log(ui, ui->chat_ui[i].log, chat_copy);
                 ui->chat_ui[i].shown_n = chat_copy->nmsgs;
                 ui->chat_ui[i].shown_tail = tail_id;
                 sim_copy(ui->chat_ui[i].shown_status, sizeof ui->chat_ui[i].shown_status, tail_status);

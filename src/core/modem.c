@@ -3,6 +3,7 @@
 #include "sim7600/str.h"
 #include "sim7600/text.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -860,6 +861,113 @@ int pcm_level_line(char *out, size_t n, int down_bytes, int down_peak, int up_by
     }
     sim_fmt(out, n, "pcm down=%d peak=%d up=%d peak=%d", down_bytes, down_peak, up_bytes, up_peak);
     return out[0] == '\0' ? -1 : 0;
+}
+
+enum { PCM_FRAME_BYTES = 320, PCM_DESK_RING = 2560, PCM_DESK_FRAMES = 8 };
+
+struct pcm_desktop {
+    pthread_mutex_t mu;
+    uint8_t cap[PCM_DESK_RING];
+    size_t cap_len;
+    uint8_t play[PCM_DESK_FRAMES][PCM_FRAME_BYTES];
+    int play_head;
+    int play_n;
+};
+
+pcm_desktop *pcm_desktop_open(void) {
+    pcm_desktop *desk = calloc(1, sizeof(*desk));
+    if (desk == NULL) {
+        return NULL;
+    }
+    if (pthread_mutex_init(&desk->mu, NULL) != 0) {
+        free(desk);
+        return NULL;
+    }
+    return desk;
+}
+
+void pcm_desktop_close(pcm_desktop *desk) {
+    if (desk == NULL) {
+        return;
+    }
+    pthread_mutex_destroy(&desk->mu);
+    free(desk);
+}
+
+int pcm_desktop_capture(pcm_desktop *desk, const void *data, size_t n) {
+    const uint8_t *bytes = data;
+    if (desk == NULL || (n > 0 && bytes == NULL)) {
+        return -1;
+    }
+    pthread_mutex_lock(&desk->mu);
+    if (n >= PCM_DESK_RING) {
+        memcpy(desk->cap, bytes + (n - PCM_DESK_RING), PCM_DESK_RING);
+        desk->cap_len = PCM_DESK_RING;
+    } else if (n > 0) {
+        if (desk->cap_len + n > PCM_DESK_RING) {
+            size_t drop = desk->cap_len + n - PCM_DESK_RING;
+            memmove(desk->cap, desk->cap + drop, desk->cap_len - drop);
+            desk->cap_len -= drop;
+        }
+        memcpy(desk->cap + desk->cap_len, bytes, n);
+        desk->cap_len += n;
+    }
+    pthread_mutex_unlock(&desk->mu);
+    return 0;
+}
+
+int pcm_desktop_uplink(pcm_desktop *desk, void *out, size_t n) {
+    uint8_t *dst = out;
+    if (desk == NULL || dst == NULL || n < PCM_FRAME_BYTES) {
+        return -1;
+    }
+    pthread_mutex_lock(&desk->mu);
+    if (desk->cap_len < PCM_FRAME_BYTES) {
+        pthread_mutex_unlock(&desk->mu);
+        return 0;
+    }
+    memcpy(dst, desk->cap, PCM_FRAME_BYTES);
+    desk->cap_len -= PCM_FRAME_BYTES;
+    if (desk->cap_len > 0) {
+        memmove(desk->cap, desk->cap + PCM_FRAME_BYTES, desk->cap_len);
+    }
+    pthread_mutex_unlock(&desk->mu);
+    return PCM_FRAME_BYTES;
+}
+
+int pcm_desktop_play(pcm_desktop *desk, const void *frame, size_t n) {
+    const uint8_t *src = frame;
+    int slot;
+    if (desk == NULL || src == NULL || n != PCM_FRAME_BYTES) {
+        return -1;
+    }
+    pthread_mutex_lock(&desk->mu);
+    if (desk->play_n == PCM_DESK_FRAMES) {
+        desk->play_head = (desk->play_head + 1) % PCM_DESK_FRAMES;
+        desk->play_n--;
+    }
+    slot = (desk->play_head + desk->play_n) % PCM_DESK_FRAMES;
+    memcpy(desk->play[slot], src, PCM_FRAME_BYTES);
+    desk->play_n++;
+    pthread_mutex_unlock(&desk->mu);
+    return PCM_FRAME_BYTES;
+}
+
+int pcm_desktop_speaker(pcm_desktop *desk, void *out, size_t n) {
+    uint8_t *dst = out;
+    if (desk == NULL || dst == NULL || n < PCM_FRAME_BYTES) {
+        return -1;
+    }
+    pthread_mutex_lock(&desk->mu);
+    if (desk->play_n == 0) {
+        pthread_mutex_unlock(&desk->mu);
+        return 0;
+    }
+    memcpy(dst, desk->play[desk->play_head], PCM_FRAME_BYTES);
+    desk->play_head = (desk->play_head + 1) % PCM_DESK_FRAMES;
+    desk->play_n--;
+    pthread_mutex_unlock(&desk->mu);
+    return PCM_FRAME_BYTES;
 }
 
 sim_status audio_plan(int use_pi, int have_pcm, int volume, cmd_list *out, char *note, size_t note_n) {

@@ -113,6 +113,15 @@ int pcm_collect(uint8_t *rest, size_t *rest_len, size_t rest_cap, const void *in
                 uint8_t *frame);
 int pcm_sample_peak(const void *data, size_t n);
 int pcm_level_line(char *out, size_t n, int down_bytes, int down_peak, int up_bytes, int up_peak);
+
+typedef struct pcm_desktop pcm_desktop;
+
+pcm_desktop *pcm_desktop_open(void);
+void pcm_desktop_close(pcm_desktop *desk);
+int pcm_desktop_capture(pcm_desktop *desk, const void *data, size_t n);
+int pcm_desktop_uplink(pcm_desktop *desk, void *out, size_t n);
+int pcm_desktop_play(pcm_desktop *desk, const void *frame, size_t n);
+int pcm_desktop_speaker(pcm_desktop *desk, void *out, size_t n);
 sim_status audio_plan(int use_pi, int have_pcm, int volume, cmd_list *out, char *note, size_t note_n);
 sim_status data_up_plan(const app_config *cfg, int internal, cmd_list *out);
 sim_status data_down_plan(int internal, cmd_list *out);

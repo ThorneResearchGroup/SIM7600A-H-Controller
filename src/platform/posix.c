@@ -45,6 +45,11 @@ struct posix_state {
     int pcm_on;
     atomic_int gnss_stop;
     atomic_int pcm_stop;
+    pcm_desktop *desk;
+    pthread_t desk_cap;
+    pthread_t desk_play;
+    int desk_on;
+    atomic_int desk_stop;
     snd_pcm_t *wav_play;
     pa_simple *wav_pa;
     pthread_t wav_thread;
@@ -549,10 +554,128 @@ static void close_simple(pa_simple **stream) {
     *stream = NULL;
 }
 
+static int desktop_read_chunk(posix_state *st, uint8_t *buf) {
+    snd_pcm_sframes_t frames;
+    if (st->pa_cap != NULL) {
+        if (pa_simple_read(st->pa_cap, buf, 320, NULL) < 0) {
+            return -1;
+        }
+        return 320;
+    }
+    if (st->cap == NULL) {
+        return 0;
+    }
+    frames = snd_pcm_readi(st->cap, buf, 160);
+    if (frames < 0) {
+        return -1;
+    }
+    return (int)(frames * 2);
+}
+
+static int desktop_write_frame(posix_state *st, const uint8_t *frame) {
+    snd_pcm_sframes_t frames;
+    if (st->pa_play != NULL) {
+        if (pa_simple_write(st->pa_play, frame, 320, NULL) < 0) {
+            return -1;
+        }
+        return 320;
+    }
+    if (st->play == NULL) {
+        return 0;
+    }
+    frames = snd_pcm_writei(st->play, frame, 160);
+    if (frames < 0) {
+        if (snd_pcm_recover(st->play, (int)frames, 1) < 0) {
+            return -1;
+        }
+        frames = snd_pcm_writei(st->play, frame, 160);
+        if (frames < 0) {
+            return -1;
+        }
+    }
+    return (int)(frames * 2);
+}
+
+static void *desktop_capture_loop(void *arg) {
+    posix_state *st = arg;
+    while (atomic_load(&st->desk_stop) == 0) {
+        uint8_t buf[320];
+        int n = desktop_read_chunk(st, buf);
+        if (n > 0 && st->desk != NULL) {
+            pcm_desktop_capture(st->desk, buf, (size_t)n);
+            continue;
+        }
+        usleep(5000);
+    }
+    return NULL;
+}
+
+static void *desktop_play_loop(void *arg) {
+    posix_state *st = arg;
+    while (atomic_load(&st->desk_stop) == 0) {
+        uint8_t frame[320];
+        int got;
+        if (st->desk == NULL) {
+            break;
+        }
+        got = pcm_desktop_speaker(st->desk, frame, sizeof frame);
+        if (got != 320) {
+            usleep(5000);
+            continue;
+        }
+        if (desktop_write_frame(st, frame) < 0) {
+            usleep(5000);
+        }
+    }
+    return NULL;
+}
+
+static void desktop_threads_stop(posix_state *st) {
+    if (st == NULL) {
+        return;
+    }
+    if (st->desk_on) {
+        atomic_store(&st->desk_stop, 1);
+        pthread_join(st->desk_cap, NULL);
+        pthread_join(st->desk_play, NULL);
+        st->desk_on = 0;
+    }
+    if (st->desk != NULL) {
+        pcm_desktop_close(st->desk);
+        st->desk = NULL;
+    }
+}
+
+static int desktop_threads_start(posix_state *st) {
+    if (st->desk != NULL || st->desk_on) {
+        return -1;
+    }
+    st->desk = pcm_desktop_open();
+    if (st->desk == NULL) {
+        return -1;
+    }
+    atomic_store(&st->desk_stop, 0);
+    if (pthread_create(&st->desk_cap, NULL, desktop_capture_loop, st) != 0) {
+        pcm_desktop_close(st->desk);
+        st->desk = NULL;
+        return -1;
+    }
+    if (pthread_create(&st->desk_play, NULL, desktop_play_loop, st) != 0) {
+        atomic_store(&st->desk_stop, 1);
+        pthread_join(st->desk_cap, NULL);
+        pcm_desktop_close(st->desk);
+        st->desk = NULL;
+        return -1;
+    }
+    st->desk_on = 1;
+    return 0;
+}
+
 static void pcm_shutdown(posix_state *st) {
     if (st == NULL) {
         return;
     }
+    desktop_threads_stop(st);
     if (st->play != NULL) {
         snd_pcm_close(st->play);
         st->play = NULL;
@@ -1348,8 +1471,16 @@ static int posix_pcm_open(void *ctx, const char *playback, const char *capture) 
                     snd_pcm_close(st->cap);
                     st->cap = NULL;
                 }
+                if (desktop_threads_start(st) != 0) {
+                    pcm_shutdown(st);
+                    return -1;
+                }
                 return 0;
             } else {
+                if (desktop_threads_start(st) != 0) {
+                    pcm_shutdown(st);
+                    return -1;
+                }
                 return 0;
             }
         }
@@ -1365,59 +1496,38 @@ static int posix_pcm_open(void *ctx, const char *playback, const char *capture) 
             st->cap = NULL;
         }
         close_simple(&st->pa_cap);
+        if (desktop_threads_start(st) != 0) {
+            pcm_shutdown(st);
+            return -1;
+        }
         return 0;
+    }
+    if (desktop_threads_start(st) != 0) {
+        pcm_shutdown(st);
+        return -1;
     }
     return 0;
 }
 
 static int posix_pcm_write(void *ctx, const void *data, size_t n) {
     posix_state *st = ctx;
-    snd_pcm_sframes_t frames;
-    if (st == NULL || data == NULL || n < 2) {
+    if (st == NULL || data == NULL || st->desk == NULL) {
         return -1;
     }
-    if (st->pa_play != NULL) {
-        if (pa_simple_write(st->pa_play, data, n, NULL) < 0) {
-            return -1;
-        }
-        return (int)n;
-    }
-    if (st->play == NULL) {
-        return -1;
-    }
-    frames = snd_pcm_writei(st->play, data, n / 2);
-    if (frames < 0) {
-        if (snd_pcm_recover(st->play, (int)frames, 1) < 0) {
-            return -1;
-        }
-        frames = snd_pcm_writei(st->play, data, n / 2);
-        if (frames < 0) {
-            return -1;
-        }
-    }
-    return (int)(frames * 2);
+    return pcm_desktop_play(st->desk, data, n);
 }
 
 static int posix_pcm_read(void *ctx, void *data, size_t n) {
     posix_state *st = ctx;
-    snd_pcm_sframes_t frames;
-    if (st == NULL || data == NULL || n < 2) {
+    int got;
+    if (st == NULL || data == NULL || n < 320 || st->desk == NULL) {
         return -1;
     }
-    if (st->pa_cap != NULL) {
-        if (pa_simple_read(st->pa_cap, data, n, NULL) < 0) {
-            return -1;
-        }
-        return (int)n;
+    got = pcm_desktop_uplink(st->desk, data, n);
+    if (got == 320) {
+        return 320;
     }
-    if (st->cap == NULL) {
-        return -1;
-    }
-    frames = snd_pcm_readi(st->cap, data, n / 2);
-    if (frames < 0) {
-        return 0;
-    }
-    return (int)(frames * 2);
+    return 0;
 }
 
 static void posix_pcm_close(void *ctx) {

@@ -1244,7 +1244,18 @@ static void fill_log(Ui *ui, GtkWidget *view, const UiChat *chat) {
         GString *text = g_string_new("");
         format_local(msg->created, when, sizeof when);
         title_word(msg->status, status, sizeof status);
-        if (msg->audio[0] != '\0') {
+        if (msg->image[0] != '\0') {
+            GtkWidget *col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+            g_string_printf(text, "%s  %s  %s\n%s", when, who, status, msg->body);
+            gtk_box_append(GTK_BOX(col), log_label(text->str));
+            if (g_file_test(msg->image, G_FILE_TEST_EXISTS)) {
+                GtkWidget *pic = gtk_picture_new_for_filename(msg->image);
+                gtk_picture_set_content_fit(GTK_PICTURE(pic), GTK_CONTENT_FIT_CONTAIN);
+                gtk_widget_set_size_request(pic, 240, 180);
+                gtk_box_append(GTK_BOX(col), pic);
+            }
+            gtk_box_append(GTK_BOX(view), col);
+        } else if (msg->audio[0] != '\0') {
             GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
             GtkWidget *play = gtk_button_new_with_label("Play");
             g_string_printf(text, "%s  %s  %s\nVoicemail", when, who, status);

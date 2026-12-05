@@ -26,6 +26,10 @@ typedef struct {
     int mr;
     int status_ok;
     int status_code;
+    int dest_port;
+    int orig_port;
+    int ud_raw_len;
+    uint8_t ud_raw[400];
 } pdu_message;
 
 sim_status gsm7_from_utf8(const char *text, uint8_t *septets, size_t cap, size_t *count);

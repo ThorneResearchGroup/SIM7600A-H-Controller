@@ -1022,6 +1022,30 @@ static void foundation_branch_cover(void **state) {
         assert_string_equal(chosen, "alsa_input.usb-mic");
         assert_int_equal(audio_capture_source("", "alsa_output.hdmi.monitor", monitors, 2, chosen, sizeof chosen), -1);
         assert_string_equal(chosen, "");
+        {
+            const char *profiles[] = {"a2dp-sink", "headset-head-unit-cvsd", "headset-head-unit"};
+            const char *cvsd_only[] = {"headset-head-unit-cvsd"};
+            char card[128];
+            char route_profile[128];
+            char route_play[128];
+            assert_int_equal(audio_headset_route("bluez_input.AA:BB:CC:DD:EE:FF", profiles, 3, card, sizeof card,
+                                                 route_profile, sizeof route_profile, route_play, sizeof route_play),
+                             0);
+            assert_string_equal(card, "bluez_card.AA_BB_CC_DD_EE_FF");
+            assert_string_equal(route_profile, "headset-head-unit");
+            assert_string_equal(route_play, "bluez_output.AA:BB:CC:DD:EE:FF");
+            printf("headset route %s %s %s\n", card, route_profile, route_play);
+            assert_int_equal(audio_headset_route("bluez_input.AA:BB:CC:DD:EE:FF", cvsd_only, 1, card, sizeof card,
+                                                 route_profile, sizeof route_profile, route_play, sizeof route_play),
+                             0);
+            assert_string_equal(route_profile, "headset-head-unit-cvsd");
+            assert_int_equal(audio_headset_route("alsa_input.usb-mic", profiles, 3, card, sizeof card, route_profile,
+                                                 sizeof route_profile, route_play, sizeof route_play),
+                             -1);
+            assert_string_equal(card, "");
+            assert_string_equal(route_profile, "");
+            assert_string_equal(route_play, "");
+        }
     }
     }
     assert_int_equal(config_parse(&cfg, "baud=\n"), SIM_ERR);

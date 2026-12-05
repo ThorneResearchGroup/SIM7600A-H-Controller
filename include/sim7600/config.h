@@ -58,5 +58,7 @@ const char *audio_device_name(const char *configured);
 int audio_source_is_monitor(const char *name);
 int audio_capture_source(const char *configured, const char *default_source, const char *const *sources, int count,
                          char *out, size_t out_n);
+int audio_headset_route(const char *capture, const char *const *profiles, int count, char *card, size_t card_n,
+                        char *profile, size_t profile_n, char *playback, size_t playback_n);
 
 #endif

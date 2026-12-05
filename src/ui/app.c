@@ -1504,7 +1504,6 @@ static GtkWidget *chat_photo_host(GtkWidget *pic, int width, int height) {
     layout->width = width;
     layout->height = height;
     gtk_widget_set_layout_manager(host, GTK_LAYOUT_MANAGER(layout));
-    g_object_unref(layout);
     gtk_widget_set_hexpand(host, FALSE);
     gtk_widget_set_vexpand(host, FALSE);
     gtk_box_append(GTK_BOX(host), pic);
@@ -1570,6 +1569,35 @@ static void append_photo_row(Ui *ui, GtkWidget *view, const store_message *msg, 
     }
     gtk_box_append(GTK_BOX(col), photo_label(view, meta, width));
     gtk_box_append(GTK_BOX(view), col);
+}
+
+int app_realize_outgoing_photo_row(void) {
+    store_message msg;
+    GdkTexture *tex;
+    GtkWidget *log;
+    GtkWidget *window;
+    GBytes *bytes;
+    unsigned char pixels[64 * 64 * 4];
+
+    gtk_init();
+    memset(&msg, 0, sizeof msg);
+    sim_copy(msg.direction, sizeof msg.direction, "out");
+    sim_copy(msg.body, sizeof msg.body, "Picture");
+    memset(pixels, 0x7f, sizeof pixels);
+    bytes = g_bytes_new(pixels, sizeof pixels);
+    tex = gdk_memory_texture_new(64, 64, GDK_MEMORY_R8G8B8A8, bytes, 64 * 4);
+    g_bytes_unref(bytes);
+    if (tex == NULL) {
+        return 1;
+    }
+    log = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    append_photo_row(NULL, log, &msg, tex, "", "");
+    g_object_unref(tex);
+    window = gtk_window_new();
+    gtk_window_set_child(GTK_WINDOW(window), log);
+    gtk_widget_realize(window);
+    gtk_window_destroy(GTK_WINDOW(window));
+    return 0;
 }
 
 static void fill_log(Ui *ui, GtkWidget *view, const UiChat *chat) {

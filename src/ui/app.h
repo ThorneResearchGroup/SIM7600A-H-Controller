@@ -9,4 +9,7 @@ void app_note_file_modem(const char *port, int baud);
 
 int app_run(int argc, char **argv, session *sess, app_config *cfg, const platform *io);
 
+/* Build one outgoing Picture row, parent it, realize, and destroy. Returns 0. */
+int app_realize_outgoing_photo_row(void);
+
 #endif

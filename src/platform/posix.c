@@ -1742,6 +1742,8 @@ static void *pcm_loop(void *arg) {
         }
         if (st->pcm_session != NULL && now >= next_up) {
             int peak = 0;
+            int64_t started = now;
+            int64_t finished;
             int wrote = session_pcm_uplink(st->pcm_session, &peak);
             if (wrote > 0) {
                 up_bytes += wrote;
@@ -1749,10 +1751,11 @@ static void *pcm_loop(void *arg) {
                     up_peak = peak;
                 }
             }
-            next_up += 20;
-            if (next_up <= now) {
-                next_up = now + 20;
+            finished = posix_mono(NULL);
+            if (finished < 0) {
+                finished = started;
             }
+            next_up = pcm_uplink_deadline(started, finished);
         }
         now = posix_mono(NULL);
         if (now < 0) {
@@ -1766,14 +1769,13 @@ static void *pcm_loop(void *arg) {
             }
         }
         wait_ms = 20;
-        if (next_up > now) {
+        if (next_up <= now) {
+            wait_ms = 0;
+        } else {
             int64_t delta = next_up - now;
             if (delta < wait_ms) {
                 wait_ms = (int)delta;
             }
-        }
-        if (wait_ms < 1) {
-            wait_ms = 1;
         }
         n = posix_serial_read(NULL, st->pcm_fd, buf, sizeof buf, wait_ms);
         if (n < 0) {

@@ -64,6 +64,10 @@ typedef struct {
     int radio_error;
     int pcm_last_n;
     uint8_t pcm_last[320];
+    int pcm_mic_set;
+    int pcm_mic_sample;
+    uint8_t pcm_played[320];
+    int pcm_played_n;
     char clcc[180];
     char scan_usb[64];
     int canon_fail;
@@ -691,9 +695,29 @@ static int fake_pcm_open(void *ctx, const char *playback, const char *capture) {
     return 0;
 }
 
+static void fill_le_frame(uint8_t *data, size_t n, int sample) {
+    size_t i;
+    uint16_t bits = (uint16_t)(int16_t)sample;
+    for (i = 0; i + 1 < n; i += 2) {
+        data[i] = (uint8_t)(bits & 0xffu);
+        data[i + 1] = (uint8_t)(bits >> 8);
+    }
+}
+
+static int le_sample_at(const uint8_t *data) {
+    return (int16_t)((uint16_t)data[0] | ((uint16_t)data[1] << 8));
+}
+
 static int fake_pcm_write(void *ctx, const void *data, size_t n) {
     fake_io *fake = ctx;
-    (void)data;
+    size_t copy = n;
+    if (copy > sizeof fake->pcm_played) {
+        copy = sizeof fake->pcm_played;
+    }
+    if (data != NULL && copy > 0) {
+        memcpy(fake->pcm_played, data, copy);
+        fake->pcm_played_n = (int)copy;
+    }
     fake->pcm_to_dev += (int)n;
     return (int)n;
 }
@@ -703,7 +727,11 @@ static int fake_pcm_read_dev(void *ctx, void *data, size_t n) {
     if (data == NULL || n != 320) {
         return -1;
     }
-    memset(data, 0x11, 320);
+    if (fake->pcm_mic_set) {
+        fill_le_frame(data, n, fake->pcm_mic_sample);
+    } else {
+        memset(data, 0x11, 320);
+    }
     fake->pcm_from_dev += 320;
     return 320;
 }
@@ -1505,6 +1533,26 @@ static void session_nmea_ingest(void **state) {
         assert_int_equal(len, 80);
         assert_int_equal(used, 0);
     }
+
+    fake.pcm_mic_set = 1;
+    fake.pcm_mic_sample = 20000;
+    assert_int_equal(session_pcm_uplink(modem, NULL), 320);
+    assert_int_equal(le_sample_at(fake.pcm_last), 20000);
+    memset(frame, 0, sizeof frame);
+    assert_int_equal(session_on_pcm(modem, frame, 320), 320);
+    assert_int_equal(fake.pcm_played_n, 320);
+    assert_int_equal(le_sample_at(fake.pcm_played), 5000);
+    fill_le_frame(frame, sizeof frame, 30000);
+    assert_int_equal(session_on_pcm(modem, frame, 320), 320);
+    assert_int_equal(le_sample_at(fake.pcm_played), 32767);
+    fill_le_frame(frame, sizeof frame, -30000);
+    fake.pcm_mic_sample = -20000;
+    assert_int_equal(session_pcm_uplink(modem, NULL), 320);
+    assert_int_equal(session_on_pcm(modem, frame, 320), 320);
+    assert_int_equal(le_sample_at(fake.pcm_played), -32768);
+    fake.pcm_mic_set = 0;
+#pragma message "pcm sidetone"
+    printf("pcm sidetone\n");
 
     clear_sent(&fake);
     memset(&req, 0, sizeof req);
@@ -2509,6 +2557,8 @@ static void exercise_call_control(int computer) {
     int dev_before;
     int from_before;
     int modem_before;
+    char vm_root[64];
+    vm_root[0] = '\0';
     memset(&fake, 0, sizeof fake);
     arm_platform(&io, &fake);
     if (computer) {
@@ -2524,6 +2574,10 @@ static void exercise_call_control(int computer) {
     if (computer) {
         sim_copy(cfg.pcm_port, sizeof cfg.pcm_port, "/dev/ttyUSB4");
         cfg.audio_pi = 1;
+        io.mkdirs = fake_mkdirs;
+        sim_copy(vm_root, sizeof vm_root, "/tmp/sim7600-vm-XXXXXX");
+        assert_non_null(mkdtemp(vm_root));
+        sim_copy(cfg.data_dir, sizeof cfg.data_dir, vm_root);
     }
     modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
     clip = strstr(fake.sent, "AT+CLIP=1\n");
@@ -2580,6 +2634,8 @@ static void exercise_call_control(int computer) {
         fake.pcm_to_modem = 0;
         fake.pcm_last_n = 0;
         session_on_pcm(modem, frame, 320);
+        assert_int_equal(fake.pcm_played[0], 0x22);
+        assert_int_equal(fake.pcm_played[319], 0x22);
         assert_int_equal(fake.pcm_to_dev, 320);
         assert_int_equal(fake.pcm_from_dev, 0);
         assert_int_equal(fake.pcm_to_modem, 0);
@@ -2625,6 +2681,10 @@ static void exercise_call_control(int computer) {
         assert_int_equal(fake.pcm_last_n, 320);
         assert_int_equal(fake.pcm_last[0], 0);
         assert_int_equal(fake.pcm_last[319], 0);
+        memset(frame, 0x22, sizeof frame);
+        session_on_pcm(modem, frame, 320);
+        assert_int_equal(fake.pcm_played[0], 0x22);
+        assert_int_equal(fake.pcm_played[319], 0x22);
         assert_int_equal(fake.pcm_stops, 0);
     }
 
@@ -2779,6 +2839,75 @@ static void exercise_call_control(int computer) {
     assert_int_equal(info.call_muted, 0);
     assert_int_equal(info.call_speaker_muted, 0);
     assert_int_equal(info.call_held, 0);
+    if (computer) {
+        uint8_t modem_frame[320];
+        uint8_t disk[368];
+        char path[SIM_PATH_MAX];
+        int fd;
+        int starts;
+        ssize_t got;
+        queue_text(&fake, "\r\nRING\r\n+CLIP: \"+15551212\",145,,,,0\r\n");
+        info.call_state = 2;
+        for (i = 0; i < 40; i++) {
+            session_poll(modem, &ev);
+            session_info_copy(modem, &info);
+            if (info.call_state == 1) {
+                break;
+            }
+        }
+        assert_int_equal(info.call_state, 1);
+        clear_sent(&fake);
+        starts = fake.pcm_starts;
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_VOICEMAIL;
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        for (i = 0; i < 40; i++) {
+            session_poll(modem, &ev);
+            session_info_copy(modem, &info);
+            if (info.call_state == 2) {
+                break;
+            }
+        }
+        assert_int_equal(info.call_state, 2);
+        queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
+        for (i = 0; i < 40; i++) {
+            session_poll(modem, &ev);
+            if (fake.pcm_starts > starts) {
+                break;
+            }
+        }
+        assert_true(fake.pcm_starts > starts);
+        fake.pcm_mic_set = 1;
+        fake.pcm_mic_sample = 20000;
+        assert_int_equal(session_pcm_uplink(modem, NULL), 320);
+        fill_le_frame(modem_frame, sizeof modem_frame, 1000);
+        assert_int_equal(session_on_pcm(modem, modem_frame, 320), 320);
+        assert_int_equal(le_sample_at(fake.pcm_played), 6000);
+        clear_sent(&fake);
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_HANGUP;
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        for (i = 0; i < 40; i++) {
+            session_poll(modem, &ev);
+            session_info_copy(modem, &info);
+            if (info.call_state == 0) {
+                break;
+            }
+        }
+        assert_int_equal(info.call_state, 0);
+        snprintf(path, sizeof path, "%s/voicemail/0-1.wav", vm_root);
+        fd = open(path, O_RDONLY);
+        assert_true(fd >= 0);
+        got = read(fd, disk, sizeof disk);
+        close(fd);
+        assert_int_equal((int)got, 44 + 320);
+        assert_memory_equal(disk + 44, modem_frame, 320);
+        remove(path);
+        snprintf(path, sizeof path, "%s/voicemail", vm_root);
+        rmdir(path);
+        rmdir(vm_root);
+        fake.pcm_mic_set = 0;
+    }
     session_free(modem);
 }
 

@@ -748,6 +748,45 @@ const char *pcm_frm_command(void) {
     return "AT+CPCMFRM=0";
 }
 
+int64_t pcm_uplink_deadline(int64_t started_ms, int64_t finished_ms) {
+    if (finished_ms >= started_ms + 15) {
+        return finished_ms;
+    }
+    return started_ms + 20;
+}
+
+void pcm_mix_sidetone(const void *down, const void *mic, void *out) {
+    const unsigned char *d = down;
+    const unsigned char *m = mic;
+    unsigned char *o = out;
+    int i;
+    if (d == NULL || m == NULL || o == NULL) {
+        return;
+    }
+    for (i = 0; i < 160; i++) {
+        int ds = (int)d[i * 2] | ((int)d[i * 2 + 1] << 8);
+        int ms = (int)m[i * 2] | ((int)m[i * 2 + 1] << 8);
+        int sum;
+        uint16_t bits;
+        if (ds & 0x8000) {
+            ds -= 65536;
+        }
+        if (ms & 0x8000) {
+            ms -= 65536;
+        }
+        sum = ds + ms / 4;
+        if (sum > 32767) {
+            sum = 32767;
+        }
+        if (sum < -32768) {
+            sum = -32768;
+        }
+        bits = (uint16_t)sum;
+        o[i * 2] = (unsigned char)(bits & 0xffu);
+        o[i * 2 + 1] = (unsigned char)(bits >> 8);
+    }
+}
+
 int pcm_sample_peak(const void *data, size_t n) {
     const unsigned char *b = data;
     size_t i;

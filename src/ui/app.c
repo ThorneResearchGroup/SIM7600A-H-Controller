@@ -85,6 +85,7 @@ struct Ui {
     int closing;
     int quit_posted;
     int cfg_dirty;
+    unsigned carrier_seen;
     int need_pin;
     int need_puk;
     int pin_left_ui;
@@ -3895,6 +3896,48 @@ static void apply_forward_notes(Ui *ui) {
     }
 }
 
+static int take_learned(char *dst, size_t n, const char *value, int learned) {
+    if (!learned || value == NULL || value[0] == '\0' || dst == NULL || dst[0] != '\0') {
+        return 0;
+    }
+    if (strlen(value) >= n) {
+        return 0;
+    }
+    sim_copy(dst, n, value);
+    return 1;
+}
+
+static void fill_learned_entry(GtkWidget *entry, const char *value, int learned) {
+    if (!learned || entry == NULL || value == NULL || value[0] == '\0') {
+        return;
+    }
+    if (editable_text(entry)[0] != '\0') {
+        return;
+    }
+    gtk_editable_set_text(GTK_EDITABLE(entry), value);
+}
+
+static void apply_learned(Ui *ui, const session_info *info) {
+    int dirty = 0;
+    if (ui == NULL || info == NULL || info->carrier_gen == ui->carrier_seen) {
+        return;
+    }
+    ui->carrier_seen = info->carrier_gen;
+    g_mutex_lock(&ui->req_mu);
+    dirty |= take_learned(ui->cfg->apn, sizeof ui->cfg->apn, info->apn, info->learned_apn);
+    dirty |= take_learned(ui->cfg->mmsc, sizeof ui->cfg->mmsc, info->mmsc, info->learned_mmsc);
+    dirty |= take_learned(ui->cfg->mms_proxy, sizeof ui->cfg->mms_proxy, info->mms_proxy, info->learned_proxy);
+    dirty |= take_learned(ui->cfg->mailbox, sizeof ui->cfg->mailbox, info->mailbox, info->learned_mailbox);
+    if (dirty) {
+        ui->cfg_dirty = 1;
+    }
+    g_mutex_unlock(&ui->req_mu);
+    fill_learned_entry(ui->set_apn, info->apn, info->learned_apn);
+    fill_learned_entry(ui->set_mmsc, info->mmsc, info->learned_mmsc);
+    fill_learned_entry(ui->set_mms_proxy, info->mms_proxy, info->learned_proxy);
+    fill_learned_entry(ui->set_mailbox, info->mailbox, info->learned_mailbox);
+}
+
 static void refresh_ui(Ui *ui) {
     session_info info;
     store_contact *rows;
@@ -3952,6 +3995,7 @@ static void refresh_ui(Ui *ui) {
         sock_text = g_strdup(ui->sock_text != NULL ? ui->sock_text : "");
     }
     g_mutex_unlock(&ui->model_mu);
+    apply_learned(ui, &info);
 
     handle_events(ui, evs, nev);
     if (ui->quit_posted) {

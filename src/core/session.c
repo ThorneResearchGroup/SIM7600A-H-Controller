@@ -83,7 +83,9 @@ enum {
     TAG_CPSI,
     TAG_CGSN,
     TAG_CICCID,
-    TAG_CCLK
+    TAG_CCLK,
+    TAG_CIMI,
+    TAG_CSVM
 };
 
 typedef struct {
@@ -250,6 +252,12 @@ struct session {
     int radio_set_online;
     int net_set;
     int net_set_mode;
+    char imsi[16];
+    int saw_operator;
+    int keep_apn;
+    int keep_mmsc;
+    int keep_proxy;
+    int keep_mailbox;
 };
 
 static const int k_backoff[] = {1000, 2000, 4000, 8000, 15000};
@@ -1817,6 +1825,66 @@ static int note_service_line(session *s, const char *line) {
     return 0;
 }
 
+static void mirror_service(session *s) {
+    sim_copy(s->info.apn, sizeof s->info.apn, s->cfg.apn);
+    sim_copy(s->info.mmsc, sizeof s->info.mmsc, s->cfg.mmsc);
+    sim_copy(s->info.mms_proxy, sizeof s->info.mms_proxy, s->cfg.mms_proxy);
+    sim_copy(s->info.mailbox, sizeof s->info.mailbox, s->cfg.mailbox);
+    s->info.learned_apn = s->keep_apn;
+    s->info.learned_mmsc = s->keep_mmsc;
+    s->info.learned_proxy = s->keep_proxy;
+    s->info.learned_mailbox = s->keep_mailbox;
+}
+
+static void keep_learned(char *dst, size_t n, const char *current, int keep) {
+    if (dst[0] == '\0' && keep && current != NULL && current[0] != '\0') {
+        sim_copy(dst, n, current);
+    }
+}
+
+static void note_filled(session *s) {
+    pthread_mutex_lock(&s->mu);
+    mirror_service(s);
+    s->info.carrier_gen++;
+    emit_in(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
+    pthread_mutex_unlock(&s->mu);
+}
+
+static void fill_if_empty(char *dst, size_t n, const char *src, int *keep, int *filled) {
+    if (dst == NULL || dst[0] != '\0' || src == NULL || src[0] == '\0') {
+        return;
+    }
+    if (strlen(src) >= n) {
+        return;
+    }
+    sim_copy(dst, n, src);
+    if (keep != NULL) {
+        *keep = 1;
+    }
+    if (filled != NULL) {
+        *filled = 1;
+    }
+}
+
+static void learn_service(session *s) {
+    char apn[64];
+    char mmsc[256];
+    char proxy[128];
+    int filled = 0;
+    if (!s->saw_operator || s->imsi[0] == '\0' || s->info.operator_name[0] == '\0') {
+        return;
+    }
+    if (carrier_lookup(s->info.operator_name, s->imsi, apn, sizeof apn, mmsc, sizeof mmsc, proxy, sizeof proxy) != SIM_OK) {
+        return;
+    }
+    fill_if_empty(s->cfg.apn, sizeof s->cfg.apn, apn, &s->keep_apn, &filled);
+    fill_if_empty(s->cfg.mmsc, sizeof s->cfg.mmsc, mmsc, &s->keep_mmsc, &filled);
+    fill_if_empty(s->cfg.mms_proxy, sizeof s->cfg.mms_proxy, proxy, &s->keep_proxy, &filled);
+    if (filled) {
+        note_filled(s);
+    }
+}
+
 static void on_line(session *s, const char *line) {
     int tag;
     if (take_voice(s, line)) {
@@ -1863,8 +1931,31 @@ static void on_line(session *s, const char *line) {
         return;
     }
     if (tag == TAG_COPS) {
-        parse_cops(line, s->info.operator_name, sizeof s->info.operator_name);
+        if (parse_cops(line, s->info.operator_name, sizeof s->info.operator_name) == SIM_OK &&
+            s->info.operator_name[0] != '\0') {
+            s->saw_operator = 1;
+        }
         bump_rev(s);
+        learn_service(s);
+        return;
+    }
+    if (tag == TAG_CIMI) {
+        char imsi[16];
+        if (cimi_line(line, imsi, sizeof imsi) == SIM_OK) {
+            sim_copy(s->imsi, sizeof s->imsi, imsi);
+            learn_service(s);
+        }
+        return;
+    }
+    if (tag == TAG_CSVM) {
+        char box[SIM_NUM_MAX];
+        int filled = 0;
+        if (csvm_line(line, box, sizeof box) == SIM_OK) {
+            fill_if_empty(s->cfg.mailbox, sizeof s->cfg.mailbox, box, &s->keep_mailbox, &filled);
+            if (filled) {
+                note_filled(s);
+            }
+        }
         return;
     }
     if (tag == TAG_CFUN) {
@@ -2357,6 +2448,9 @@ static int soft_tag(int tag) {
         return 1;
     }
     if (tag == TAG_CEREG || tag == TAG_CREG || tag == TAG_CGPS || tag == TAG_HTTPREAD) {
+        return 1;
+    }
+    if (tag == TAG_CIMI || tag == TAG_CSVM) {
         return 1;
     }
     return 0;
@@ -2973,6 +3067,8 @@ static void build_init(session *s) {
     script_add(s, "AT+CCWA=1", TAG_NONE, 5000);
     script_add(s, "AT+CRC=1", TAG_NONE, 5000);
     script_add(s, "AT+CPIN?", TAG_CPIN, 5000);
+    script_add(s, "AT+CIMI", TAG_CIMI, 5000);
+    script_add(s, "AT+CSVM?", TAG_CSVM, 5000);
     note[0] = '\0';
     if (audio_plan(s->cfg.audio_pi, s->cfg.pcm_port[0] != '\0' || s->pcm_path[0] != '\0', s->cfg.volume, &audio, note,
                    sizeof note) == SIM_OK) {
@@ -3009,6 +3105,8 @@ static void begin_connect(session *s) {
     s->info.data_internal = 0;
     s->pin_wait = 0;
     s->has_saved = 0;
+    s->imsi[0] = '\0';
+    s->saw_operator = 0;
     s->netopen_probe = 0;
     s->cgact_probe = 0;
     s->internal_kind = 0;
@@ -4390,10 +4488,31 @@ void session_free(session *s) {
 }
 
 void session_set_config(session *s, const app_config *cfg) {
+    app_config next;
     if (s == NULL || cfg == NULL) {
         return;
     }
-    s->cfg = *cfg;
+    next = *cfg;
+    keep_learned(next.apn, sizeof next.apn, s->cfg.apn, s->keep_apn);
+    keep_learned(next.mmsc, sizeof next.mmsc, s->cfg.mmsc, s->keep_mmsc);
+    keep_learned(next.mms_proxy, sizeof next.mms_proxy, s->cfg.mms_proxy, s->keep_proxy);
+    keep_learned(next.mailbox, sizeof next.mailbox, s->cfg.mailbox, s->keep_mailbox);
+    if (next.apn[0] != '\0' && !sim_eq(next.apn, s->cfg.apn)) {
+        s->keep_apn = 0;
+    }
+    if (next.mmsc[0] != '\0' && !sim_eq(next.mmsc, s->cfg.mmsc)) {
+        s->keep_mmsc = 0;
+    }
+    if (next.mms_proxy[0] != '\0' && !sim_eq(next.mms_proxy, s->cfg.mms_proxy)) {
+        s->keep_proxy = 0;
+    }
+    if (next.mailbox[0] != '\0' && !sim_eq(next.mailbox, s->cfg.mailbox)) {
+        s->keep_mailbox = 0;
+    }
+    s->cfg = next;
+    pthread_mutex_lock(&s->mu);
+    mirror_service(s);
+    pthread_mutex_unlock(&s->mu);
     sync_pcm_thread(s);
 }
 

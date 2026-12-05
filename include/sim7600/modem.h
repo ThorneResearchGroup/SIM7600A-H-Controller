@@ -158,5 +158,9 @@ sim_status cpsi_line(const char *line, char *text, size_t n);
 sim_status ciccid_line(const char *line, char *digits, size_t n);
 sim_status cgsn_line(const char *line, char *imei, size_t n);
 sim_status cclk_line(const char *line, char *clock, size_t n);
+sim_status cimi_line(const char *line, char *imsi, size_t n);
+sim_status csvm_line(const char *line, char *number, size_t n);
+sim_status carrier_lookup(const char *name, const char *imsi, char *apn, size_t apn_n, char *mmsc, size_t mmsc_n,
+                          char *proxy, size_t proxy_n);
 
 #endif

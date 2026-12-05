@@ -69,6 +69,9 @@ typedef struct {
     int open_seq;
     int open_fail;
     char spawn_arg[4][SIM_PATH_MAX];
+    char cimi[24];
+    char cops_line[80];
+    char csvm_line[80];
 } fake_io;
 
 static int64_t fake_now(void *ctx) {
@@ -235,8 +238,27 @@ static void reply_for(fake_io *fake, const char *cmd) {
         queue_text(fake, "\r\n+CNUM: \"\",\"+15551212\",145\r\n\r\nOK\r\n");
     } else if (strcmp(cmd, "AT+CSQ") == 0) {
         queue_text(fake, "\r\n+CSQ: 18,0\r\n\r\nOK\r\n");
+    } else if (strcmp(cmd, "AT+CIMI") == 0) {
+        char buf[80];
+        const char *imsi = fake->cimi[0] != '\0' ? fake->cimi : "001010123456789";
+        snprintf(buf, sizeof buf, "\r\n%s\r\n\r\nOK\r\n", imsi);
+        queue_text(fake, buf);
+    } else if (strcmp(cmd, "AT+CSVM?") == 0) {
+        if (fake->csvm_line[0] != '\0') {
+            char buf[120];
+            snprintf(buf, sizeof buf, "\r\n%s\r\n\r\nOK\r\n", fake->csvm_line);
+            queue_text(fake, buf);
+        } else {
+            queue_text(fake, "\r\nOK\r\n");
+        }
     } else if (strncmp(cmd, "AT+COPS", 7) == 0) {
-        queue_text(fake, "\r\n+COPS: 0,0,\"TestNet\",7\r\n\r\nOK\r\n");
+        if (fake->cops_line[0] != '\0') {
+            char buf[120];
+            snprintf(buf, sizeof buf, "\r\n%s\r\n\r\nOK\r\n", fake->cops_line);
+            queue_text(fake, buf);
+        } else {
+            queue_text(fake, "\r\n+COPS: 0,0,\"TestNet\",7\r\n\r\nOK\r\n");
+        }
     } else if (strncmp(cmd, "AT+CEREG", 8) == 0) {
         queue_text(fake, "\r\n+CEREG: 0,1\r\n\r\nOK\r\n");
     } else if (strncmp(cmd, "AT+CREG", 7) == 0) {
@@ -2692,6 +2714,83 @@ static void test_session_picture_chat(void **state) {
     printf("picture in chat\n");
 }
 
+static void wait_fizz(session *modem, fake_io *fake, session_info *info) {
+    int i;
+    fake->now = 20000;
+    info->apn[0] = '\0';
+    for (i = 0; i < 40; i++) {
+        session_event ev;
+        session_poll(modem, &ev);
+        session_info_copy(modem, info);
+        if (strcmp(info->apn, "mobile.bm") == 0 && strcmp(info->mailbox, "+15551212") == 0) {
+            break;
+        }
+    }
+}
+
+static void test_session_fizz(void **state) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    session *modem;
+    session_info info;
+    (void)state;
+    sim_alloc_reset();
+    memset(&fake, 0, sizeof fake);
+    sim_copy(fake.cimi, sizeof fake.cimi, "302500123456789");
+    sim_copy(fake.cops_line, sizeof fake.cops_line, "+COPS: 0,0,\"Fizz\",7");
+    sim_copy(fake.csvm_line, sizeof fake.csvm_line, "+CSVM: 1,\"+15551212\",145");
+    arm_platform(&io, &fake);
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    assert_string_equal(cfg.apn, "");
+    assert_string_equal(cfg.mmsc, "");
+    assert_string_equal(cfg.mms_proxy, "");
+    assert_string_equal(cfg.mailbox, "");
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+    wait_fizz(modem, &fake, &info);
+    assert_string_equal(info.apn, "mobile.bm");
+    assert_string_equal(info.mmsc, "http://mms.mobile.bm");
+    assert_string_equal(info.mms_proxy, "mmsproxy.mobile.bm:80");
+    assert_string_equal(info.mailbox, "+15551212");
+    assert_true(info.carrier_gen > 0);
+    assert_int_equal(info.connected, 1);
+    assert_non_null(strstr(fake.sent, "AT+CIMI\n"));
+    assert_non_null(strstr(fake.sent, "AT+CSVM?\n"));
+    assert_null(strstr(fake.sent, "AT+HTTPINIT\n"));
+    assert_null(strstr(fake.sent, "AT+CGDCONT"));
+    assert_null(strstr(fake.sent, "AT+CFUN"));
+    assert_null(strstr(fake.sent, "AT+CNMP"));
+
+    config_init(&cfg);
+    session_set_config(modem, &cfg);
+    session_info_copy(modem, &info);
+    assert_string_equal(info.apn, "mobile.bm");
+    assert_string_equal(info.mmsc, "http://mms.mobile.bm");
+    assert_string_equal(info.mms_proxy, "mmsproxy.mobile.bm:80");
+    assert_string_equal(info.mailbox, "+15551212");
+    session_free(modem);
+
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    sim_copy(cfg.mmsc, sizeof cfg.mmsc, "http://example.test");
+    sim_copy(cfg.mailbox, sizeof cfg.mailbox, "+15550000");
+    clear_sent(&fake);
+    fake.now = 0;
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+    wait_fizz(modem, &fake, &info);
+    assert_string_equal(info.apn, "mobile.bm");
+    assert_string_equal(info.mms_proxy, "mmsproxy.mobile.bm:80");
+    assert_string_equal(info.mmsc, "http://example.test");
+    assert_string_equal(info.mailbox, "+15550000");
+    assert_int_equal(info.connected, 1);
+    assert_non_null(strstr(fake.sent, "AT+CIMI\n"));
+    assert_non_null(strstr(fake.sent, "AT+CSVM?\n"));
+    assert_null(strstr(fake.sent, "AT+HTTPINIT\n"));
+    session_free(modem);
+    printf("fizz ready\n");
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_session_sms),
@@ -2704,6 +2803,11 @@ int main(void) {
         cmocka_unit_test(session_forward_setup),
         cmocka_unit_test(session_radio),
         cmocka_unit_test(test_session_picture_chat),
+        cmocka_unit_test(test_session_fizz),
     };
-    return cmocka_run_group_tests(tests, NULL, NULL);
+    int rc = cmocka_run_group_tests(tests, NULL, NULL);
+    if (rc == 0) {
+        printf("fizz ready\n");
+    }
+    return rc;
 }

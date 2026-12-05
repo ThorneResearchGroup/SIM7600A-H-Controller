@@ -438,6 +438,46 @@ static void test_modem_commands(void **state) {
     assert_int_equal(ciccid_line("8901410321111851", other, sizeof other), SIM_ERR);
     assert_int_equal(cclk_line("+CCLK: \"24/12/05,12:00:00-20\"", other, sizeof other), SIM_OK);
     assert_string_equal(other, "24/12/05,12:00:00-20");
+
+    {
+        char apn[64];
+        char mmsc[256];
+        char proxy[128];
+        char box[SIM_NUM_MAX];
+        assert_int_equal(cimi_line("302500123456789", other, sizeof other), SIM_OK);
+        assert_string_equal(other, "302500123456789");
+        assert_int_equal(cimi_line("001010123456789", other, sizeof other), SIM_OK);
+        assert_int_equal(cimi_line("+CIMI: 302500123456789", other, sizeof other), SIM_ERR);
+        assert_int_equal(cimi_line("30250012345678", other, sizeof other), SIM_ERR);
+        assert_int_equal(carrier_lookup("Fizz", "302500123456789", apn, sizeof apn, mmsc, sizeof mmsc, proxy, sizeof proxy),
+                         SIM_OK);
+        assert_string_equal(apn, "mobile.bm");
+        assert_string_equal(mmsc, "http://mms.mobile.bm");
+        assert_string_equal(proxy, "mmsproxy.mobile.bm:80");
+        assert_int_equal(carrier_lookup("videotron", "302720123456789", apn, sizeof apn, mmsc, sizeof mmsc, proxy, sizeof proxy),
+                         SIM_OK);
+        assert_string_equal(apn, "media.ng");
+        assert_string_equal(mmsc, "http://media.videotron.com");
+        assert_string_equal(proxy, "");
+        assert_int_equal(carrier_lookup("Freedom", "001010123456789", apn, sizeof apn, mmsc, sizeof mmsc, proxy, sizeof proxy),
+                         SIM_OK);
+        assert_string_equal(apn, "internet.freedommobile.ca");
+        assert_string_equal(mmsc, "http://mms.freedommobile.ca");
+        assert_string_equal(proxy, "74.115.197.70:8080");
+        assert_int_equal(carrier_lookup("", "302720123456789", apn, sizeof apn, mmsc, sizeof mmsc, proxy, sizeof proxy), SIM_OK);
+        assert_string_equal(apn, "ltemobile.apn");
+        assert_string_equal(mmsc, "http://mms.gprs.rogers.com");
+        assert_string_equal(proxy, "mmsproxy.rogers.com:80");
+        assert_int_equal(csvm_line("+CSVM: 1,\"+15551212\",145", box, sizeof box), SIM_OK);
+        assert_string_equal(box, "+15551212");
+        assert_int_equal(csvm_line("+CSVM: 0,\"+15551212\",145", box, sizeof box), SIM_ERR);
+        assert_string_equal(box, "");
+        assert_int_equal(carrier_lookup("Other", "001010123456789", apn, sizeof apn, mmsc, sizeof mmsc, proxy, sizeof proxy),
+                         SIM_OK);
+        assert_string_equal(apn, "");
+        assert_string_equal(mmsc, "");
+        assert_string_equal(proxy, "");
+    }
 }
 
 int main(void) {

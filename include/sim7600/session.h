@@ -140,6 +140,15 @@ typedef struct {
     char iccid[32];
     char cell[160];
     char clock[32];
+    char apn[64];
+    char mmsc[256];
+    char mms_proxy[128];
+    char mailbox[SIM_NUM_MAX];
+    int learned_apn;
+    int learned_mmsc;
+    int learned_proxy;
+    int learned_mailbox;
+    unsigned carrier_gen;
 } session_info;
 
 typedef struct session session;

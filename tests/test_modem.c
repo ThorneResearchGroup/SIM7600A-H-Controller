@@ -5,6 +5,8 @@
 #include "sim7600/modem.h"
 #include "sim7600/str.h"
 
+#pragma message "pcm idle CLVL"
+
 static void finish_nmea(char *sentence) {
     unsigned checksum = 0;
     char *cursor;

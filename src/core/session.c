@@ -261,6 +261,7 @@ struct session {
 };
 
 static const int k_backoff[] = {1000, 2000, 4000, 8000, 15000};
+static int silent_reset_used;
 
 static const char *k_pause =
     "Transparent mode seizes the AT port. Send +++ to leave it. "
@@ -2983,21 +2984,87 @@ static void scan_bus(session *s, port_scan *scan) {
     }
 }
 
-static int apply_choice(session *s, const port_scan *scan) {
+static int probe_opens;
+static int (*probe_open_fn)(void *ctx, const char *path, int baud, int *fd);
+
+static int probe_count_open(void *ctx, const char *path, int baud, int *fd) {
+    int rc;
+    if (probe_open_fn == NULL) {
+        return -1;
+    }
+    rc = probe_open_fn(ctx, path, baud, fd);
+    if (rc == 0 && fd != NULL && *fd >= 0) {
+        probe_opens++;
+    }
+    return rc;
+}
+
+static sim_status classify_count(session *s, const port_scan *scan, port_choice *choice, int *opened) {
+    int (*saved)(void *, const char *, int, int *);
+    sim_status st;
+    saved = s->io.serial_open;
+    probe_open_fn = saved;
+    probe_opens = 0;
+    if (saved != NULL) {
+        s->io.serial_open = probe_count_open;
+    }
+    st = ports_classify(&s->io, scan->nodes, scan->n, s->cfg.baud, choice);
+    s->io.serial_open = saved;
+    if (opened != NULL) {
+        *opened = probe_opens;
+    }
+    return st;
+}
+
+static void wait_for_modem(session *s, port_scan *scan) {
+    int64_t start = 0;
+    if (s->io.mono_ms != NULL) {
+        start = s->io.mono_ms(s->io.ctx);
+    }
+    for (;;) {
+        int64_t now;
+        scan_bus(s, scan);
+        if (scan->usb[0] != '\0') {
+            return;
+        }
+        if (s->io.mono_ms == NULL) {
+            return;
+        }
+        now = s->io.mono_ms(s->io.ctx);
+        if (now < start || now - start >= 20000) {
+            return;
+        }
+    }
+}
+
+static int apply_choice(session *s, const port_scan *scan, int *silent, int *probed) {
     port_choice choice;
+    int opened = 0;
     memset(&choice, 0, sizeof choice);
+    if (silent != NULL) {
+        *silent = 0;
+    }
+    if (probed != NULL) {
+        *probed = 0;
+    }
     if (s->cfg.port[0] == '\0') {
         sim_status st;
         if (scan->n <= 0) {
             return -1;
         }
-        st = ports_classify(&s->io, scan->nodes, scan->n, s->cfg.baud, &choice);
+        st = classify_count(s, scan, &choice, &opened);
         if (st == SIM_DENIED) {
             (void)ports_grant(&s->io, scan->nodes, scan->n);
-            st = ports_classify(&s->io, scan->nodes, scan->n, s->cfg.baud, &choice);
+            st = classify_count(s, scan, &choice, &opened);
         }
         if (st != SIM_OK || choice.at[0] == '\0') {
+            if (silent != NULL && st == SIM_OK && choice.at[0] == '\0' && opened > 0) {
+                *silent = 1;
+            }
             return -1;
+        }
+        if (probed != NULL) {
+            *probed = 1;
         }
         sim_copy(choice.netdev, sizeof choice.netdev, scan->netdev);
         if (choice.usb[0] == '\0') {
@@ -3098,6 +3165,9 @@ static void build_init(session *s) {
 
 static void begin_connect(session *s) {
     int fd = -1;
+    int silent = 0;
+    int probed = 0;
+    int recovered = 0;
     port_scan scan;
     close_quiet(s);
     s->info.connected = 0;
@@ -3124,9 +3194,35 @@ static void begin_connect(session *s) {
             return;
         }
     }
-    if (apply_choice(s, &scan) != 0) {
-        drop_link(s, "No AT port found");
-        return;
+    if (apply_choice(s, &scan, &silent, &probed) != 0) {
+        if (silent && s->lease.held && !silent_reset_used) {
+            silent_reset_used = 1;
+            recovered = 1;
+            mm_release(&s->io, &s->lease);
+            (void)mm_reset(&s->io);
+            wait_for_modem(s, &scan);
+            if (scan.usb[0] == '\0') {
+                drop_link(s, "No AT port found");
+                return;
+            }
+            inhibit_from_usb(s, scan.usb);
+            if (mm_claim(&s->io, s->inhibit, &s->lease) != SIM_OK) {
+                drop_link(s, "ModemManager still owns the modem");
+                return;
+            }
+            silent = 0;
+            probed = 0;
+            if (apply_choice(s, &scan, &silent, &probed) != 0) {
+                drop_link(s, "No AT port found");
+                return;
+            }
+        } else {
+            drop_link(s, "No AT port found");
+            return;
+        }
+    }
+    if (probed && !recovered) {
+        silent_reset_used = 0;
     }
     if (scan.usb[0] == '\0') {
         sim_copy(s->inhibit, sizeof s->inhibit, s->at_path);

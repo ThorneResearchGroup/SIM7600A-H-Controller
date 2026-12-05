@@ -310,6 +310,80 @@ static void test_claim(void **state) {
     assert_int_equal(claim.pid, 11);
 }
 
+static void test_reset(void **state) {
+    box b;
+    platform io;
+    (void)state;
+    assert_int_equal(mm_reset_ok(NULL), 0);
+    assert_int_equal(mm_reset_ok(""), 0);
+    assert_int_equal(mm_reset_ok("nope"), 0);
+    assert_int_equal(mm_reset_ok("successfully inhibited"), 0);
+    assert_int_equal(mm_reset_ok("successfully reset"), 1);
+    assert_int_equal(mm_reset_ok("successfully reseted the modem\n"), 1);
+    assert_int_equal(mm_reset_ok("xx Successfully Reset\n"), 1);
+
+    reset_box(&b);
+    bind(&b, &io);
+    assert_int_equal(mm_reset(NULL), SIM_ERR);
+    io.spawn = NULL;
+    assert_int_equal(mm_reset(&io), SIM_ERR);
+    io.spawn = fake_spawn;
+    io.read_fd = NULL;
+    assert_int_equal(mm_reset(&io), SIM_ERR);
+    io.read_fd = fake_read;
+    io.signal_pid = NULL;
+    assert_int_equal(mm_reset(&io), SIM_ERR);
+    io.signal_pid = fake_signal;
+    io.wait_pid = NULL;
+    assert_int_equal(mm_reset(&io), SIM_ERR);
+
+    reset_box(&b);
+    bind(&b, &io);
+    b.chunks[0] = "successfully reseted the modem\n";
+    b.nchunks = 1;
+    assert_int_equal(mm_reset(&io), SIM_OK);
+    assert_int_equal(b.spawn_i, 1);
+    assert_string_equal(b.seen[0], "mmcli -m any --reset");
+    assert_int_equal(b.signals[0], 2);
+    assert_int_equal(b.closes, 1);
+    assert_int_equal(b.last_fd, 3);
+
+    reset_box(&b);
+    bind(&b, &io);
+    b.spawn_rc[0] = -1;
+    b.chunks[0] = "successfully reset";
+    b.nchunks = 1;
+    assert_int_equal(mm_reset(&io), SIM_OK);
+    assert_int_equal(b.spawn_i, 2);
+    assert_string_equal(b.seen[0], "mmcli -m any --reset");
+    assert_string_equal(b.seen[1], "sudo -n mmcli -m any --reset");
+
+    reset_box(&b);
+    bind(&b, &io);
+    b.spawn_pid[0] = -1;
+    b.chunks[0] = "successfully ";
+    b.chunks[1] = "reset";
+    b.nchunks = 2;
+    assert_int_equal(mm_reset(&io), SIM_OK);
+    assert_int_equal(b.spawn_i, 2);
+    assert_string_equal(b.seen[1], "sudo -n mmcli -m any --reset");
+    assert_int_equal(b.nsignals, 1);
+
+    reset_box(&b);
+    bind(&b, &io);
+    b.chunks[0] = "nope";
+    b.chunks[1] = "";
+    b.chunks[2] = "nope";
+    b.chunks[3] = "";
+    b.nchunks = 4;
+    b.waits[0] = 0;
+    b.waits[1] = 0;
+    b.nwaits = 2;
+    assert_int_equal(mm_reset(&io), SIM_ERR);
+    assert_int_equal(b.spawn_i, 2);
+    assert_string_equal(b.seen[1], "sudo -n mmcli -m any --reset");
+}
+
 static void test_release(void **state) {
     box b;
     platform io;
@@ -408,6 +482,7 @@ int main(void) {
         cmocka_unit_test(test_inhibited),
         cmocka_unit_test(test_argv),
         cmocka_unit_test(test_claim),
+        cmocka_unit_test(test_reset),
         cmocka_unit_test(test_release),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);

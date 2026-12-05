@@ -72,6 +72,15 @@ typedef struct {
     char cimi[24];
     char cops_line[80];
     char csvm_line[80];
+    int at_wrote;
+    int at_answer_n;
+    int at_silent;
+    int reset_n;
+    int opens;
+    int opens_at_ok;
+    char first_ok[16];
+    char spawn_line[6][SIM_PATH_MAX];
+    int spawn_lines;
 } fake_io;
 
 static int64_t fake_now(void *ctx) {
@@ -1607,6 +1616,93 @@ static int inhibit_canon(void *ctx, const char *path, char *out, size_t n) {
     return -1;
 }
 
+static int atreset_open(void *ctx, const char *path, int baud, int *fd) {
+    fake_io *fake = ctx;
+    fake->opens++;
+    return fake_open(ctx, path, baud, fd);
+}
+
+static int atreset_write(void *ctx, int fd, const void *data, size_t n) {
+    fake_io *fake = ctx;
+    (void)fd;
+    if (n > 0 && memchr(data, '\r', n) != NULL) {
+        fake->at_wrote = 1;
+    }
+    return (int)n;
+}
+
+static int atreset_read(void *ctx, int fd, void *data, size_t n, int timeout_ms) {
+    fake_io *fake = ctx;
+    const char *ok = "\r\nOK\r\n";
+    size_t len = strlen(ok);
+    (void)fd;
+    (void)timeout_ms;
+    if (!fake->at_wrote) {
+        return 0;
+    }
+    fake->at_wrote = 0;
+    fake->at_answer_n++;
+    if (fake->at_silent || fake->at_answer_n == 1) {
+        return 0;
+    }
+    if (n < len) {
+        return 0;
+    }
+    memcpy(data, ok, len);
+    if (fake->at_answer_n == 2) {
+        sim_copy(fake->first_ok, sizeof fake->first_ok, ok);
+        fake->opens_at_ok = fake->opens;
+    }
+    return (int)len;
+}
+
+static int atreset_spawn(void *ctx, char *const argv[], int *pid, int *out_fd) {
+    fake_io *fake = ctx;
+    int i;
+    if (fake->spawn_lines < 6 && argv != NULL) {
+        char *dst = fake->spawn_line[fake->spawn_lines];
+        size_t used = 0;
+        dst[0] = '\0';
+        for (i = 0; argv[i] != NULL; i++) {
+            size_t len = strlen(argv[i]);
+            if (used != 0 && used + 1 < SIM_PATH_MAX) {
+                dst[used++] = ' ';
+            }
+            if (used + len >= SIM_PATH_MAX) {
+                break;
+            }
+            memcpy(dst + used, argv[i], len);
+            used += len;
+            dst[used] = '\0';
+        }
+        fake->spawn_lines++;
+    }
+    if (argv != NULL) {
+        for (i = 0; argv[i] != NULL; i++) {
+            if (strcmp(argv[i], "--reset") == 0) {
+                fake->reset_n++;
+            }
+        }
+    }
+    return fake_spawn(ctx, argv, pid, out_fd);
+}
+
+static int atreset_read_fd(void *ctx, int fd, char *buf, size_t n) {
+    fake_io *fake = ctx;
+    const char *msg = "successfully inhibited\n";
+    size_t len;
+    (void)fd;
+    if (fake->spawn_lines > 0 && strstr(fake->spawn_line[fake->spawn_lines - 1], "--reset") != NULL) {
+        msg = "successfully reset\n";
+    }
+    len = strlen(msg);
+    if (len > n) {
+        len = n;
+    }
+    memcpy(buf, msg, len);
+    return (int)len;
+}
+
 static int inhibit_spawn(void *ctx, char *const argv[], int *pid, int *out_fd) {
     fake_io *fake = ctx;
     int i;
@@ -1699,6 +1795,62 @@ static void test_session_inhibit_canonical(void **state) {
     assert_true(strcmp(usb1, "/sys/bus/usb/devices/usb1") != 0);
     drive_inhibit("usb1", 0, usb1);
     free(usb1);
+}
+
+static void test_session_at_reset(void **state) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    session *modem;
+    sim_request req;
+    session_event ev;
+    int resets;
+    int saw;
+    int i;
+    (void)state;
+    sim_alloc_reset();
+    memset(&fake, 0, sizeof fake);
+    sim_copy(fake.scan_usb, sizeof fake.scan_usb, "3-10");
+    arm_platform(&io, &fake);
+    io.list_dir = inhibit_list;
+    io.read_file = inhibit_read;
+    io.serial_open = atreset_open;
+    io.serial_write = atreset_write;
+    io.serial_read = atreset_read;
+    io.spawn = atreset_spawn;
+    io.read_fd = atreset_read_fd;
+    io.canon_path = inhibit_canon;
+    config_init(&cfg);
+    cfg.port[0] = '\0';
+    modem = session_new(&io, &cfg, NULL);
+    assert_non_null(modem);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_START;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    session_poll(modem, &ev);
+    saw = 0;
+    for (i = 0; i < fake.spawn_lines; i++) {
+        if (strstr(fake.spawn_line[i], "--reset") != NULL) {
+            saw = 1;
+        }
+    }
+    assert_int_equal(saw, 1);
+    assert_int_equal(fake.reset_n, 1);
+    assert_string_equal(fake.first_ok, "\r\nOK\r\n");
+    assert_true(fake.opens > fake.opens_at_ok);
+    assert_string_equal(fake.saved_port, "/dev/ttyUSB2");
+    resets = fake.reset_n;
+    fake.at_silent = 1;
+    fake.now = 100000;
+    session_poll(modem, &ev);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_START;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    session_poll(modem, &ev);
+    assert_int_equal(fake.reset_n, resets);
+    printf("at reset\n");
+    fflush(stdout);
+    session_free(modem);
 }
 
 static int fake_mkdirs(void *ctx, const char *path, int mode) {
@@ -2804,6 +2956,7 @@ int main(void) {
         cmocka_unit_test(session_radio),
         cmocka_unit_test(test_session_picture_chat),
         cmocka_unit_test(test_session_fizz),
+        cmocka_unit_test(test_session_at_reset),
     };
     int rc = cmocka_run_group_tests(tests, NULL, NULL);
     if (rc == 0) {

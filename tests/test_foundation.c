@@ -989,6 +989,40 @@ static void foundation_branch_cover(void **state) {
     assert_string_equal(audio_device_name(again.playback), "bluez_output.test");
     assert_string_equal(audio_device_name(""), "default");
     printf("desktop playback %s\n", audio_device_name(again.playback));
+    {
+        const char *sources[] = {
+            "bluez_output.AA:BB:CC:DD:EE:FF.monitor",
+            "alsa_output.hdmi.monitor",
+            "bluez_input.AA:BB:CC:DD:EE:FF",
+        };
+        const char *monitors[] = {"bluez_output.AA:BB:CC:DD:EE:FF.monitor", "alsa_output.hdmi.monitor"};
+        char chosen[128];
+        assert_int_equal(audio_capture_source("", "bluez_output.AA:BB:CC:DD:EE:FF.monitor", sources, 3, chosen,
+                                               sizeof chosen),
+                         0);
+        printf("capture source %s\n", chosen);
+        assert_int_equal(audio_capture_source("default", "bluez_output.AA:BB:CC:DD:EE:FF.monitor", sources, 3, chosen,
+                                               sizeof chosen),
+                         0);
+        assert_string_equal(chosen, "bluez_input.AA:BB:CC:DD:EE:FF");
+        assert_int_equal(audio_capture_source("bluez_output.AA:BB:CC:DD:EE:FF.monitor",
+                                               "bluez_output.AA:BB:CC:DD:EE:FF.monitor", sources, 3, chosen,
+                                               sizeof chosen),
+                         0);
+        assert_string_equal(chosen, "bluez_input.AA:BB:CC:DD:EE:FF");
+        assert_int_equal(audio_capture_source("alsa_input.usb-mic", "bluez_output.AA:BB:CC:DD:EE:FF.monitor", sources,
+                                               3, chosen, sizeof chosen),
+                         0);
+        assert_string_equal(chosen, "alsa_input.usb-mic");
+        assert_int_equal(audio_capture_source("alsa_output.hdmi.monitor", "alsa_input.usb-mic", sources, 3, chosen,
+                                               sizeof chosen),
+                         0);
+        assert_string_equal(chosen, "alsa_input.usb-mic");
+        assert_int_equal(audio_capture_source("", "alsa_input.usb-mic", sources, 3, chosen, sizeof chosen), 0);
+        assert_string_equal(chosen, "alsa_input.usb-mic");
+        assert_int_equal(audio_capture_source("", "alsa_output.hdmi.monitor", monitors, 2, chosen, sizeof chosen), -1);
+        assert_string_equal(chosen, "");
+    }
     }
     assert_int_equal(config_parse(&cfg, "baud=\n"), SIM_ERR);
     assert_int_equal(config_parse(&cfg, "baud=9600x\n"), SIM_ERR);

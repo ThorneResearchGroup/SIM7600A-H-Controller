@@ -2,6 +2,7 @@
 
 #include <alsa/asoundlib.h>
 #include <cmocka.h>
+#include <pulse/pulseaudio.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -48,6 +49,14 @@ snd_pcm_sframes_t __wrap_snd_pcm_readi(snd_pcm_t *pcm, void *buffer, snd_pcm_ufr
 int __wrap_snd_pcm_close(snd_pcm_t *pcm) {
     (void)pcm;
     return 0;
+}
+
+int __wrap_pa_context_connect(pa_context *c, const char *server, pa_context_flags_t flags, const pa_spawn_api *api) {
+    (void)c;
+    (void)server;
+    (void)flags;
+    (void)api;
+    return -1;
 }
 
 static void test_files_and_process(void **state) {

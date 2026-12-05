@@ -149,4 +149,14 @@ sim_status parse_reg(const char *line, int *stat);
 sim_status parse_cnum(const char *line, char *number, size_t n);
 sim_status parse_cgpaddr(const char *line, char *ip, size_t n);
 
+sim_status cfun_command(int online, char *out, size_t n);
+sim_status cfun_line(const char *line, int *value);
+sim_status cnmp_command(int mode, char *out, size_t n);
+sim_status cnmp_line(const char *line, int *mode);
+sim_status cops_command(const char *digits, char *out, size_t n);
+sim_status cpsi_line(const char *line, char *text, size_t n);
+sim_status ciccid_line(const char *line, char *digits, size_t n);
+sim_status cgsn_line(const char *line, char *imei, size_t n);
+sim_status cclk_line(const char *line, char *clock, size_t n);
+
 #endif

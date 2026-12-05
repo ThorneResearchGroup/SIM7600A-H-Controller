@@ -57,7 +57,10 @@ enum {
     CLI_CALLER_ID,
     CLI_CALL_WAITING,
     CLI_BARRING,
-    CLI_SEARCH
+    CLI_SEARCH,
+    CLI_AIRPLANE,
+    CLI_NETWORK,
+    CLI_OPERATOR
 };
 
 typedef struct {

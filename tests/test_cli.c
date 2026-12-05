@@ -258,6 +258,15 @@ static void test_cli_send(void **state) {
     CHECK(CLI_BARRING, REQ_BARRING, "1234", "", "", "", 1, 0, "barring", "in", "off", "1234");
     CHECK(CLI_BARRING, REQ_BARRING, "1234", "", "", "", 2, 1, "barring", "intl", "on", "1234");
     CHECK(CLI_BARRING, REQ_BARRING, "1234", "", "", "", 2, 0, "barring", "intl", "off", "1234");
+    CHECK(CLI_AIRPLANE, REQ_AIRPLANE, "", "", "", "", 1, 0, "airplane", "on");
+    CHECK(CLI_AIRPLANE, REQ_AIRPLANE, "", "", "", "", 0, 0, "airplane", "off");
+    CHECK(CLI_NETWORK, REQ_NETWORK, "", "", "", "", 2, 0, "network", "auto");
+    CHECK(CLI_NETWORK, REQ_NETWORK, "", "", "", "", 38, 0, "network", "lte");
+    CHECK(CLI_NETWORK, REQ_NETWORK, "", "", "", "", 14, 0, "network", "3g");
+    CHECK(CLI_NETWORK, REQ_NETWORK, "", "", "", "", 13, 0, "network", "2g");
+    CHECK(CLI_OPERATOR, REQ_OPERATOR, "", "", "", "", 0, 0, "operator", "auto");
+    CHECK(CLI_OPERATOR, REQ_OPERATOR, "302720", "", "", "", 0, 0, "operator", "302720");
+    CHECK(CLI_OPERATOR, REQ_OPERATOR, "30272", "", "", "", 0, 0, "operator", "30272");
 }
 
 #undef CHECK

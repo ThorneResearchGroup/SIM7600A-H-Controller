@@ -2,6 +2,7 @@
 
 #include "sim7600/platform.h"
 
+#include "sim7600/chime.h"
 #include "sim7600/config.h"
 #include "sim7600/session.h"
 #include "sim7600/str.h"
@@ -560,9 +561,9 @@ static void pcm_shutdown(posix_state *st) {
     close_simple(&st->pa_cap);
 }
 
-static int open_alsa_stream(snd_pcm_t **out, const char *name, snd_pcm_stream_t stream) {
+static int open_alsa_stream(snd_pcm_t **out, const char *name, snd_pcm_stream_t stream, int nonblock) {
     snd_pcm_t *pcm = NULL;
-    if (snd_pcm_open(&pcm, name, stream, 0) < 0) {
+    if (snd_pcm_open(&pcm, name, stream, nonblock ? SND_PCM_NONBLOCK : 0) < 0) {
         return -1;
     }
     if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, 8000, 1, 20000) < 0) {
@@ -585,7 +586,7 @@ static int open_pa_stream(pa_simple **out, const char *device, pa_stream_directi
 static int open_directed(snd_pcm_t **alsa, pa_simple **pa, const char *device, int capture, const char *stream) {
     const char *name = audio_device_name(device);
     if (sim_eq(name, "default")) {
-        return open_alsa_stream(alsa, "default", capture ? SND_PCM_STREAM_CAPTURE : SND_PCM_STREAM_PLAYBACK);
+        return open_alsa_stream(alsa, "default", capture ? SND_PCM_STREAM_CAPTURE : SND_PCM_STREAM_PLAYBACK, capture);
     }
     return open_pa_stream(pa, name, capture ? PA_STREAM_RECORD : PA_STREAM_PLAYBACK, stream);
 }
@@ -800,7 +801,13 @@ static int posix_pcm_write(void *ctx, const void *data, size_t n) {
     }
     frames = snd_pcm_writei(st->play, data, n / 2);
     if (frames < 0) {
-        return -1;
+        if (snd_pcm_recover(st->play, (int)frames, 1) < 0) {
+            return -1;
+        }
+        frames = snd_pcm_writei(st->play, data, n / 2);
+        if (frames < 0) {
+            return -1;
+        }
     }
     return (int)(frames * 2);
 }
@@ -822,7 +829,7 @@ static int posix_pcm_read(void *ctx, void *data, size_t n) {
     }
     frames = snd_pcm_readi(st->cap, data, n / 2);
     if (frames < 0) {
-        return -1;
+        return 0;
     }
     return (int)(frames * 2);
 }
@@ -1006,14 +1013,59 @@ static int posix_play_wav(void *ctx, const char *path, const char *device) {
     return 0;
 }
 
-static void sleep_ms(int ms) {
-    struct timespec ts;
-    if (ms <= 0) {
-        return;
+static int posix_wait_fd(void *ctx, int fd, int timeout_ms) {
+    struct pollfd pfd;
+    int rc;
+    (void)ctx;
+    if (fd < 0 || timeout_ms <= 0) {
+        return 0;
     }
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
-    nanosleep(&ts, NULL);
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    do {
+        rc = poll(&pfd, 1, timeout_ms);
+    } while (rc < 0 && errno == EINTR);
+    return rc < 0 ? -1 : rc;
+}
+
+static int posix_chime(void *ctx, const char *device) {
+    snd_pcm_t *alsa = NULL;
+    pa_simple *pa = NULL;
+    int16_t pcm[1280];
+    size_t n;
+    size_t off = 0;
+    int err = 0;
+    (void)ctx;
+    n = chime_pcm(pcm, 1280);
+    if (n == 0) {
+        return -1;
+    }
+    if (open_directed(&alsa, &pa, device, 0, "chime") != 0) {
+        return -1;
+    }
+    if (pa != NULL) {
+        if (pa_simple_write(pa, pcm, n * sizeof pcm[0], &err) < 0 || pa_simple_drain(pa, &err) < 0) {
+            pa_simple_free(pa);
+            return -1;
+        }
+        pa_simple_free(pa);
+        return 0;
+    }
+    if (alsa == NULL) {
+        return -1;
+    }
+    while (off < n) {
+        snd_pcm_sframes_t frames = snd_pcm_writei(alsa, pcm + off, n - off);
+        if (frames <= 0) {
+            snd_pcm_close(alsa);
+            return -1;
+        }
+        off += (size_t)frames;
+    }
+    snd_pcm_drain(alsa);
+    snd_pcm_close(alsa);
+    return 0;
 }
 
 static void *gnss_loop(void *arg) {
@@ -1070,7 +1122,6 @@ static void *pcm_loop(void *arg) {
         if (atomic_load(&st->pcm_stop) != 0) {
             break;
         }
-        sleep_ms(20);
     }
     return NULL;
 }
@@ -1173,6 +1224,8 @@ void platform_posix_init(platform *out, posix_state *state) {
     out->start_pcm = posix_start_pcm;
     out->stop_pcm = posix_stop_pcm;
     out->play_wav = posix_play_wav;
+    out->wait_fd = posix_wait_fd;
+    out->chime = posix_chime;
 }
 
 posix_state *posix_state_new(void) {

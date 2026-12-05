@@ -92,6 +92,9 @@ struct Ui {
     int volume_sent;
     int audio_sent;
     int audio_filling;
+    int ring_chimed;
+    int model_ready;
+    unsigned model_rev;
     int shown_call_state;
     int call_timing;
     gint64 call_mark;
@@ -2765,6 +2768,7 @@ static void on_audio(GtkCheckButton *button, gpointer user) {
     }
     g_mutex_lock(&ui->req_mu);
     ui->cfg->audio_pi = use_pi;
+    ui->cfg->audio_chosen = 1;
     g_mutex_unlock(&ui->req_mu);
     queue_audio(ui);
 }
@@ -2989,10 +2993,70 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
     gtk_window_present(GTK_WINDOW(ui->settings_window));
 }
 
+static int extra_is_phone(const char *extra) {
+    size_t i = 0;
+    size_t digits = 0;
+    if (extra == NULL || extra[0] == '\0') {
+        return 0;
+    }
+    if (extra[0] == '+') {
+        i = 1;
+    }
+    if (extra[i] == '\0') {
+        return 0;
+    }
+    for (; extra[i] != '\0'; i++) {
+        if (extra[i] < '0' || extra[i] > '9') {
+            return 0;
+        }
+        digits++;
+        if (digits > 20) {
+            return 0;
+        }
+    }
+    return digits >= 3;
+}
+
+static void play_chime(Ui *ui) {
+    char device[128];
+    if (ui == NULL || ui->io == NULL || ui->io->chime == NULL || ui->cfg == NULL) {
+        return;
+    }
+    g_mutex_lock(&ui->req_mu);
+    sim_copy(device, sizeof device, ui->cfg->playback);
+    g_mutex_unlock(&ui->req_mu);
+    ui->io->chime(ui->io->ctx, device);
+}
+
+static void note_chime(Ui *ui, const session_event *ev) {
+    if (ev->kind == EV_CALL && ev->n1 == 0) {
+        ui->ring_chimed = 0;
+        return;
+    }
+    if (ev->kind == EV_CALL && ev->n1 == 1) {
+        if (!ui->ring_chimed) {
+            play_chime(ui);
+            ui->ring_chimed = 1;
+        }
+        return;
+    }
+    if (ev->kind != EV_NOTIFY || !extra_is_phone(ev->extra)) {
+        return;
+    }
+    if (ev->id == 0 && ui->ring_chimed) {
+        return;
+    }
+    play_chime(ui);
+    if (ev->id == 0) {
+        ui->ring_chimed = 1;
+    }
+}
+
 static void handle_events(Ui *ui, const session_event *evs, int nev) {
     int i;
     for (i = 0; i < nev; i++) {
         const session_event *ev = &evs[i];
+        note_chime(ui, ev);
         if (ev->kind == EV_QUIT) {
             ui->quit_posted = 1;
         } else if (ev->kind == EV_PIN) {
@@ -3360,33 +3424,43 @@ static void restore_request(Ui *ui, const sim_request *req) {
 }
 
 static void publish_model(Ui *ui) {
-    store_contact *contacts = g_new(store_contact, UI_CONTACTS);
-    store_call *calls = g_new(store_call, UI_CALLS);
-    store_message *found = g_new(store_message, UI_SEARCH);
-    store_message *msgs = g_new(store_message, UI_MSG);
+    store_contact *contacts = NULL;
+    store_call *calls = NULL;
+    store_message *found = NULL;
+    store_message *msgs = NULL;
     UiOpen opens[UI_CHATS];
     session_info info;
-    int nc;
-    int ncalls;
-    int nsearch;
+    int nc = 0;
+    int ncalls = 0;
+    int nsearch = -1;
     int i;
     size_t sock_n = 0;
     const char *sock;
     char *sock_copy = NULL;
     size_t keep = 0;
+    unsigned rev;
+    int refresh;
     session_info_copy(ui->sess, &info);
-    nc = session_contacts(ui->sess, contacts, UI_CONTACTS);
-    if (nc < 0) {
-        nc = 0;
+    rev = session_rev(ui->sess);
+    refresh = !ui->model_ready || rev != ui->model_rev;
+    if (refresh) {
+        contacts = g_new(store_contact, UI_CONTACTS);
+        calls = g_new(store_call, UI_CALLS);
+        found = g_new(store_message, UI_SEARCH);
+        msgs = g_new(store_message, UI_MSG);
+        nc = session_contacts(ui->sess, contacts, UI_CONTACTS);
+        if (nc < 0) {
+            nc = 0;
+        }
+        ncalls = session_calls(ui->sess, calls, UI_CALLS);
+        if (ncalls < 0) {
+            ncalls = 0;
+        }
+        nsearch = session_search_results(ui->sess, found, UI_SEARCH);
+        g_mutex_lock(&ui->req_mu);
+        memcpy(opens, ui->opens, sizeof opens);
+        g_mutex_unlock(&ui->req_mu);
     }
-    ncalls = session_calls(ui->sess, calls, UI_CALLS);
-    if (ncalls < 0) {
-        ncalls = 0;
-    }
-    nsearch = session_search_results(ui->sess, found, UI_SEARCH);
-    g_mutex_lock(&ui->req_mu);
-    memcpy(opens, ui->opens, sizeof opens);
-    g_mutex_unlock(&ui->req_mu);
     sock = session_socket_log(ui->sess, &sock_n);
     if (sock_n > 48000) {
         sock += sock_n - 48000;
@@ -3400,18 +3474,22 @@ static void publish_model(Ui *ui) {
     }
     g_mutex_lock(&ui->model_mu);
     ui->info = info;
-    ui->ncontacts = nc;
-    if (nc > 0) {
-        memcpy(ui->contacts, contacts, (size_t)nc * sizeof *contacts);
-    }
-    ui->ncalls = ncalls;
-    if (ncalls > 0) {
-        memcpy(ui->calls, calls, (size_t)ncalls * sizeof *calls);
-    }
-    ui->search_on = nsearch >= 0;
-    ui->nsearch = nsearch > 0 ? nsearch : 0;
-    if (ui->nsearch > 0) {
-        memcpy(ui->search, found, (size_t)ui->nsearch * sizeof *found);
+    if (refresh) {
+        ui->ncontacts = nc;
+        if (nc > 0) {
+            memcpy(ui->contacts, contacts, (size_t)nc * sizeof *contacts);
+        }
+        ui->ncalls = ncalls;
+        if (ncalls > 0) {
+            memcpy(ui->calls, calls, (size_t)ncalls * sizeof *calls);
+        }
+        ui->search_on = nsearch >= 0;
+        ui->nsearch = nsearch > 0 ? nsearch : 0;
+        if (ui->nsearch > 0) {
+            memcpy(ui->search, found, (size_t)ui->nsearch * sizeof *found);
+        }
+        ui->model_rev = rev;
+        ui->model_ready = 1;
     }
     if (sock_copy != NULL && (ui->sock_text == NULL || ui->sock_len != keep || memcmp(ui->sock_text, sock_copy, keep) != 0)) {
         g_free(ui->sock_text);
@@ -3422,21 +3500,23 @@ static void publish_model(Ui *ui) {
     }
     g_mutex_unlock(&ui->model_mu);
     g_free(sock_copy);
-    for (i = 0; i < UI_CHATS; i++) {
-        int n = 0;
-        if (opens[i].open && opens[i].peer[0] != '\0') {
-            n = store_messages_tail(session_db(ui->sess), opens[i].peer, msgs, UI_MSG);
-            if (n < 0) {
-                n = 0;
+    if (refresh) {
+        for (i = 0; i < UI_CHATS; i++) {
+            int n = 0;
+            if (opens[i].open && opens[i].peer[0] != '\0') {
+                n = store_messages_tail(session_db(ui->sess), opens[i].peer, msgs, UI_MSG);
+                if (n < 0) {
+                    n = 0;
+                }
             }
+            g_mutex_lock(&ui->model_mu);
+            sim_copy(ui->chats[i].peer, sizeof ui->chats[i].peer, opens[i].peer);
+            ui->chats[i].nmsgs = n;
+            if (n > 0) {
+                memcpy(ui->chats[i].msgs, msgs, (size_t)n * sizeof *msgs);
+            }
+            g_mutex_unlock(&ui->model_mu);
         }
-        g_mutex_lock(&ui->model_mu);
-        sim_copy(ui->chats[i].peer, sizeof ui->chats[i].peer, opens[i].peer);
-        ui->chats[i].nmsgs = n;
-        if (n > 0) {
-            memcpy(ui->chats[i].msgs, msgs, (size_t)n * sizeof *msgs);
-        }
-        g_mutex_unlock(&ui->model_mu);
     }
     g_free(contacts);
     g_free(calls);
@@ -3479,7 +3559,15 @@ static gpointer worker_main(gpointer user) {
         if (quit) {
             break;
         }
-        g_usleep(20000);
+        g_mutex_lock(&ui->req_mu);
+        have_req = ui->req_n > 0;
+        g_mutex_unlock(&ui->req_mu);
+        if (!have_req) {
+            int waited = session_wait(ui->sess, 20);
+            if (waited == 0) {
+                g_usleep(20000);
+            }
+        }
     }
     return NULL;
 }

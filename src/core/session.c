@@ -3202,15 +3202,11 @@ static void send_outgoing_mms(session *s, const sim_request *req) {
         emit(s, EV_ERROR, "The picture is not a png, jpeg, or gif", NULL, 0, 0, 0);
         return;
     }
-    if (s->cfg.mmsc[0] == '\0') {
-        sim_free(img);
-        emit(s, EV_ERROR, "Set the MMSC address in Settings", NULL, 0, 0, 0);
-        return;
-    }
     path[0] = '\0';
     if (save_picture(s, img, img_n, kind, path, sizeof path) != 0) {
-        path[0] = '\0';
+        sim_free(img);
         emit(s, EV_ERROR, "Could not save the picture", NULL, 0, 0, 0);
+        return;
     }
     iso_now(s, when, sizeof when);
     if (when[0] == '\0') {
@@ -3225,6 +3221,11 @@ static void send_outgoing_mms(session *s, const sim_request *req) {
     sim_copy(s->mms_peer, sizeof s->mms_peer, number);
     s->mms_stored = 1;
     emit(s, EV_REFRESH, NULL, NULL, 0, 0, s->mms_id);
+    if (s->cfg.mmsc[0] == '\0') {
+        sim_free(img);
+        mms_mark_failed(s, "Set the MMSC address in Settings");
+        return;
+    }
     pdu = sim_alloc(MMS_POST_MAX);
     built = pdu == NULL ? SIM_ERR : mms_build_send(number, req->text, img, img_n, kind, pdu, MMS_POST_MAX, &pdu_n);
     sim_free(img);

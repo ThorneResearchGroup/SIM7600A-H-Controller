@@ -225,6 +225,8 @@ static void test_cli_send(void **state) {
     CHECK(CLI_SOCKET_ESCAPE, REQ_SOCKET_ESCAPE, "", "", "", "", 0, 0, "socket-escape");
     CHECK(CLI_AUDIO, REQ_AUDIO, "", "", "", "", 0, 0, "audio", "hat");
     CHECK(CLI_AUDIO, REQ_AUDIO, "", "", "", "", 1, 0, "audio", "pi");
+    CHECK(CLI_AUDIO, REQ_AUDIO, "bluez_output.test", "alsa_input.test", "", "", 1, 0, "audio", "pi", "bluez_output.test",
+          "alsa_input.test");
     CHECK(CLI_VOLUME, REQ_VOLUME, "", "", "", "", 0, 0, "volume", "0");
     CHECK(CLI_VOLUME, REQ_VOLUME, "", "", "", "", 5, 0, "volume", "5");
     CHECK(CLI_SEARCH, REQ_SEARCH, "hello there", "", "", "", 0, 0, "search", "hello", "there");

@@ -13,6 +13,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
 pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
 pkg_check_modules(ALSA REQUIRED IMPORTED_TARGET alsa)
+pkg_check_modules(PULSE REQUIRED IMPORTED_TARGET libpulse libpulse-simple)
 pkg_check_modules(CMOCKA REQUIRED IMPORTED_TARGET cmocka)
 
 add_library(sim7600_warnings INTERFACE)
@@ -55,7 +56,7 @@ target_link_libraries(sim7600_core PUBLIC sim7600_warnings PkgConfig::SQLITE3)
 sim7600_instrument(sim7600_core)
 
 add_library(sim7600_platform STATIC src/platform/posix.c)
-target_link_libraries(sim7600_platform PUBLIC sim7600_core PkgConfig::ALSA)
+target_link_libraries(sim7600_platform PUBLIC sim7600_core PkgConfig::ALSA PkgConfig::PULSE)
 sim7600_instrument(sim7600_platform)
 
 enable_testing()

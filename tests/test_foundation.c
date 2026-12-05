@@ -196,9 +196,10 @@ static int unused_wait(void *ctx, int pid, int timeout_ms, int *status) {
     return -1;
 }
 
-static int unused_pcm(void *ctx, const char *device) {
+static int unused_pcm(void *ctx, const char *playback, const char *capture) {
     (void)ctx;
-    (void)device;
+    (void)playback;
+    (void)capture;
     return -1;
 }
 
@@ -968,6 +969,24 @@ static void foundation_branch_cover(void **state) {
         "baud=9600"), SIM_OK);
     assert_int_equal(cfg.baud, 9600);
     assert_int_equal(cfg.volume, 3);
+    {
+        app_config again;
+        config_init(&again);
+    assert_int_equal(config_parse(&again, "playback=bluez_output.test\ncapture=alsa_input.test\n"), SIM_OK);
+    assert_string_equal(again.playback, "bluez_output.test");
+    assert_string_equal(again.capture, "alsa_input.test");
+    assert_int_equal(config_format(&again, text, sizeof text), SIM_OK);
+    {
+        app_config round;
+        config_init(&round);
+        assert_int_equal(config_parse(&round, text), SIM_OK);
+        assert_string_equal(round.playback, "bluez_output.test");
+        assert_string_equal(round.capture, "alsa_input.test");
+    }
+    assert_string_equal(audio_device_name(again.playback), "bluez_output.test");
+    assert_string_equal(audio_device_name(""), "default");
+    printf("desktop playback %s\n", audio_device_name(again.playback));
+    }
     assert_int_equal(config_parse(&cfg, "baud=\n"), SIM_ERR);
     assert_int_equal(config_parse(&cfg, "baud=9600x\n"), SIM_ERR);
     assert_int_equal(config_parse(&cfg, "baud=299\n"), SIM_ERR);

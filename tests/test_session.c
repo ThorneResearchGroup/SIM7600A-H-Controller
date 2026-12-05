@@ -564,9 +564,10 @@ static void fake_stop_pcm(void *ctx) {
     fake->pcm_stops++;
 }
 
-static int fake_pcm_open(void *ctx, const char *device) {
+static int fake_pcm_open(void *ctx, const char *playback, const char *capture) {
     (void)ctx;
-    (void)device;
+    (void)playback;
+    (void)capture;
     return 0;
 }
 

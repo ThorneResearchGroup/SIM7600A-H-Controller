@@ -28,16 +28,17 @@ struct platform {
     int (*signal_pid)(void *ctx, int pid, int sig);
     int (*wait_pid)(void *ctx, int pid, int timeout_ms, int *status);
     void (*close_fd)(void *ctx, int fd);
-    int (*pcm_open)(void *ctx, const char *device);
+    int (*pcm_open)(void *ctx, const char *playback, const char *capture);
     int (*pcm_write)(void *ctx, const void *data, size_t n);
     int (*pcm_read)(void *ctx, void *data, size_t n);
     void (*pcm_close)(void *ctx);
+    int (*audio_devices)(void *ctx, int capture, char ids[][128], char labels[][128], int max, int *count);
     int (*start_gnss)(void *ctx, struct session *sess, int fd);
     void (*stop_gnss)(void *ctx);
     int (*start_pcm)(void *ctx, struct session *sess, int fd);
     void (*stop_pcm)(void *ctx);
     int (*canon_path)(void *ctx, const char *path, char *out, size_t n);
-    int (*play_wav)(void *ctx, const char *path);
+    int (*play_wav)(void *ctx, const char *path, const char *device);
 };
 
 typedef struct posix_state posix_state;

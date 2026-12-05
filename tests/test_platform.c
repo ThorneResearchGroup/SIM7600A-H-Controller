@@ -121,7 +121,19 @@ static void test_files_and_process(void **state) {
     assert_int_equal(status, 0);
     io.close_fd(io.ctx, fd);
 
-    assert_int_equal(io.pcm_open(io.ctx, "default"), 0);
+    assert_int_equal(io.pcm_open(io.ctx, "default", "default"), 0);
+    {
+        char ids[4][128];
+        char labels[4][128];
+        int listed = -1;
+        assert_int_equal(io.audio_devices(io.ctx, 0, ids, labels, 4, &listed), 0);
+        assert_true(listed >= 1);
+        assert_int_equal(ids[0][0], '\0');
+        assert_string_equal(labels[0], "System default");
+        assert_int_equal(io.audio_devices(io.ctx, 1, ids, labels, 4, &listed), 0);
+        assert_true(listed >= 1);
+        assert_string_equal(labels[0], "System default");
+    }
     memset(frame, 1, sizeof frame);
     assert_int_equal(io.pcm_write(io.ctx, frame, sizeof frame), 320);
     assert_int_equal(io.pcm_read(io.ctx, frame, sizeof frame), 320);

@@ -24,6 +24,21 @@ void config_init(app_config *cfg) {
     cfg->chat_h = 480;
 }
 
+const char *audio_device_name(const char *configured) {
+    if (configured == NULL || configured[0] == '\0' || sim_eq(configured, "default")) {
+        return "default";
+    }
+    return configured;
+}
+
+static sim_status copy_fit_field(char *dst, size_t n, const char *value) {
+    if (value == NULL || strlen(value) >= n) {
+        return SIM_ERR;
+    }
+    sim_copy(dst, n, value);
+    return SIM_OK;
+}
+
 static sim_status parse_int(const char *text, long min_v, long max_v, int *out) {
     char *end = NULL;
     long value;
@@ -134,6 +149,12 @@ static sim_status set_key(app_config *cfg, const char *key, const char *value) {
             return SIM_OK;
         }
         return SIM_ERR;
+    }
+    if (sim_eq(key, "playback")) {
+        return copy_fit_field(cfg->playback, sizeof cfg->playback, value);
+    }
+    if (sim_eq(key, "capture")) {
+        return copy_fit_field(cfg->capture, sizeof cfg->capture, value);
     }
     if (sim_eq(key, "volume")) {
         return parse_int(value, 0, 5, &cfg->volume);
@@ -363,6 +384,8 @@ sim_status config_format(const app_config *cfg, char *out, size_t out_n) {
         add_line(out, out_n, &used, "gnss_port", cfg->gnss_port) != SIM_OK ||
         add_line(out, out_n, &used, "pcm_port", cfg->pcm_port) != SIM_OK ||
         add_line(out, out_n, &used, "audio", audio) != SIM_OK ||
+        add_line(out, out_n, &used, "playback", cfg->playback) != SIM_OK ||
+        add_line(out, out_n, &used, "capture", cfg->capture) != SIM_OK ||
         add_int(out, out_n, &used, "volume", cfg->volume) != SIM_OK ||
         add_line(out, out_n, &used, "apn", cfg->apn) != SIM_OK ||
         add_line(out, out_n, &used, "apn_user", cfg->apn_user) != SIM_OK ||

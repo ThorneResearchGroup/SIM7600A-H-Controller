@@ -2,11 +2,14 @@
 
 #include "sim7600/platform.h"
 
+#include "sim7600/config.h"
 #include "sim7600/session.h"
 #include "sim7600/str.h"
 #include "sim7600/types.h"
 
 #include <alsa/asoundlib.h>
+#include <pulse/pulseaudio.h>
+#include <pulse/simple.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -28,6 +31,8 @@
 struct posix_state {
     snd_pcm_t *play;
     snd_pcm_t *cap;
+    pa_simple *pa_play;
+    pa_simple *pa_cap;
     pthread_t gnss_thread;
     pthread_t pcm_thread;
     session *gnss_session;
@@ -39,6 +44,7 @@ struct posix_state {
     atomic_int gnss_stop;
     atomic_int pcm_stop;
     snd_pcm_t *wav_play;
+    pa_simple *wav_pa;
     pthread_t wav_thread;
     int wav_on;
     atomic_int wav_stop;
@@ -530,6 +536,14 @@ static void posix_close_fd(void *ctx, int fd) {
     }
 }
 
+static void close_simple(pa_simple **stream) {
+    if (stream == NULL || *stream == NULL) {
+        return;
+    }
+    pa_simple_free(*stream);
+    *stream = NULL;
+}
+
 static void pcm_shutdown(posix_state *st) {
     if (st == NULL) {
         return;
@@ -542,27 +556,229 @@ static void pcm_shutdown(posix_state *st) {
         snd_pcm_close(st->cap);
         st->cap = NULL;
     }
+    close_simple(&st->pa_play);
+    close_simple(&st->pa_cap);
 }
 
-static int posix_pcm_open(void *ctx, const char *device) {
+static int open_alsa_stream(snd_pcm_t **out, const char *name, snd_pcm_stream_t stream) {
+    snd_pcm_t *pcm = NULL;
+    if (snd_pcm_open(&pcm, name, stream, 0) < 0) {
+        return -1;
+    }
+    if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, 8000, 1, 20000) < 0) {
+        snd_pcm_close(pcm);
+        return -1;
+    }
+    *out = pcm;
+    return 0;
+}
+
+static int open_pa_stream(pa_simple **out, const char *device, pa_stream_direction_t dir, const char *stream) {
+    pa_sample_spec spec;
+    spec.format = PA_SAMPLE_S16LE;
+    spec.rate = 8000;
+    spec.channels = 1;
+    *out = pa_simple_new(NULL, "sim7600-messenger", dir, device, stream, &spec, NULL, NULL, NULL);
+    return *out != NULL ? 0 : -1;
+}
+
+static int open_directed(snd_pcm_t **alsa, pa_simple **pa, const char *device, int capture, const char *stream) {
+    const char *name = audio_device_name(device);
+    if (sim_eq(name, "default")) {
+        return open_alsa_stream(alsa, "default", capture ? SND_PCM_STREAM_CAPTURE : SND_PCM_STREAM_PLAYBACK);
+    }
+    return open_pa_stream(pa, name, capture ? PA_STREAM_RECORD : PA_STREAM_PLAYBACK, stream);
+}
+
+enum { AUDIO_ENUM_MS = 2000 };
+
+typedef struct {
+    int dead;
+    int ready;
+    int done;
+    char (*ids)[128];
+    char (*labels)[128];
+    int max;
+    int count;
+} audio_enum;
+
+static void audio_enum_add(audio_enum *list, const char *name, const char *description) {
+    if (list->count >= list->max || name == NULL || description == NULL) {
+        return;
+    }
+    if (strlen(name) >= 128 || strlen(description) >= 128) {
+        return;
+    }
+    sim_copy(list->ids[list->count], 128, name);
+    sim_copy(list->labels[list->count], 128, description);
+    list->count++;
+}
+
+static void sink_info_cb(pa_context *context, const pa_sink_info *info, int eol, void *userdata) {
+    audio_enum *list = userdata;
+    (void)context;
+    if (list == NULL || list->dead) {
+        return;
+    }
+    if (eol || info == NULL) {
+        list->done = 1;
+        return;
+    }
+    audio_enum_add(list, info->name, info->description);
+}
+
+static void source_info_cb(pa_context *context, const pa_source_info *info, int eol, void *userdata) {
+    audio_enum *list = userdata;
+    (void)context;
+    if (list == NULL || list->dead) {
+        return;
+    }
+    if (eol || info == NULL) {
+        list->done = 1;
+        return;
+    }
+    audio_enum_add(list, info->name, info->description);
+}
+
+static void context_state_cb(pa_context *context, void *userdata) {
+    audio_enum *list = userdata;
+    pa_context_state_t state;
+    if (list == NULL || list->dead || context == NULL) {
+        return;
+    }
+    state = pa_context_get_state(context);
+    if (state == PA_CONTEXT_READY) {
+        list->ready = 1;
+    } else if (state == PA_CONTEXT_FAILED || state == PA_CONTEXT_TERMINATED) {
+        list->ready = -1;
+    }
+}
+
+static int pulse_wait(pa_mainloop *ml, int64_t deadline, const int *flag) {
+    while (*flag == 0) {
+        int64_t now = posix_mono(NULL);
+        int remain_ms;
+        if (now <= 0 || now >= deadline) {
+            return -1;
+        }
+        remain_ms = (int)(deadline - now);
+        if (remain_ms > AUDIO_ENUM_MS) {
+            remain_ms = AUDIO_ENUM_MS;
+        }
+        if (pa_mainloop_prepare(ml, remain_ms * 1000) < 0) {
+            return -1;
+        }
+        if (pa_mainloop_poll(ml) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (pa_mainloop_dispatch(ml) < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void pulse_enum_close(pa_mainloop *ml, pa_context *context, pa_operation *op, audio_enum *list) {
+    if (list != NULL) {
+        list->dead = 1;
+    }
+    if (op != NULL) {
+        pa_operation_cancel(op);
+        pa_operation_unref(op);
+    }
+    if (context != NULL) {
+        pa_context_set_state_callback(context, NULL, NULL);
+        pa_context_disconnect(context);
+        pa_context_unref(context);
+    }
+    if (ml != NULL) {
+        pa_mainloop_free(ml);
+    }
+}
+
+static int posix_audio_devices(void *ctx, int capture, char ids[][128], char labels[][128], int max, int *count) {
+    pa_mainloop *ml;
+    pa_context *context;
+    pa_operation *op = NULL;
+    audio_enum list;
+    int64_t deadline;
+    (void)ctx;
+    if (count == NULL) {
+        return -1;
+    }
+    *count = 0;
+    if (ids == NULL || labels == NULL || max < 1) {
+        return 0;
+    }
+    ids[0][0] = '\0';
+    sim_copy(labels[0], 128, "System default");
+    *count = 1;
+    if (max == 1) {
+        return 0;
+    }
+    memset(&list, 0, sizeof list);
+    list.ids = ids;
+    list.labels = labels;
+    list.max = max;
+    list.count = 1;
+    ml = pa_mainloop_new();
+    if (ml == NULL) {
+        return 0;
+    }
+    context = pa_context_new(pa_mainloop_get_api(ml), "sim7600-messenger");
+    if (context == NULL) {
+        pa_mainloop_free(ml);
+        return 0;
+    }
+    pa_context_set_state_callback(context, context_state_cb, &list);
+    if (pa_context_connect(context, NULL, PA_CONTEXT_NOFLAGS, NULL) < 0) {
+        pulse_enum_close(ml, context, NULL, &list);
+        return 0;
+    }
+    deadline = posix_mono(NULL);
+    if (deadline <= 0) {
+        pulse_enum_close(ml, context, NULL, &list);
+        return 0;
+    }
+    deadline += AUDIO_ENUM_MS;
+    if (pulse_wait(ml, deadline, &list.ready) != 0 || list.ready != 1) {
+        pulse_enum_close(ml, context, NULL, &list);
+        return 0;
+    }
+    list.done = 0;
+    if (capture) {
+        op = pa_context_get_source_info_list(context, source_info_cb, &list);
+    } else {
+        op = pa_context_get_sink_info_list(context, sink_info_cb, &list);
+    }
+    if (op != NULL && pulse_wait(ml, deadline, &list.done) != 0) {
+        list.done = 1;
+    }
+    *count = list.count;
+    pulse_enum_close(ml, context, op, &list);
+    return 0;
+}
+
+static int posix_pcm_open(void *ctx, const char *playback, const char *capture) {
     posix_state *st = ctx;
-    const char *name = (device != NULL && device[0] != '\0') ? device : "default";
     if (st == NULL) {
         return -1;
     }
     pcm_shutdown(st);
-    if (snd_pcm_open(&st->play, name, SND_PCM_STREAM_PLAYBACK, 0) < 0) {
-        st->play = NULL;
-        return -1;
-    }
-    if (snd_pcm_open(&st->cap, name, SND_PCM_STREAM_CAPTURE, 0) < 0) {
+    if (open_directed(&st->play, &st->pa_play, playback, 0, "call") != 0) {
         pcm_shutdown(st);
         return -1;
     }
-    if (snd_pcm_set_params(st->play, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, 8000, 1, 20000) < 0 ||
-        snd_pcm_set_params(st->cap, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, 8000, 1, 20000) < 0) {
-        pcm_shutdown(st);
-        return -1;
+    if (open_directed(&st->cap, &st->pa_cap, capture, 1, "call") != 0) {
+        if (st->cap != NULL) {
+            snd_pcm_close(st->cap);
+            st->cap = NULL;
+        }
+        close_simple(&st->pa_cap);
+        return 0;
     }
     return 0;
 }
@@ -570,7 +786,16 @@ static int posix_pcm_open(void *ctx, const char *device) {
 static int posix_pcm_write(void *ctx, const void *data, size_t n) {
     posix_state *st = ctx;
     snd_pcm_sframes_t frames;
-    if (st == NULL || st->play == NULL || data == NULL || n < 2) {
+    if (st == NULL || data == NULL || n < 2) {
+        return -1;
+    }
+    if (st->pa_play != NULL) {
+        if (pa_simple_write(st->pa_play, data, n, NULL) < 0) {
+            return -1;
+        }
+        return (int)n;
+    }
+    if (st->play == NULL) {
         return -1;
     }
     frames = snd_pcm_writei(st->play, data, n / 2);
@@ -583,7 +808,16 @@ static int posix_pcm_write(void *ctx, const void *data, size_t n) {
 static int posix_pcm_read(void *ctx, void *data, size_t n) {
     posix_state *st = ctx;
     snd_pcm_sframes_t frames;
-    if (st == NULL || st->cap == NULL || data == NULL || n < 2) {
+    if (st == NULL || data == NULL || n < 2) {
+        return -1;
+    }
+    if (st->pa_cap != NULL) {
+        if (pa_simple_read(st->pa_cap, data, n, NULL) < 0) {
+            return -1;
+        }
+        return (int)n;
+    }
+    if (st->cap == NULL) {
         return -1;
     }
     frames = snd_pcm_readi(st->cap, data, n / 2);
@@ -698,6 +932,7 @@ static void stop_wav_play(posix_state *st) {
         snd_pcm_close(st->wav_play);
         st->wav_play = NULL;
     }
+    close_simple(&st->wav_pa);
     free(st->wav_pcm);
     st->wav_pcm = NULL;
     st->wav_len = 0;
@@ -714,8 +949,15 @@ static void *wav_play_loop(void *arg) {
             bytes = 640;
         }
         bytes &= ~(size_t)1;
-        if (bytes < 2 || st->wav_play == NULL) {
+        if (bytes < 2 || (st->wav_play == NULL && st->wav_pa == NULL)) {
             break;
+        }
+        if (st->wav_pa != NULL) {
+            if (pa_simple_write(st->wav_pa, st->wav_pcm + off, bytes, NULL) < 0) {
+                break;
+            }
+            off += bytes;
+            continue;
         }
         frames = snd_pcm_writei(st->wav_play, st->wav_pcm + off, bytes / 2);
         if (frames < 0) {
@@ -732,7 +974,7 @@ static void *wav_play_loop(void *arg) {
     return NULL;
 }
 
-static int posix_play_wav(void *ctx, const char *path) {
+static int posix_play_wav(void *ctx, const char *path, const char *device) {
     posix_state *st = ctx;
     uint8_t *pcm = NULL;
     size_t n = 0;
@@ -740,14 +982,9 @@ static int posix_play_wav(void *ctx, const char *path) {
         return -1;
     }
     stop_wav_play(st);
-    if (snd_pcm_open(&st->wav_play, "default", SND_PCM_STREAM_PLAYBACK, 0) < 0) {
+    if (open_directed(&st->wav_play, &st->wav_pa, device, 0, "voicemail") != 0) {
         st->wav_play = NULL;
-        free(pcm);
-        return -1;
-    }
-    if (snd_pcm_set_params(st->wav_play, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, 8000, 1, 20000) < 0) {
-        snd_pcm_close(st->wav_play);
-        st->wav_play = NULL;
+        close_simple(&st->wav_pa);
         free(pcm);
         return -1;
     }
@@ -755,8 +992,11 @@ static int posix_play_wav(void *ctx, const char *path) {
     st->wav_len = n;
     atomic_store(&st->wav_stop, 0);
     if (pthread_create(&st->wav_thread, NULL, wav_play_loop, st) != 0) {
-        snd_pcm_close(st->wav_play);
-        st->wav_play = NULL;
+        if (st->wav_play != NULL) {
+            snd_pcm_close(st->wav_play);
+            st->wav_play = NULL;
+        }
+        close_simple(&st->wav_pa);
         free(st->wav_pcm);
         st->wav_pcm = NULL;
         st->wav_len = 0;
@@ -927,6 +1167,7 @@ void platform_posix_init(platform *out, posix_state *state) {
     out->pcm_write = posix_pcm_write;
     out->pcm_read = posix_pcm_read;
     out->pcm_close = posix_pcm_close;
+    out->audio_devices = posix_audio_devices;
     out->start_gnss = posix_start_gnss;
     out->stop_gnss = posix_stop_gnss;
     out->start_pcm = posix_start_pcm;

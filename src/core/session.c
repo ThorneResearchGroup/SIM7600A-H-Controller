@@ -834,7 +834,8 @@ static void open_pcm(session *s) {
         return;
     }
     s->pcm_fd = fd;
-    if (s->io.pcm_open != NULL && s->io.pcm_open(s->io.ctx, "default") == 0) {
+    if (s->io.pcm_open != NULL &&
+        s->io.pcm_open(s->io.ctx, audio_device_name(s->cfg.playback), audio_device_name(s->cfg.capture)) == 0) {
         s->pcm_on = 1;
     }
 }
@@ -2708,6 +2709,20 @@ static void start_one(session *s, const sim_request *req) {
     if (req->kind == REQ_AUDIO) {
         char note[160];
         s->cfg.audio_pi = req->n1 ? 1 : 0;
+        if (req->text[0] != '\0') {
+            if (sim_eq(req->text, "-")) {
+                s->cfg.playback[0] = '\0';
+            } else {
+                sim_copy(s->cfg.playback, sizeof s->cfg.playback, req->text);
+            }
+        }
+        if (req->extra[0] != '\0') {
+            if (sim_eq(req->extra, "-")) {
+                s->cfg.capture[0] = '\0';
+            } else {
+                sim_copy(s->cfg.capture, sizeof s->cfg.capture, req->extra);
+            }
+        }
         sync_pcm_thread(s);
         note[0] = '\0';
         if (audio_plan(s->cfg.audio_pi, s->pcm_path[0] != '\0', s->cfg.volume, &list, note, sizeof note) != SIM_OK) {

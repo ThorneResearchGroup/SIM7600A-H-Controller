@@ -10,6 +10,8 @@ typedef struct {
     char gnss_port[64];
     char pcm_port[64];
     int audio_pi;
+    char playback[128];
+    char capture[128];
     int volume;
     char apn[64];
     char apn_user[64];
@@ -48,5 +50,6 @@ sim_status config_parse(app_config *cfg, const char *text);
 sim_status config_format(const app_config *cfg, char *out, size_t out_n);
 sim_status config_load(app_config *cfg, const platform *io, const char *path);
 sim_status config_save(const app_config *cfg, const platform *io);
+const char *audio_device_name(const char *configured);
 
 #endif

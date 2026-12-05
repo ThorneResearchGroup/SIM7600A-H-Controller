@@ -438,7 +438,24 @@ static int parse_rest(int id, int argc, char **argv, int at, cli_opts *out) {
             fail(out, "invalid audio");
             return -1;
         }
-        return no_more(argc, at + 1, out);
+        if (at + 1 >= argc) {
+            return 0;
+        }
+        if (need_tok(argc, argv, at + 1, out, "missing playback", &tok) != 0) {
+            return -1;
+        }
+        if (strlen(tok) >= 128 || copy_fit(out->text, sizeof out->text, tok, out) != 0) {
+            fail(out, "argument is too long");
+            return -1;
+        }
+        if (need_tok(argc, argv, at + 2, out, "missing capture", &tok) != 0) {
+            return -1;
+        }
+        if (strlen(tok) >= 128 || copy_fit(out->extra, sizeof out->extra, tok, out) != 0) {
+            fail(out, "argument is too long");
+            return -1;
+        }
+        return no_more(argc, at + 3, out);
     case CLI_VOLUME:
         return one_span(argc, argv, at, out, "missing volume", "invalid volume", 0, 5, &out->n1);
     case CLI_SEARCH:
@@ -722,6 +739,8 @@ sim_status cli_request(const cli_opts *opt, sim_request *req) {
     case CLI_AUDIO:
         req->kind = REQ_AUDIO;
         req->n1 = opt->n1;
+        fill_text(req, opt);
+        fill_extra(req, opt);
         return SIM_OK;
     case CLI_VOLUME:
         req->kind = REQ_VOLUME;

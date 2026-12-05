@@ -91,6 +91,7 @@ struct Ui {
     int puk_left_ui;
     int volume_sent;
     int audio_sent;
+    int audio_filling;
     int shown_call_state;
     int call_timing;
     gint64 call_mark;
@@ -220,6 +221,8 @@ struct Ui {
     GtkWidget *set_pcm;
     GtkWidget *set_audio_hat;
     GtkWidget *set_audio_pi;
+    GtkWidget *set_playback;
+    GtkWidget *set_capture;
     GtkWidget *set_volume;
     GtkWidget *set_apn;
     GtkWidget *set_apn_user;
@@ -1213,7 +1216,7 @@ static void on_play_voicemail(GtkButton *button, gpointer user) {
     if (ui == NULL || ui->io == NULL || ui->io->play_wav == NULL || path == NULL || path[0] == '\0') {
         return;
     }
-    if (ui->io->play_wav(ui->io->ctx, path) != 0) {
+    if (ui->io->play_wav(ui->io->ctx, path, ui->cfg->playback) != 0) {
         show_notice(ui, "Could not play voicemail");
     }
 }
@@ -2598,25 +2601,172 @@ static void on_volume(GtkRange *range, gpointer user) {
     push_req(ui, &req);
 }
 
+#define AUDIO_CHOICES 48
+
+typedef struct {
+    int n;
+    char id[AUDIO_CHOICES + 1][128];
+} AudioIds;
+
+static const char *audio_choice_id(GtkWidget *drop, guint index) {
+    AudioIds *ids;
+    if (drop == NULL) {
+        return "";
+    }
+    ids = g_object_get_data(G_OBJECT(drop), "audio-ids");
+    if (ids == NULL || index >= (guint)ids->n) {
+        return "";
+    }
+    return ids->id[index];
+}
+
+static void copy_choice(char *dst, size_t n, GtkWidget *drop) {
+    guint sel;
+    if (drop == NULL || dst == NULL || n == 0) {
+        return;
+    }
+    sel = gtk_drop_down_get_selected(GTK_DROP_DOWN(drop));
+    if (sel == GTK_INVALID_LIST_POSITION) {
+        return;
+    }
+    sim_copy(dst, n, audio_choice_id(drop, sel));
+}
+
+static void queue_audio(Ui *ui) {
+    sim_request req;
+    char play[128];
+    char cap[128];
+    int use_pi;
+    g_mutex_lock(&ui->req_mu);
+    use_pi = ui->cfg->audio_pi;
+    sim_copy(play, sizeof play, ui->cfg->playback);
+    sim_copy(cap, sizeof cap, ui->cfg->capture);
+    ui->audio_sent = use_pi;
+    ui->cfg_dirty = 1;
+    g_mutex_unlock(&ui->req_mu);
+    req = req_kind(REQ_AUDIO);
+    req.n1 = use_pi;
+    sim_copy(req.text, sizeof req.text, play[0] == '\0' ? "-" : play);
+    sim_copy(req.extra, sizeof req.extra, cap[0] == '\0' ? "-" : cap);
+    push_req(ui, &req);
+}
+
+static void fill_device_drop(Ui *ui, GtkWidget *drop, int capture, const char *saved) {
+    char ids[AUDIO_CHOICES + 1][128];
+    char labels[AUDIO_CHOICES + 1][128];
+    int count = 0;
+    int i;
+    int select = 0;
+    int found = 0;
+    AudioIds *choices;
+    GtkStringList *model;
+    if (ui->io != NULL && ui->io->audio_devices != NULL) {
+        if (ui->io->audio_devices(ui->io->ctx, capture, ids, labels, AUDIO_CHOICES, &count) != 0) {
+            count = 0;
+        }
+    }
+    if (count < 1) {
+        ids[0][0] = '\0';
+        sim_copy(labels[0], sizeof labels[0], "System default");
+        count = 1;
+    }
+    if (count > AUDIO_CHOICES + 1) {
+        count = AUDIO_CHOICES + 1;
+    }
+    if (saved != NULL && saved[0] != '\0') {
+        for (i = 0; i < count; i++) {
+            if (sim_eq(ids[i], saved)) {
+                found = 1;
+                select = i;
+                break;
+            }
+        }
+        if (!found && count < AUDIO_CHOICES + 1) {
+            sim_copy(ids[count], sizeof ids[count], saved);
+            sim_copy(labels[count], sizeof labels[count], saved);
+            select = count;
+            count++;
+        }
+    } else {
+        for (i = 0; i < count; i++) {
+            if (ids[i][0] == '\0') {
+                select = i;
+                break;
+            }
+        }
+    }
+    choices = g_new0(AudioIds, 1);
+    choices->n = count;
+    model = gtk_string_list_new(NULL);
+    for (i = 0; i < count; i++) {
+        sim_copy(choices->id[i], sizeof choices->id[i], ids[i]);
+        gtk_string_list_append(model, labels[i]);
+    }
+    g_object_set_data_full(G_OBJECT(drop), "audio-ids", choices, g_free);
+    gtk_drop_down_set_model(GTK_DROP_DOWN(drop), G_LIST_MODEL(model));
+    g_object_unref(model);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(drop), (guint)select);
+}
+
+static void refresh_audio_choices(Ui *ui) {
+    char play[128];
+    char cap[128];
+    int use_pi;
+    if (ui->set_playback == NULL || ui->set_capture == NULL) {
+        return;
+    }
+    g_mutex_lock(&ui->req_mu);
+    use_pi = ui->cfg->audio_pi;
+    sim_copy(play, sizeof play, ui->cfg->playback);
+    sim_copy(cap, sizeof cap, ui->cfg->capture);
+    g_mutex_unlock(&ui->req_mu);
+    ui->audio_filling = 1;
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(use_pi ? ui->set_audio_pi : ui->set_audio_hat), TRUE);
+    fill_device_drop(ui, ui->set_playback, 0, play);
+    fill_device_drop(ui, ui->set_capture, 1, cap);
+    ui->audio_sent = use_pi;
+    ui->audio_filling = 0;
+}
+
+static void on_audio_device(GtkDropDown *drop, GParamSpec *pspec, gpointer user) {
+    Ui *ui = user;
+    guint sel;
+    const char *id;
+    int capture;
+    (void)pspec;
+    if (ui->audio_filling) {
+        return;
+    }
+    sel = gtk_drop_down_get_selected(drop);
+    if (sel == GTK_INVALID_LIST_POSITION) {
+        return;
+    }
+    id = audio_choice_id(GTK_WIDGET(drop), sel);
+    capture = GTK_WIDGET(drop) == ui->set_capture;
+    g_mutex_lock(&ui->req_mu);
+    if (capture) {
+        sim_copy(ui->cfg->capture, sizeof ui->cfg->capture, id);
+    } else {
+        sim_copy(ui->cfg->playback, sizeof ui->cfg->playback, id);
+    }
+    g_mutex_unlock(&ui->req_mu);
+    queue_audio(ui);
+}
+
 static void on_audio(GtkCheckButton *button, gpointer user) {
     Ui *ui = user;
-    sim_request req;
     int use_pi;
-    if (!gtk_check_button_get_active(button)) {
+    if (ui->audio_filling || !gtk_check_button_get_active(button)) {
         return;
     }
     use_pi = button == GTK_CHECK_BUTTON(ui->set_audio_pi) ? 1 : 0;
     if (use_pi == ui->audio_sent) {
         return;
     }
-    ui->audio_sent = use_pi;
     g_mutex_lock(&ui->req_mu);
     ui->cfg->audio_pi = use_pi;
-    ui->cfg_dirty = 1;
     g_mutex_unlock(&ui->req_mu);
-    req = req_kind(REQ_AUDIO);
-    req.n1 = use_pi;
-    push_req(ui, &req);
+    queue_audio(ui);
 }
 
 static void copy_entry(char *dst, size_t n, GtkWidget *entry) {
@@ -2674,6 +2824,8 @@ static void on_apply_settings(GtkButton *button, gpointer user) {
     copy_entry(ui->cfg->tls_key, sizeof ui->cfg->tls_key, ui->set_key);
     ui->cfg->volume = (int)gtk_range_get_value(GTK_RANGE(ui->set_volume));
     ui->cfg->audio_pi = gtk_check_button_get_active(GTK_CHECK_BUTTON(ui->set_audio_pi)) ? 1 : 0;
+    copy_choice(ui->cfg->playback, sizeof ui->cfg->playback, ui->set_playback);
+    copy_choice(ui->cfg->capture, sizeof ui->cfg->capture, ui->set_capture);
     ui->cfg_dirty = 1;
     g_mutex_unlock(&ui->req_mu);
     show_notice(ui, "Settings saved for this session. Port changes apply on the next connection.");
@@ -2722,7 +2874,9 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
         ui->set_gnss = gtk_entry_new();
         ui->set_pcm = gtk_entry_new();
         ui->set_audio_hat = gtk_check_button_new_with_label("Headset jack");
-        ui->set_audio_pi = gtk_check_button_new_with_label("Pi USB audio");
+        ui->set_audio_pi = gtk_check_button_new_with_label("This computer");
+        ui->set_playback = gtk_drop_down_new(NULL, NULL);
+        ui->set_capture = gtk_drop_down_new(NULL, NULL);
         ui->set_volume = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, 5, 1);
         ui->set_apn = gtk_entry_new();
         ui->set_apn_user = gtk_entry_new();
@@ -2778,6 +2932,8 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
         g_signal_connect(ui->set_volume, "value-changed", G_CALLBACK(on_volume), ui);
         g_signal_connect(ui->set_audio_hat, "toggled", G_CALLBACK(on_audio), ui);
         g_signal_connect(ui->set_audio_pi, "toggled", G_CALLBACK(on_audio), ui);
+        g_signal_connect(ui->set_playback, "notify::selected", G_CALLBACK(on_audio_device), ui);
+        g_signal_connect(ui->set_capture, "notify::selected", G_CALLBACK(on_audio_device), ui);
         g_signal_connect(apply, "clicked", G_CALLBACK(on_apply_settings), ui);
         {
             GtkWidget *modem_body;
@@ -2795,6 +2951,8 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
             gtk_box_append(GTK_BOX(modem_body), labeled("PCM port", ui->set_pcm));
             gtk_box_append(GTK_BOX(audio_body), ui->set_audio_hat);
             gtk_box_append(GTK_BOX(audio_body), ui->set_audio_pi);
+            gtk_box_append(GTK_BOX(audio_body), labeled("Playback", ui->set_playback));
+            gtk_box_append(GTK_BOX(audio_body), labeled("Microphone", ui->set_capture));
             gtk_box_append(GTK_BOX(audio_body), labeled("Volume", ui->set_volume));
             gtk_box_append(GTK_BOX(data_body), labeled("APN", ui->set_apn));
             gtk_box_append(GTK_BOX(data_body), labeled("APN user", ui->set_apn_user));
@@ -2823,9 +2981,11 @@ static void show_settings(GSimpleAction *action, GVariant *param, gpointer user)
             gtk_box_append(GTK_BOX(box), accounts);
         }
         gtk_box_append(GTK_BOX(box), apply);
+        refresh_audio_choices(ui);
         remember_tool(ui, &ui->settings_window, "Settings", scrolled(box), 520, 640);
         return;
     }
+    refresh_audio_choices(ui);
     gtk_window_present(GTK_WINDOW(ui->settings_window));
 }
 

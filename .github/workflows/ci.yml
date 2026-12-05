@@ -13,7 +13,7 @@ jobs:
       - name: Install build packages
         run: |
           apt-get update
-          apt-get install -y build-essential cmake pkg-config gcc libgtk-4-dev libsqlite3-dev libcmocka-dev libasound2-dev
+          apt-get install -y build-essential cmake pkg-config gcc libgtk-4-dev libsqlite3-dev libcmocka-dev libasound2-dev libpulse-dev
       - name: Sanitizers
         run: |
           cmake -S . -B build-san -DSIM7600_SANITIZERS=ON -DSIM7600_COVERAGE=OFF
@@ -33,7 +33,7 @@ jobs:
       - name: Install build packages
         run: |
           apt-get update
-          apt-get install -y build-essential cmake pkg-config clang libgtk-4-dev libsqlite3-dev libcmocka-dev libasound2-dev
+          apt-get install -y build-essential cmake pkg-config clang libgtk-4-dev libsqlite3-dev libcmocka-dev libasound2-dev libpulse-dev
       - name: Sanitizers
         run: |
           CC=clang cmake -S . -B build-clang -DSIM7600_SANITIZERS=ON -DSIM7600_COVERAGE=OFF

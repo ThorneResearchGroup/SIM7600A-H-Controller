@@ -14,7 +14,7 @@ Search filters the contact list as you type. Enter in the search box searches me
 
 Tools open in their own windows: calls, the SIM phonebook, mobile data, GNSS, USSD, modem TCP/UDP sockets, HTTP, FTP, and email. SMS uses PDU mode (GSM 7-bit, or UCS-2 when the text needs it), including multipart messages and delivery reports.
 
-Audio can stay on the HAT 3.5 mm headset jack or move to the Pi as USB PCM through the default ALSA device. Choose that in Settings.
+The HAT jack and this computer are the two audio routes. This computer uses the Settings playback and microphone devices, including a Bluetooth headset.
 
 ## Build
 
@@ -23,7 +23,7 @@ Debian, Ubuntu, or Raspberry Pi OS Bookworm. The code stays on the GTK 4.8 API.
 Packages:
 
 - `build-essential`, `cmake`, `pkg-config`, `gcc`
-- `libgtk-4-dev`, `libsqlite3-dev`, `libasound2-dev`, `libcmocka-dev`
+- `libgtk-4-dev`, `libsqlite3-dev`, `libasound2-dev`, `libpulse-dev`, `libcmocka-dev`
 - `network-manager` (used when a data session should become the Pi's default route)
 
 ```bash
@@ -84,7 +84,7 @@ Use `gcc-14` on machines whose default `cc` cannot link the address sanitizer. C
 Confirm these on a real HAT before relying on the app:
 
 - GSM and UCS-2 SMS, a multipart message, and a delivery report
-- Answer, decline, headset-jack audio, and Pi PCM audio
+- Answer, decline, the HAT jack, and this computer's playback and microphone devices
 - Unplug and reconnect
 - LTE data with Wi-Fi left preferred, then an internal-stack HTTPS GET
 - FTP directory listing and one mail message

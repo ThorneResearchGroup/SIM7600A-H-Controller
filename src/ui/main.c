@@ -67,7 +67,7 @@ static void print_help(const char *argv0) {
     printf("  socket-send <link> <text...>\n");
     printf("  socket-close <link>\n");
     printf("  socket-escape\n");
-    printf("  audio <hat|pi>\n");
+    printf("  audio <hat|pi> [playback capture]\n");
     printf("  volume <0-5>\n");
     printf("  search <text...>\n");
 }

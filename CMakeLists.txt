@@ -82,7 +82,18 @@ target_include_directories(sim7600_core PUBLIC include)
 target_link_libraries(sim7600_core PUBLIC sim7600_warnings PkgConfig::SQLITE3 m)
 sim7600_instrument(sim7600_core)
 
-add_library(sim7600_platform STATIC src/platform/posix.c)
+add_library(sim7600_platform STATIC
+    src/platform/posix_clock.c
+    src/platform/posix_serial.c
+    src/platform/posix_files.c
+    src/platform/posix_spawn.c
+    src/platform/posix_audio_devices.c
+    src/platform/posix_capture.c
+    src/platform/posix_headset.c
+    src/platform/posix_pcm.c
+    src/platform/posix_wav.c
+    src/platform/posix_gnss.c
+    src/platform/posix_init.c)
 target_link_libraries(sim7600_platform PUBLIC sim7600_core PkgConfig::ALSA PkgConfig::PULSE)
 sim7600_instrument(sim7600_platform)
 

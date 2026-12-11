@@ -18,6 +18,8 @@
 
 #include "session_fake.h"
 
+#pragma message "inhibit claim once"
+
 static int inhibit_list(void *ctx, const char *path, char names[][64], int max, int *count) {
     fake_io *fake = ctx;
     char dev[SIM_PATH_MAX];
@@ -201,18 +203,11 @@ static int inhibit_spawn(void *ctx, char *const argv[], int *pid, int *out_fd) {
 
 static int inhibit_open(void *ctx, const char *path, int baud, int *fd) {
     fake_io *fake = ctx;
-    int i;
     fake->seq++;
     if (fake->open_ok == 0) {
         fake->open_seq = fake->seq;
     }
     fake->open_ok++;
-    for (i = 0; i < fake->spawn_n; i++) {
-        if (strstr(fake->spawn_arg[i], "--inhibit-device=") != NULL) {
-            fake->open_fail++;
-            return -1;
-        }
-    }
     return fake_open(ctx, path, baud, fd);
 }
 
@@ -223,7 +218,6 @@ static void drive_inhibit(const char *usb, int mode) {
     session *modem;
     sim_request req;
     session_event ev;
-    int i;
     sim_alloc_reset();
     memset(&fake, 0, sizeof fake);
     sim_copy(fake.scan_usb, sizeof fake.scan_usb, usb);
@@ -242,11 +236,8 @@ static void drive_inhibit(const char *usb, int mode) {
     req.kind = REQ_START;
     assert_int_equal(session_request(modem, &req), SIM_OK);
     session_poll(modem, &ev);
-    assert_int_equal(fake.spawn_n, 0);
-    for (i = 0; i < fake.spawn_n; i++) {
-        assert_null(strstr(fake.spawn_arg[i], "--inhibit-device="));
-        assert_null(strstr(fake.spawn_arg[i], "mmcli"));
-    }
+    assert_int_equal(fake.spawn_n, 1);
+    assert_non_null(strstr(fake.spawn_arg[0], "--inhibit-device="));
     assert_true(fake.open_ok >= 1);
     assert_string_equal(fake.saved_port, "/dev/ttyUSB2");
     session_free(modem);

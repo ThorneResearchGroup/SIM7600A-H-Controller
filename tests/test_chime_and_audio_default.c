@@ -61,7 +61,7 @@ void test_chime_and_audio_default(void **state) {
     }
     assert_int_equal(any, 1);
     assert_int_equal(chime_pcm(NULL, 1600), 0);
-    assert_string_equal(session_sms_cnmi(), "AT+CNMI=2,2,0,0,0");
+    assert_string_equal(session_sms_cnmi(), "AT+CNMI=2,2,0,1,0");
     printf("chime 880\n");
 }
 

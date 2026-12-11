@@ -17,6 +17,14 @@
 #include "sim7600/text.h"
 
 #include "session_fake.h"
+#include "../src/core/session_internal.h"
+
+static int wait_negative(void *ctx, int fd, int timeout_ms) {
+    (void)ctx;
+    (void)fd;
+    (void)timeout_ms;
+    return -1;
+}
 
 void session_plan_gaps(void **state) {
     fake_io fake;
@@ -194,8 +202,8 @@ void session_plan_gaps(void **state) {
     assert_int_equal(pump_some(modem, 80, &ev, EV_HTTP, NULL), 1);
     payload = session_payload(modem, &payload_n);
     assert_non_null(payload);
-    assert_int_equal(payload_n, 10);
-    assert_memory_equal(payload, "helloworld", 10);
+    assert_int_equal(payload_n, 11);
+    assert_memory_equal(payload, "hello\nworld", 11);
 
     fake.http_mode = 2;
     assert_int_equal(session_request(modem, &req), SIM_OK);
@@ -205,7 +213,32 @@ void session_plan_gaps(void **state) {
     assert_non_null(payload);
     assert_true(payload_n > (size_t)SIM_HTTP_SHOW);
     assert_int_equal(payload[0], 'B');
-    assert_null(memchr(payload, '\n', payload_n));
+    assert_non_null(memchr(payload, '\n', payload_n));
+    fake.http_mode = 0;
+
+    clear_sent(&fake);
+    fake.http_mode = 6;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 80; i++) {
+        session_poll(modem, &ev);
+    }
+    assert_non_null(strstr(fake.sent, "AT+HTTPACTION=0\n"));
+    assert_null(strstr(fake.sent, "AT+HTTPREAD\n"));
+    fake.http_mode = 1;
+    queue_text(&fake, "\r\n+HTTPACTION: 0,200,10\r\n");
+    assert_int_equal(pump_some(modem, 40, &ev, EV_HTTP, NULL), 1);
+    assert_non_null(strstr(fake.sent, "AT+HTTPREAD\n"));
+    payload = session_payload(modem, &payload_n);
+    assert_non_null(payload);
+    assert_memory_equal(payload, "hello\nworld", 11);
+
+    clear_sent(&fake);
+    fake.http_mode = 7;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    assert_int_equal(pump_some(modem, 80, &ev, EV_ERROR, "HTTP status 404"), 1);
+    assert_string_equal(ev.text, "HTTP status 404");
+    assert_non_null(strstr(fake.sent, "AT+HTTPACTION=0\n"));
+    assert_null(strstr(fake.sent, "AT+HTTPREAD\n"));
     fake.http_mode = 0;
 
     sim_copy(cfg.ftp_host, sizeof cfg.ftp_host, "ftp.example.com");
@@ -303,7 +336,9 @@ void session_plan_gaps(void **state) {
     }
     assert_int_equal(notifies, 1);
     assert_string_equal(ev.text, "Ada");
-    assert_string_equal(ev.extra, "+15551212");
+    assert_string_equal(ev.extra, "");
+    session_info_copy(modem, &info);
+    assert_string_equal(info.call_peer, "+15551212");
 
     sim_copy(fake.inject, sizeof fake.inject, "\r\nNO CARRIER\r\n");
     req.kind = REQ_VOLUME;
@@ -421,7 +456,9 @@ void session_plan_gaps(void **state) {
     }
     assert_int_equal(notifies, 1);
     assert_string_equal(ev.text, "+15550001");
-    assert_string_equal(ev.extra, "+15550001");
+    assert_string_equal(ev.extra, "");
+    session_info_copy(modem, &info);
+    assert_string_equal(info.call_peer, "+15550001");
 
     memset(&req, 0, sizeof req);
     req.kind = REQ_SEEN;
@@ -594,6 +631,115 @@ void session_plan_gaps(void **state) {
         session_poll(modem, &ev);
     }
     assert_non_null(strstr(fake.sent, "AT$QCRMCALL=1,1\n"));
+    session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    fake.plan = 1;
+    arm_platform(&io, &fake);
+    io.wait_fd = wait_negative;
+    modem = boot_modem(&fake, &io, &cfg, db, NULL);
+    assert_int_equal(session_wait(modem, 20), 0);
+    sim_copy(fake.inject, sizeof fake.inject, "cereg5");
+    fake.now = 20000;
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.registered == 5) {
+            break;
+        }
+    }
+    assert_int_equal(info.registered, 5);
+    session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    fake.plan = 1;
+    arm_platform(&io, &fake);
+    modem = boot_modem(&fake, &io, &cfg, db, NULL);
+    clear_sent(&fake);
+    sim_copy(fake.inject, sizeof fake.inject, "\r\n+NETOPEN: 1\r\n");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DATA_UP;
+    req.n1 = 1;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    {
+        int saw_fail = 0;
+        for (i = 0; i < 80; i++) {
+            if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR && strcmp(ev.text, "Data link failed") == 0) {
+                saw_fail = 1;
+            }
+        }
+        assert_int_equal(saw_fail, 1);
+    }
+    session_info_copy(modem, &info);
+    assert_int_equal(info.data_up, 0);
+    assert_int_equal(info.data_internal, 0);
+    assert_non_null(strstr(fake.sent, "AT+NETOPEN\n"));
+    session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    fake.plan = 1;
+    arm_platform(&io, &fake);
+    modem = boot_modem(&fake, &io, &cfg, db, NULL);
+    count = session_calls(modem, calls, 8);
+    clear_sent(&fake);
+    sim_copy(fake.inject, sizeof fake.inject, "\r\nNO CARRIER\r\n");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_SEND_SMS;
+    sim_copy(req.text, sizeof req.text, "hello");
+    sim_copy(req.extra, sizeof req.extra, "+15550999");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 80; i++) {
+        session_poll(modem, &ev);
+        if (session_messages(modem, "+15550999", messages, 8) == 1 && strcmp(messages[0].status, "failed") == 0) {
+            break;
+        }
+    }
+    assert_int_equal(session_messages(modem, "+15550999", messages, 8), 1);
+    assert_string_equal(messages[0].status, "failed");
+    assert_string_equal(messages[0].direction, "out");
+    assert_int_equal(session_calls(modem, calls, 8), count);
+    assert_null(strstr(fake.sent, "AT+CEER\n"));
+    session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    fake.plan = 1;
+    arm_platform(&io, &fake);
+    modem = boot_modem(&fake, &io, &cfg, db, NULL);
+    while (pop_event(modem, &ev)) {
+    }
+    for (i = 0; i < 16; i++) {
+        emit(modem, EV_REFRESH, "old", NULL, 0, i, 0);
+    }
+    {
+        int dropped = modem->ev_dropped;
+        int saw_notify = 0;
+        emit(modem, EV_NOTIFY, "Ping", "", 0, 0, 0);
+        assert_int_equal(modem->ev_dropped, dropped);
+        assert_int_equal(pop_event(modem, &ev), 1);
+        assert_int_equal(ev.kind, EV_REFRESH);
+        assert_int_equal(ev.n1, 1);
+        while (pop_event(modem, &ev)) {
+            if (ev.kind == EV_NOTIFY) {
+                saw_notify = 1;
+            }
+        }
+        assert_int_equal(saw_notify, 1);
+        for (i = 0; i < 16; i++) {
+            emit(modem, EV_ERROR, "full", NULL, 0, 0, 0);
+        }
+        dropped = modem->ev_dropped;
+        emit(modem, EV_NOTIFY, "later", "", 0, 0, 0);
+        assert_int_equal(modem->ev_dropped, dropped + 1);
+        saw_notify = 0;
+        assert_int_equal(pop_event(modem, &ev), 1);
+        assert_int_equal(ev.kind, EV_ERROR);
+        while (pop_event(modem, &ev)) {
+            if (ev.kind == EV_NOTIFY) {
+                saw_notify = 1;
+            }
+        }
+        assert_int_equal(saw_notify, 0);
+    }
     session_free(modem);
     store_close(db);
     unlink(small_path);

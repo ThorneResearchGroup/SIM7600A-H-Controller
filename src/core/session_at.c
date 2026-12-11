@@ -110,13 +110,6 @@ static void note_data_line(session *s, const char *line) {
         emit(s, EV_DATA, "Pi internet is up", NULL, 0, 0, 0);
         return;
     }
-    n = ints_after(line, "+NETOPEN:", &a, &b);
-    if (n >= 1 && a == 1) {
-        s->info.data_up = 1;
-        s->info.data_internal = 1;
-        emit(s, EV_DATA, s->info.data_ip, NULL, 0, 1, 0);
-        return;
-    }
     n = ints_after(line, "+CGACT:", &a, &b);
     if (n >= 2 && a == 1 && b == 1) {
         s->info.data_up = 1;
@@ -296,12 +289,145 @@ static void learn_service(session *s) {
     }
 }
 
+static const char *current_cmd(const session *s) {
+    if (s->script_i < 0 || s->script_i >= s->script_n) {
+        return NULL;
+    }
+    return s->script[s->script_i].cmd;
+}
+
+static int netopen_is_open(const char *cmd) {
+    if (cmd == NULL || !sim_has(cmd, "NETOPEN")) {
+        return 0;
+    }
+    return strchr(cmd, '?') == NULL;
+}
+
+static int call_final_applies(const session *s) {
+    const char *cmd = current_cmd(s);
+    if (cmd != NULL && (sim_has(cmd, "CMGS") || sim_has(cmd, "CPCM"))) {
+        return 0;
+    }
+    if (s->info.call_state != 0) {
+        return 1;
+    }
+    if (cmd != NULL && (strncmp(cmd, "ATD", 3) == 0 || strncmp(cmd, "ATH", 3) == 0)) {
+        return 1;
+    }
+    return 0;
+}
+
+static int take_call_final(session *s, const char *line) {
+    char result[16];
+    if (!call_result(line, result, sizeof result)) {
+        return 0;
+    }
+    if (!call_final_applies(s)) {
+        return 0;
+    }
+    apply_unsolicited_call(s, result);
+    return 1;
+}
+
+static int http_action_code(const char *line, int *status) {
+    const char *p;
+    char *end = NULL;
+    long code;
+    if (line == NULL || status == NULL || !sim_has(line, "+HTTPACTION:")) {
+        return 0;
+    }
+    p = strchr(line, ':');
+    if (p == NULL) {
+        return 0;
+    }
+    p++;
+    while (*p == ' ') {
+        p++;
+    }
+    (void)strtol(p, &end, 10);
+    if (end == p || *end != ',') {
+        return 0;
+    }
+    p = end + 1;
+    while (*p == ' ') {
+        p++;
+    }
+    code = strtol(p, &end, 10);
+    if (end == p || code < 0 || code > 9999) {
+        return 0;
+    }
+    *status = (int)code;
+    return 1;
+}
+
+static int handle_http_action(session *s, const char *line) {
+    int status = 0;
+    const char *cmd;
+    char msg[64];
+    if (!sim_has(line, "+HTTPACTION:")) {
+        return 0;
+    }
+    cmd = current_cmd(s);
+    if (cmd == NULL || !sim_has(cmd, "HTTPACTION")) {
+        return 1;
+    }
+    if (!http_action_code(line, &status) || status != 200) {
+        sim_fmt(msg, sizeof msg, "HTTP status %d", status);
+        fail_action(s, msg);
+        return 1;
+    }
+    s->payload_sent = 2;
+    if (s->at != NULL && !at_busy(s->at)) {
+        advance(s);
+    }
+    return 1;
+}
+
+static int handle_netopen_line(session *s, const char *line) {
+    int a = 0;
+    int b = 0;
+    int n;
+    const char *cmd;
+    if (!sim_has(line, "+NETOPEN:")) {
+        return 0;
+    }
+    n = ints_after(line, "+NETOPEN:", &a, &b);
+    if (n < 1) {
+        return 1;
+    }
+    cmd = current_cmd(s);
+    if (netopen_is_open(cmd)) {
+        if (a == 0) {
+            s->info.data_up = 1;
+            s->payload_sent = 2;
+            if (s->at != NULL && !at_busy(s->at)) {
+                advance(s);
+            }
+        } else {
+            s->payload_sent = 3;
+            if (s->at != NULL && !at_busy(s->at)) {
+                advance(s);
+            }
+        }
+        return 1;
+    }
+    if (a == 1) {
+        s->info.data_up = 1;
+        s->info.data_internal = 1;
+        emit(s, EV_DATA, s->info.data_ip, NULL, 0, 1, 0);
+    }
+    return 1;
+}
+
 static void on_line(session *s, const char *line) {
     int tag;
     if (take_voice(s, line)) {
         return;
     }
     if (take_call_line(s, line)) {
+        return;
+    }
+    if (handle_netopen_line(s, line)) {
         return;
     }
     if (note_service_line(s, line)) {
@@ -412,7 +538,11 @@ static void on_line(session *s, const char *line) {
     if (tag == TAG_CEREG || tag == TAG_CREG) {
         int stat = 0;
         if (parse_reg(line, &stat) == SIM_OK) {
-            s->info.registered = data_registered(stat);
+            if (stat == 1 || stat == 5) {
+                s->info.registered = stat;
+            } else {
+                s->info.registered = 0;
+            }
             bump_rev(s);
         }
         return;
@@ -503,11 +633,16 @@ static void on_line(session *s, const char *line) {
 }
 
 static void on_urc(session *s, const char *line) {
-    char result[16];
     if (take_voice(s, line)) {
         return;
     }
     if (take_call_line(s, line)) {
+        return;
+    }
+    if (handle_netopen_line(s, line)) {
+        return;
+    }
+    if (handle_http_action(s, line)) {
         return;
     }
     if (s->expect_pdu) {
@@ -539,8 +674,7 @@ static void on_urc(session *s, const char *line) {
         }
         return;
     }
-    if (call_result(line, result, sizeof result)) {
-        apply_unsolicited_call(s, result);
+    if (take_call_final(s, line)) {
         return;
     }
     if (s->info.paused) {
@@ -782,6 +916,11 @@ static void on_ok(session *s) {
         s->act = ACT_INIT;
         return;
     }
+    if (netopen_is_open(current_cmd(s)) || (current_cmd(s) != NULL && sim_has(current_cmd(s), "HTTPACTION"))) {
+        if (s->payload_sent != 2 && s->payload_sent != 3) {
+            return;
+        }
+    }
     note_pcm_reg_ok(s);
     note_call_ok(s);
     advance(s);
@@ -789,7 +928,6 @@ static void on_ok(session *s) {
 
 static void on_error(session *s, const at_event *ev) {
     int tag = current_tag(s);
-    char result[16];
     const char *text = ev->text[0] != '\0' ? ev->text : "Modem command failed";
     if (sim_has(ev->text, "CONNECT")) {
         on_ok(s);
@@ -802,8 +940,7 @@ static void on_error(session *s, const at_event *ev) {
     }
     s->radio_set = 0;
     s->net_set = 0;
-    if (call_result(ev->text, result, sizeof result)) {
-        apply_unsolicited_call(s, result);
+    if (take_call_final(s, ev->text)) {
         return;
     }
     if (tag == TAG_CEER) {
@@ -1003,9 +1140,15 @@ void script_finished(session *s) {
             s->info.data_ip[0] = '\0';
             emit(s, EV_DATA, "Data link is down", NULL, 0, 0, 0);
         } else if (s->data_internal_goal) {
-            s->info.data_up = 1;
-            s->info.data_internal = 1;
-            emit(s, EV_DATA, s->info.data_ip, NULL, 0, 1, 0);
+            if (s->internal_kind == 1 && !s->info.data_up) {
+                emit(s, EV_ERROR, "Data link failed", NULL, 0, 0, 0);
+            } else {
+                if (s->internal_kind != 1) {
+                    s->info.data_up = 1;
+                }
+                s->info.data_internal = 1;
+                emit(s, EV_DATA, s->info.data_ip, NULL, 0, 1, 0);
+            }
         } else {
             s->act = ACT_NONE;
             s->phase = PH_READY;

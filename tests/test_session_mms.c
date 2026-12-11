@@ -205,8 +205,8 @@ void test_session_mms(void **state) {
     assert_int_equal(pump_some(modem, 80, &ev, EV_HTTP, NULL), 1);
     payload = session_payload(modem, &payload_n);
     assert_non_null(payload);
-    assert_int_equal(payload_n, 10);
-    assert_memory_equal(payload, "helloworld", 10);
+    assert_int_equal(payload_n, 11);
+    assert_memory_equal(payload, "hello\nworld", 11);
 
     clear_sent(&fake);
     fake.http_mode = 0;

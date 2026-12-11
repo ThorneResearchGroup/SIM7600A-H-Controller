@@ -75,8 +75,11 @@ void http_append_bytes(session *s, const void *data, size_t n) {
 }
 
 void http_append(session *s, const char *text) {
-    if (text == NULL || sim_has(text, "+HTTPREAD:")) {
+    if (text == NULL || text[0] == '\0' || sim_has(text, "+HTTPREAD:")) {
         return;
+    }
+    if (s->http_len > 0) {
+        http_append_bytes(s, "\n", 1);
     }
     http_append_bytes(s, text, strlen(text));
 }

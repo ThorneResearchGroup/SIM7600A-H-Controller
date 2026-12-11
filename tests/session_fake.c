@@ -162,9 +162,42 @@ int prompt_command(fake_io *fake, const char *cmd) {
     return 1;
 }
 
+static int inject_held(const fake_io *fake) {
+    if (strcmp(fake->inject, "cereg5") == 0) {
+        return 1;
+    }
+    return strstr(fake->inject, "+NETOPEN:") != NULL;
+}
+
 void reply_for(fake_io *fake, const char *cmd) {
-    if (fake->http_fail && strncmp(cmd, "AT+HTTPACTION=", 14) == 0) {
-        queue_text(fake, "\r\nERROR\r\n");
+    if (strncmp(cmd, "AT+HTTPACTION=", 14) == 0) {
+        int action = atoi(cmd + 14);
+        char buf[96];
+        if (fake->http_fail) {
+            queue_text(fake, "\r\nERROR\r\n");
+            return;
+        }
+        if (fake->http_mode == 6) {
+            queue_text(fake, "\r\nOK\r\n");
+            return;
+        }
+        if (fake->http_mode == 7) {
+            snprintf(buf, sizeof buf, "\r\nOK\r\n\r\n+HTTPACTION: %d,404,0\r\n", action);
+            queue_text(fake, buf);
+            return;
+        }
+        snprintf(buf, sizeof buf, "\r\nOK\r\n\r\n+HTTPACTION: %d,200,10\r\n", action);
+        queue_text(fake, buf);
+        return;
+    }
+    if (strcmp(cmd, "AT+NETOPEN") == 0) {
+        if (strstr(fake->inject, "+NETOPEN:") != NULL) {
+            queue_text(fake, "\r\nOK\r\n");
+            queue_text(fake, fake->inject);
+            fake->inject[0] = '\0';
+            return;
+        }
+        queue_text(fake, "\r\nOK\r\n\r\n+NETOPEN: 0\r\n");
         return;
     }
     if (plan_reply(fake, cmd) || prompt_command(fake, cmd)) {
@@ -198,9 +231,18 @@ void reply_for(fake_io *fake, const char *cmd) {
             queue_text(fake, "\r\n+COPS: 0,0,\"TestNet\",7\r\n\r\nOK\r\n");
         }
     } else if (strncmp(cmd, "AT+CEREG", 8) == 0) {
-        queue_text(fake, "\r\n+CEREG: 0,1\r\n\r\nOK\r\n");
+        if (strcmp(fake->inject, "cereg5") == 0) {
+            queue_text(fake, "\r\n+CEREG: 0,5\r\n\r\nOK\r\n");
+        } else {
+            queue_text(fake, "\r\n+CEREG: 0,1\r\n\r\nOK\r\n");
+        }
     } else if (strncmp(cmd, "AT+CREG", 7) == 0) {
-        queue_text(fake, "\r\n+CREG: 0,1\r\n\r\nOK\r\n");
+        if (strcmp(fake->inject, "cereg5") == 0) {
+            queue_text(fake, "\r\n+CREG: 0,5\r\n\r\nOK\r\n");
+            fake->inject[0] = '\0';
+        } else {
+            queue_text(fake, "\r\n+CREG: 0,1\r\n\r\nOK\r\n");
+        }
     } else if (strncmp(cmd, "AT+CMGS=", 8) == 0) {
         queue_text(fake, "\r\n> ");
     } else if (strcmp(cmd, "AT+CEER") == 0) {
@@ -232,7 +274,7 @@ void reply_for(fake_io *fake, const char *cmd) {
     } else if (strcmp(cmd, "AT+CCLK?") == 0) {
         queue_text(fake, "\r\n+CCLK: \"24/12/05,12:00:00-20\"\r\n\r\nOK\r\n");
     } else {
-        if (fake->inject[0] != '\0') {
+        if (fake->inject[0] != '\0' && !inject_held(fake)) {
             int carrier = strstr(fake->inject, "NO CARRIER") != NULL;
             queue_text(fake, fake->inject);
             fake->inject[0] = '\0';
@@ -326,7 +368,12 @@ int fake_write(void *ctx, int fd, const void *data, size_t n) {
             fake->acc_len = 0;
         } else if (c == 0x1a) {
             fake->acc_len = 0;
-            queue_text(fake, "\r\n+CMGS: 7\r\n\r\nOK\r\n");
+            if (fake->inject[0] != '\0' && !inject_held(fake)) {
+                queue_text(fake, fake->inject);
+                fake->inject[0] = '\0';
+            } else {
+                queue_text(fake, "\r\n+CMGS: 7\r\n\r\nOK\r\n");
+            }
         } else if (fake->acc_len + 1 < sizeof fake->acc) {
             fake->acc[fake->acc_len++] = (char)c;
         }

@@ -27,10 +27,30 @@ void bump_rev(session *s) {
     pthread_mutex_unlock(&s->mu);
 }
 
+static int drop_oldest_refresh(session *s) {
+    int i;
+    for (i = 0; i < s->ev_count; i++) {
+        int idx = (s->ev_head + i) % EV_Q;
+        int j;
+        if (s->evs[idx].kind != EV_REFRESH) {
+            continue;
+        }
+        for (j = i; j < s->ev_count - 1; j++) {
+            int to = (s->ev_head + j) % EV_Q;
+            int from = (s->ev_head + j + 1) % EV_Q;
+            s->evs[to] = s->evs[from];
+        }
+        s->ev_count--;
+        s->ev_tail = (s->ev_head + s->ev_count) % EV_Q;
+        return 1;
+    }
+    return 0;
+}
+
 void emit_in(session *s, int kind, const char *text, const char *extra, int code, int n1, int64_t id) {
     session_event *ev;
     s->rev++;
-    if (s->ev_count >= EV_Q) {
+    if (s->ev_count >= EV_Q && !(kind == EV_NOTIFY && drop_oldest_refresh(s))) {
         s->ev_dropped++;
         return;
     }

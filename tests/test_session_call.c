@@ -3,6 +3,7 @@
 #include <cmocka.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -125,6 +126,20 @@ static void exercise_call_control(int computer) {
         assert_int_equal(fake.pcm_from_dev, 320);
         assert_int_equal(fake.pcm_last_n, 320);
         assert_int_equal(fake.pcm_last[0], 0x11);
+        {
+            extern atomic_int session_pcm_uplink_stop;
+            int left;
+            fake.pcm_zero_left = 40;
+            left = fake.pcm_zero_left;
+            atomic_store(&session_pcm_uplink_stop, 1);
+            assert_int_equal(session_pcm_uplink(modem, NULL), 0);
+            assert_true(fake.pcm_zero_left >= left - 1);
+            atomic_store(&session_pcm_uplink_stop, 0);
+            fake.pcm_zero_left = 30;
+            assert_true(session_pcm_uplink(modem, NULL) < 320);
+            assert_true(fake.pcm_zero_left > 0);
+            fake.pcm_zero_left = 0;
+        }
     } else {
         assert_null(strstr(fake.sent, "AT+CPCMREG"));
         assert_int_equal(fake.pcm_starts, 0);
@@ -243,7 +258,7 @@ static void exercise_call_control(int computer) {
             if (ev.kind == EV_CALL && ev.n1 == 2) {
                 saw_call = 1;
             }
-            if (ev.kind == EV_NOTIFY && strcmp(ev.extra, "+15551212") == 0) {
+            if (ev.kind == EV_NOTIFY && ev.extra[0] == '\0') {
                 saw_notify = 1;
             }
         }

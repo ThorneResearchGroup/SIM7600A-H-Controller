@@ -16,10 +16,13 @@
 
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+
+atomic_int session_pcm_uplink_stop;
 
 static void start_pcm_thread(session *s);
 
@@ -245,7 +248,7 @@ void on_clip(session *s, const char *line) {
     emit(s, EV_CALL, number, NULL, 0, s->info.call_state, s->info.call_id);
     if (!s->call_notified && notify_should(s->call_focused)) {
         contact_label(s, number, who, sizeof who);
-        emit(s, EV_NOTIFY, who, number, 0, 0, 0);
+        emit(s, EV_NOTIFY, who, "", 0, 0, 0);
         s->call_notified = 1;
     }
 }
@@ -356,7 +359,7 @@ static void on_ccwa(session *s, const char *line) {
     sim_copy(s->info.call_waiting, sizeof s->info.call_waiting, number);
     emit(s, EV_CALL, s->info.call_peer, NULL, 0, 2, s->info.call_id);
     contact_label(s, number, who, sizeof who);
-    emit(s, EV_NOTIFY, who, number, 0, 0, 0);
+    emit(s, EV_NOTIFY, who, "", 0, 0, 0);
 }
 
 static void on_clcc(session *s, const char *line) {
@@ -520,6 +523,7 @@ static void start_pcm_thread(session *s) {
     if (s->pcm_running || s->io.start_pcm == NULL || s->info.call_state != 2 || !s->cfg.audio_pi || s->pcm_fd < 0) {
         return;
     }
+    atomic_store(&session_pcm_uplink_stop, 0);
     if (s->io.start_pcm(s->io.ctx, s, s->pcm_fd) == 0) {
         s->pcm_running = 1;
     }
@@ -529,10 +533,12 @@ void stop_pcm_thread(session *s) {
     if (!s->pcm_running) {
         return;
     }
+    atomic_store(&session_pcm_uplink_stop, 1);
     if (s->io.stop_pcm != NULL) {
         s->io.stop_pcm(s->io.ctx);
     }
     s->pcm_running = 0;
+    atomic_store(&session_pcm_uplink_stop, 0);
 }
 
 void sync_pcm_thread(session *s) {
@@ -633,19 +639,30 @@ int session_pcm_uplink(session *s, int *peak) {
     }
     memcpy(s->pcm_mic, cap, sizeof s->pcm_mic);
     s->pcm_mic_have = 1;
-    /* A short or empty write is retried; a negative write stops the frame. */
-    while (off < sizeof cap) {
-        int wrote = s->io.serial_write(s->io.ctx, s->pcm_fd, cap + off, sizeof cap - off);
-        if (wrote < 0 || (size_t)wrote > sizeof cap - off) {
-            if (peak != NULL) {
-                *peak = pcm_sample_peak(cap, off);
+    /* A short write is retried. A zero write stops when the uplink stop flag is set. */
+    {
+        int zeros = 0;
+        while (off < sizeof cap) {
+            int wrote = s->io.serial_write(s->io.ctx, s->pcm_fd, cap + off, sizeof cap - off);
+            if (wrote < 0 || (size_t)wrote > sizeof cap - off) {
+                if (peak != NULL) {
+                    *peak = pcm_sample_peak(cap, off);
+                }
+                return (int)off;
             }
-            return (int)off;
+            if (wrote == 0) {
+                if (atomic_load(&session_pcm_uplink_stop) || zeros >= 8) {
+                    if (peak != NULL) {
+                        *peak = pcm_sample_peak(cap, off);
+                    }
+                    return (int)off;
+                }
+                zeros++;
+                continue;
+            }
+            zeros = 0;
+            off += (size_t)wrote;
         }
-        if (wrote == 0) {
-            continue;
-        }
-        off += (size_t)wrote;
     }
     if (peak != NULL) {
         *peak = pcm_sample_peak(cap, off);

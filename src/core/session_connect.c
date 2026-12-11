@@ -332,10 +332,37 @@ void begin_connect(session *s) {
     s->fd = fd;
     at_reset(s->at);
     at_bind(s->at, fd);
+    /* Save before the command is queued so a dropped port cannot reset again. */
+    if (s->cfg.audio_pi && s->cfg.pcm_ready == 0) {
+        s->cfg.pcm_ready = 1;
+        (void)config_save(&s->cfg, &s->io);
+        commands_reset(s);
+        s->act = ACT_INIT;
+        s->script_i = 0;
+        if (script_add(s, "AT+CRESET", TAG_NONE, 20000) != 0) {
+            build_init(s);
+            s->act = ACT_INIT;
+            s->script_i = 0;
+            send_step(s);
+            return;
+        }
+        send_step(s);
+        return;
+    }
     build_init(s);
     s->act = ACT_INIT;
     s->script_i = 0;
     send_step(s);
+}
+
+void finish_creset(session *s) {
+    port_scan scan;
+    /* pcm_ready stays 1 after OK, ERROR, or a vanished port. */
+    memset(&scan, 0, sizeof scan);
+    if (s->io.list_dir != NULL) {
+        wait_for_modem(s, &scan);
+    }
+    begin_connect(s);
 }
 
 int norm_or_error(session *s, const char *in, char *out, size_t n) {

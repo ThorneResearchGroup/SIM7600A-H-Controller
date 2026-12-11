@@ -315,6 +315,7 @@ sim_status load_stage(session *s, const char *path);
 int begin_filled(session *s, int act);
 void adopt_list(session *s, const cmd_list *list, int timeout_ms);
 void begin_connect(session *s);
+void finish_creset(session *s);
 void send_first_cmgs(session *s);
 int norm_or_error(session *s, const char *in, char *out, size_t n);
 void script_pcm_reg(session *s, int on, int timeout_ms);

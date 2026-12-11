@@ -25,6 +25,7 @@
 #pragma message "call audio stays up"
 #pragma message "pcm reg only"
 #pragma message "hangup sends chup"
+#pragma message "module resets once"
 
 static int count_text(const char *hay, const char *needle) {
     int n = 0;
@@ -1015,6 +1016,166 @@ static void exercise_hangup_sends_chup(void) {
     session_free(modem);
 }
 
+static int save_write(void *ctx, const char *path, const void *data, size_t n, int mode) {
+    FILE *file;
+    (void)ctx;
+    (void)mode;
+    if (path == NULL) {
+        return -1;
+    }
+    file = fopen(path, "wb");
+    if (file == NULL) {
+        return -1;
+    }
+    if (n > 0 && fwrite(data, 1, n, file) != n) {
+        fclose(file);
+        return -1;
+    }
+    if (fclose(file) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static void read_saved(const char *path, app_config *cfg) {
+    FILE *file;
+    char text[8192];
+    size_t got;
+    file = fopen(path, "rb");
+    assert_non_null(file);
+    got = fread(text, 1, sizeof text - 1, file);
+    fclose(file);
+    text[got] = '\0';
+    config_init(cfg);
+    assert_int_equal(config_parse(cfg, text), SIM_OK);
+}
+
+static void reach_ready(session *modem) {
+    session_event ev;
+    int i;
+    int ready = 0;
+    char err[160];
+    err[0] = '\0';
+    for (i = 0; i < 500 && !ready; i++) {
+        if (session_poll(modem, &ev) != 1) {
+            continue;
+        }
+        if (ev.kind == EV_READY) {
+            ready = 1;
+        }
+        if (ev.kind == EV_ERROR || ev.kind == EV_DISCONNECTED) {
+            sim_copy(err, sizeof err, ev.text);
+        }
+    }
+    assert_string_equal(err, "");
+    assert_int_equal(ready, 1);
+}
+
+static void exercise_module_reset(void) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    app_config saved;
+    session *modem;
+    sim_request req;
+    char dir[] = "/tmp/sim7600-pcm-ready-XXXXXX";
+    char text[4096];
+    const char *reset;
+    const char *at;
+
+    config_init(&cfg);
+    assert_int_equal(cfg.pcm_ready, 0);
+    assert_int_equal(config_parse(&cfg, "baud=115200\nport=/dev/ttyUSB2\n"), SIM_OK);
+    assert_int_equal(cfg.pcm_ready, 0);
+    assert_int_equal(config_format(&cfg, text, sizeof text), SIM_OK);
+    assert_non_null(strstr(text, "pcm_ready=0\n"));
+    assert_int_equal(config_parse(&cfg, "pcm_ready=1\n"), SIM_OK);
+    assert_int_equal(cfg.pcm_ready, 1);
+    assert_int_equal(config_parse(&cfg, "pcm_ready=2\n"), SIM_ERR);
+    assert_int_equal(cfg.pcm_ready, 1);
+
+    assert_non_null(mkdtemp(dir));
+    memset(&fake, 0, sizeof fake);
+    arm_platform(&io, &fake);
+    io.mkdirs = fake_mkdirs;
+    io.write_file = save_write;
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    sim_copy(cfg.pcm_port, sizeof cfg.pcm_port, "/dev/ttyUSB4");
+    sim_copy(cfg.config_dir, sizeof cfg.config_dir, dir);
+    sim_fmt(cfg.config_path, sizeof cfg.config_path, "%s/config", dir);
+    cfg.audio_pi = 1;
+    cfg.pcm_ready = 0;
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+    assert_int_equal(count_text(fake.sent, "AT+CRESET\n"), 1);
+    reset = strstr(fake.sent, "AT+CRESET\n");
+    at = strstr(fake.sent, "AT\n");
+    assert_non_null(reset);
+    assert_non_null(at);
+    assert_true(reset < at);
+    assert_null(strstr(fake.sent, "AT+CPCMFRM"));
+    assert_null(strstr(fake.sent, "AT+CPCMBANDWIDTH"));
+    assert_null(strstr(fake.sent, "AT+CRXVOL"));
+    read_saved(cfg.config_path, &saved);
+    assert_int_equal(saved.pcm_ready, 1);
+
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_RETRY;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    reach_ready(modem);
+    assert_int_equal(count_text(fake.sent, "AT+CRESET\n"), 0);
+    assert_non_null(strstr(fake.sent, "ATE0\n"));
+    read_saved(cfg.config_path, &saved);
+    assert_int_equal(saved.pcm_ready, 1);
+    session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    arm_platform(&io, &fake);
+    io.mkdirs = fake_mkdirs;
+    io.write_file = save_write;
+    cfg.pcm_ready = 1;
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+    assert_int_equal(count_text(fake.sent, "AT+CRESET\n"), 0);
+    session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    arm_platform(&io, &fake);
+    io.mkdirs = fake_mkdirs;
+    io.write_file = save_write;
+    fake.next_error = 1;
+    cfg.pcm_ready = 0;
+    remove(cfg.config_path);
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+    assert_int_equal(count_text(fake.sent, "AT+CRESET\n"), 1);
+    assert_non_null(strstr(fake.sent, "ATE0\n"));
+    read_saved(cfg.config_path, &saved);
+    assert_int_equal(saved.pcm_ready, 1);
+    session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    arm_platform(&io, &fake);
+    io.mkdirs = fake_mkdirs;
+    io.write_file = save_write;
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    sim_copy(cfg.pcm_port, sizeof cfg.pcm_port, "/dev/ttyUSB4");
+    sim_copy(cfg.config_dir, sizeof cfg.config_dir, dir);
+    sim_fmt(cfg.config_path, sizeof cfg.config_path, "%s/jack-config", dir);
+    cfg.audio_pi = 0;
+    cfg.pcm_ready = 0;
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+    assert_null(strstr(fake.sent, "AT+CRESET"));
+    assert_non_null(strstr(fake.sent, "AT+CSDVC=1\n"));
+    assert_null(fopen(cfg.config_path, "rb"));
+    session_free(modem);
+    remove(cfg.config_path);
+    sim_fmt(text, sizeof text, "%s/config", dir);
+    remove(text);
+    rmdir(dir);
+    printf("module resets once\n");
+}
+
 void session_call_control(void **state) {
     (void)state;
     sim_alloc_reset();
@@ -1024,4 +1185,5 @@ void session_call_control(void **state) {
     exercise_pcm_rate();
     exercise_hangup_while_pending();
     exercise_hangup_sends_chup();
+    exercise_module_reset();
 }

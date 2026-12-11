@@ -120,7 +120,6 @@ sim_status pb_parse(const char *line, int *index, char *number, size_t number_n,
 int notify_should(int related_focused);
 
 const char *pcm_reg_command(int on);
-const char *pcm_frm_command(void);
 int64_t pcm_uplink_deadline(int64_t started_ms, int64_t finished_ms);
 int pcm_collect(uint8_t *rest, size_t *rest_len, size_t rest_cap, const void *in, size_t in_len, size_t *used,
                 uint8_t *frame, size_t frame_n);

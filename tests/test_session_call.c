@@ -23,6 +23,7 @@
 #pragma message "pcm rate match"
 #pragma message "call stays 8 khz"
 #pragma message "call audio stays up"
+#pragma message "pcm reg only"
 
 static int count_text(const char *hay, const char *needle) {
     int n = 0;
@@ -49,7 +50,6 @@ static void exercise_pcm_reg_gate(void) {
     session_info info;
     int i;
     int saw_reg;
-    const char *frm;
     const char *reg;
 
     memset(&fake, 0, sizeof fake);
@@ -125,11 +125,10 @@ static void exercise_pcm_reg_gate(void) {
     }
     assert_int_equal(saw_reg, 1);
     assert_int_equal(fake.pcm_starts, 1);
-    frm = strstr(fake.sent, "AT+CPCMFRM=0\n");
     reg = strstr(fake.sent, "AT+CPCMREG=1\n");
-    assert_non_null(frm);
     assert_non_null(reg);
-    assert_true(frm < reg);
+    assert_null(strstr(fake.sent, "AT+CPCMFRM"));
+    assert_null(strstr(fake.sent, "AT+CPCMBANDWIDTH"));
     assert_int_equal(count_text(fake.sent, "AT+CPCMREG=1\n"), 1);
     assert_int_equal(fake.pcm_stops, 0);
 
@@ -256,9 +255,9 @@ static void exercise_call_control(int computer) {
             }
         }
         assert_int_equal(fake.pcm_starts, 1);
-        assert_non_null(strstr(fake.sent, "AT+CPCMFRM=0\n"));
-        assert_true(strstr(fake.sent, "AT+CPCMFRM=0\n") < strstr(fake.sent, "AT+CPCMREG=1\n"));
         assert_non_null(strstr(fake.sent, "AT+CPCMREG=1\n"));
+        assert_null(strstr(fake.sent, "AT+CPCMFRM"));
+        assert_null(strstr(fake.sent, "AT+CPCMBANDWIDTH"));
         memset(frame, 0x22, sizeof frame);
         fake.pcm_to_dev = 0;
         fake.pcm_from_dev = 0;
@@ -757,9 +756,6 @@ static void exercise_pcm_rate(void) {
     char vm_root[] = "/tmp/sim7600-rate-XXXXXX";
     uint8_t modem_frame[640];
     uint8_t disk[704];
-    const char *qry;
-    const char *bw;
-    const char *frm;
     const char *reg;
     int i;
     int errors;
@@ -782,7 +778,6 @@ static void exercise_pcm_rate(void) {
     cfg.audio_pi = 1;
     assert_non_null(mkdtemp(vm_root));
     sim_copy(cfg.data_dir, sizeof cfg.data_dir, vm_root);
-    fake.pcm_frm_query = 1;
     modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
 
     queue_text(&fake, "\r\nRING\r\n+CLIP: \"+15551212\",145,,,,0\r\n");
@@ -824,17 +819,10 @@ static void exercise_pcm_rate(void) {
     session_info_copy(modem, &info);
     assert_int_equal(info.connected, 1);
     assert_int_equal(info.call_state, 2);
-    qry = strstr(fake.sent, "AT+CPCMFRM?\n");
-    bw = strstr(fake.sent, "AT+CPCMBANDWIDTH=1,1\n");
-    frm = strstr(fake.sent, "AT+CPCMFRM=0\n");
     reg = strstr(fake.sent, "AT+CPCMREG=1\n");
-    assert_non_null(qry);
-    assert_non_null(bw);
-    assert_non_null(frm);
     assert_non_null(reg);
-    assert_true(qry < bw && bw < frm && frm < reg);
-    assert_null(strstr(fake.sent, "AT+CPCMBANDWIDTH=0,0"));
-    assert_null(strstr(fake.sent, "AT+CPCMFRM=1"));
+    assert_null(strstr(fake.sent, "AT+CPCMFRM"));
+    assert_null(strstr(fake.sent, "AT+CPCMBANDWIDTH"));
     assert_null(strstr(fake.sent, "AT+CRXVOL"));
     assert_null(strstr(fake.sent, "AT+CLVL"));
     assert_int_equal(fake.pcm_rate, 8000);
@@ -876,126 +864,6 @@ static void exercise_pcm_rate(void) {
     assert_int_equal((int)(disk[34] | (disk[35] << 8)), 16);
     assert_memory_equal(disk + 44, modem_frame, 320);
     remove(path);
-
-    fake.pcm_frm_query = 2;
-    fake.pcm_mic_set = 0;
-    clear_sent(&fake);
-    memset(&req, 0, sizeof req);
-    req.kind = REQ_ANSWER;
-    assert_int_equal(session_request(modem, &req), SIM_OK);
-    for (i = 0; i < 40; i++) {
-        session_poll(modem, &ev);
-        session_info_copy(modem, &info);
-        if (info.call_state == 2) {
-            break;
-        }
-    }
-    assert_int_equal(info.call_state, 2);
-    clear_sent(&fake);
-    starts = fake.pcm_starts;
-    queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
-    for (i = 0; i < 40; i++) {
-        session_poll(modem, &ev);
-        if (strstr(fake.sent, "AT+CPCMREG=1\n") != NULL && fake.pcm_starts > starts) {
-            break;
-        }
-    }
-    qry = strstr(fake.sent, "AT+CPCMFRM?\n");
-    bw = strstr(fake.sent, "AT+CPCMBANDWIDTH=1,1\n");
-    frm = strstr(fake.sent, "AT+CPCMFRM=0\n");
-    reg = strstr(fake.sent, "AT+CPCMREG=1\n");
-    assert_non_null(qry);
-    assert_non_null(bw);
-    assert_non_null(frm);
-    assert_non_null(reg);
-    assert_true(qry < bw && bw < frm && frm < reg);
-    assert_null(strstr(fake.sent, "AT+CPCMFRM=1"));
-    assert_int_equal(fake.pcm_rate, 8000);
-    fake.pcm_from_dev = 0;
-    fake.pcm_to_dev = 0;
-    fake.pcm_to_modem = 0;
-    fake.pcm_acc_n = 0;
-    memset(modem_frame, 0x22, 320);
-    assert_int_equal(session_on_pcm(modem, modem_frame, 320), 320);
-    assert_int_equal(fake.pcm_to_dev, 320);
-    assert_int_equal(fake.pcm_played[0], 0x22);
-    assert_int_equal(fake.pcm_played[319], 0x22);
-    assert_int_equal(session_pcm_uplink(modem, NULL), 320);
-    assert_int_equal(fake.pcm_to_modem, 320);
-    assert_int_equal(fake.pcm_last_n, 320);
-    hangup_settled(modem, &fake);
-
-    fake.pcm_frm_query = 0;
-    fake.pcm_query_error = 1;
-    clear_sent(&fake);
-    memset(&req, 0, sizeof req);
-    req.kind = REQ_ANSWER;
-    assert_int_equal(session_request(modem, &req), SIM_OK);
-    for (i = 0; i < 40; i++) {
-        session_poll(modem, &ev);
-        session_info_copy(modem, &info);
-        if (info.call_state == 2) {
-            break;
-        }
-    }
-    clear_sent(&fake);
-    starts = fake.pcm_starts;
-    errors = 0;
-    queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
-    for (i = 0; i < 40; i++) {
-        if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR) {
-            errors++;
-        }
-        session_info_copy(modem, &info);
-        if (strstr(fake.sent, "AT+CPCMREG=1\n") != NULL && fake.pcm_starts > starts) {
-            break;
-        }
-    }
-    assert_int_equal(errors, 0);
-    assert_int_equal(info.connected, 1);
-    assert_int_equal(info.call_state, 2);
-    assert_non_null(strstr(fake.sent, "AT+CPCMBANDWIDTH=1,1\n"));
-    assert_non_null(strstr(fake.sent, "AT+CPCMFRM=0\n"));
-    assert_null(strstr(fake.sent, "AT+CPCMFRM=1"));
-    assert_int_equal(fake.pcm_rate, 8000);
-    hangup_settled(modem, &fake);
-
-    fake.pcm_query_error = 0;
-    fake.pcm_bw_error = 1;
-    fake.pcm_frm_query = 1;
-    clear_sent(&fake);
-    memset(&req, 0, sizeof req);
-    req.kind = REQ_ANSWER;
-    assert_int_equal(session_request(modem, &req), SIM_OK);
-    for (i = 0; i < 40; i++) {
-        session_poll(modem, &ev);
-        session_info_copy(modem, &info);
-        if (info.call_state == 2) {
-            break;
-        }
-    }
-    clear_sent(&fake);
-    starts = fake.pcm_starts;
-    errors = 0;
-    queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
-    for (i = 0; i < 40; i++) {
-        if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR) {
-            errors++;
-        }
-        session_info_copy(modem, &info);
-        if (strstr(fake.sent, "AT+CPCMREG=1\n") != NULL && fake.pcm_starts > starts) {
-            break;
-        }
-    }
-    assert_int_equal(errors, 0);
-    assert_int_equal(info.connected, 1);
-    assert_int_equal(info.call_state, 2);
-    assert_non_null(strstr(fake.sent, "AT+CPCMBANDWIDTH=1,1\n"));
-    assert_non_null(strstr(fake.sent, "AT+CPCMFRM=0\n"));
-    assert_null(strstr(fake.sent, "AT+CPCMBANDWIDTH=0,0"));
-    assert_null(strstr(fake.sent, "AT+CPCMFRM=1"));
-    assert_int_equal(fake.pcm_rate, 8000);
-    hangup_settled(modem, &fake);
 
     session_free(modem);
     snprintf(path, sizeof path, "%s/voicemail", vm_root);

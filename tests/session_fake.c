@@ -275,24 +275,6 @@ void reply_for(fake_io *fake, const char *cmd) {
             fake->clcc[0] = '\0';
         }
         queue_text(fake, "\r\nOK\r\n");
-    } else if (strcmp(cmd, "AT+CPCMFRM?") == 0) {
-        if (fake->pcm_query_error) {
-            queue_text(fake, "\r\nERROR\r\n");
-        } else if (fake->pcm_frm_query == 1) {
-            queue_text(fake, "\r\n+CPCMFRM: 1\r\n\r\nOK\r\n");
-        } else if (fake->pcm_frm_query == 2) {
-            queue_text(fake, "\r\n+CPCMFRM: 0\r\n\r\nOK\r\n");
-        } else {
-            queue_text(fake, "\r\nOK\r\n");
-        }
-    } else if (strncmp(cmd, "AT+CPCMBANDWIDTH=", 17) == 0) {
-        if (fake->pcm_bw_error) {
-            queue_text(fake, "\r\nERROR\r\n");
-        } else {
-            queue_text(fake, "\r\nOK\r\n");
-        }
-    } else if (fake->pcm_frm_error && strcmp(cmd, "AT+CPCMFRM=0") == 0) {
-        queue_text(fake, "\r\nERROR\r\n");
     } else if (fake->pcm_reg_error && strncmp(cmd, "AT+CPCMREG=", 11) == 0) {
         queue_text(fake, "\r\nERROR\r\n");
     } else if (fake->ccfc_error && strncmp(cmd, "AT+CCFC=", 8) == 0) {

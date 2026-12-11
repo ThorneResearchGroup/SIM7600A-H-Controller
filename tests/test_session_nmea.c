@@ -111,24 +111,17 @@ void session_nmea_ingest(void **state) {
     assert_int_equal(fake.pcm_starts, 0);
     queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
     for (i = 0; i < 40; i++) {
-        const char *frm = strstr(fake.sent, "AT+CPCMFRM=0\n");
         const char *reg = strstr(fake.sent, "AT+CPCMREG=1\n");
         session_poll(modem, &ev);
-        if (frm != NULL && reg != NULL && frm < reg && fake.pcm_starts == 1) {
+        if (reg != NULL && fake.pcm_starts == 1) {
             break;
         }
     }
     {
-        const char *qry = strstr(fake.sent, "AT+CPCMFRM?\n");
-        const char *bw = strstr(fake.sent, "AT+CPCMBANDWIDTH=1,1\n");
-        const char *frm = strstr(fake.sent, "AT+CPCMFRM=0\n");
         const char *reg = strstr(fake.sent, "AT+CPCMREG=1\n");
-        assert_non_null(qry);
-        assert_non_null(bw);
-        assert_non_null(frm);
         assert_non_null(reg);
-        assert_true(qry < bw && bw < frm && frm < reg);
-        assert_null(strstr(fake.sent, "AT+CPCMFRM=1"));
+        assert_null(strstr(fake.sent, "AT+CPCMFRM"));
+        assert_null(strstr(fake.sent, "AT+CPCMBANDWIDTH"));
         assert_int_equal(fake.pcm_rate, 8000);
     }
     assert_int_equal(fake.pcm_starts, 1);
@@ -327,7 +320,6 @@ void session_nmea_ingest(void **state) {
         }
     }
     fake.pcm_reg_error = 0;
-    fake.pcm_frm_error = 1;
     clear_sent(&fake);
     memset(&req, 0, sizeof req);
     req.kind = REQ_ANSWER;
@@ -363,14 +355,12 @@ void session_nmea_ingest(void **state) {
         assert_int_equal(info.call_state, 2);
         assert_true(fake.pcm_starts > starts);
         {
-            const char *frm = strstr(fake.sent, "AT+CPCMFRM=0\n");
             const char *reg = strstr(fake.sent, "AT+CPCMREG=1\n");
-            assert_non_null(frm);
             assert_non_null(reg);
-            assert_true(frm < reg);
+            assert_null(strstr(fake.sent, "AT+CPCMFRM"));
+            assert_null(strstr(fake.sent, "AT+CPCMBANDWIDTH"));
         }
     }
-    fake.pcm_frm_error = 0;
     clear_sent(&fake);
     memset(&req, 0, sizeof req);
     req.kind = REQ_HANGUP;

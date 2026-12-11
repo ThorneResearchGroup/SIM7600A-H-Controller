@@ -13,10 +13,6 @@ const char *pcm_reg_command(int on) {
     return "AT+CPCMREG=0";
 }
 
-const char *pcm_frm_command(void) {
-    return "AT+CPCMFRM=0";
-}
-
 int64_t pcm_uplink_deadline(int64_t started_ms, int64_t finished_ms) {
     if (finished_ms >= started_ms + 15) {
         return finished_ms;

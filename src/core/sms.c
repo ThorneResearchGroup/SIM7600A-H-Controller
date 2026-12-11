@@ -92,6 +92,7 @@ int sms_assemble(sms_assembly *box, const pdu_message *msg, int modem_index, cha
     for (i = 0; i < item->total; i++) {
         size_t len = strlen(item->part[i]);
         if (used + len + 1 > text_n) {
+            memset(item, 0, sizeof(*item));
             return SMS_DROP;
         }
         memcpy(text + used, item->part[i], len);

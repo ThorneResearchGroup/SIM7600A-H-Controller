@@ -241,9 +241,7 @@ static int has_literal(const uint8_t *b, size_t n, const char *lit) {
 int mms_is_notification(const uint8_t *bytes, size_t n, int dest_port) {
     const uint8_t *body;
     size_t bn = 0;
-    if (dest_port == 2948) {
-        return 1;
-    }
+    (void)dest_port;
     if (bytes == NULL || n < 2) {
         return 0;
     }
@@ -385,13 +383,6 @@ static int is_plain(int short_type, const char *lit) {
     return lit != NULL && sim_eq(lit, "text/plain");
 }
 
-static int is_html(int short_type, const char *lit) {
-    if (short_type == 0x82) {
-        return 1;
-    }
-    return lit != NULL && sim_eq(lit, "text/html");
-}
-
 static void take_plain(char *dst, size_t cap, const uint8_t *data, size_t n) {
     size_t i;
     size_t o = 0;
@@ -403,7 +394,7 @@ static void take_plain(char *dst, size_t cap, const uint8_t *data, size_t n) {
         if (c == 0) {
             break;
         }
-        if ((c < 32 && c != '\t' && c != '\n' && c != '\r') || c > 126) {
+        if (c < 32 && c != '\t' && c != '\n' && c != '\r') {
             return;
         }
     }
@@ -413,16 +404,9 @@ static void take_plain(char *dst, size_t cap, const uint8_t *data, size_t n) {
     dst[o] = '\0';
 }
 
-static void finish_caption(mms_picture *out, const char *plain, const char *subject, int saw_html) {
+static void finish_caption(mms_picture *out, const char *plain, const char *subject) {
     if (plain[0] != '\0') {
         sim_copy(out->text, sizeof out->text, plain);
-        if (saw_html && strlen(out->text) + 10 < sizeof out->text) {
-            memcpy(out->text + strlen(out->text), " text/html", 11);
-        }
-        return;
-    }
-    if (saw_html) {
-        sim_copy(out->text, sizeof out->text, "text/html");
         return;
     }
     if (subject[0] != '\0') {
@@ -432,7 +416,7 @@ static void finish_caption(mms_picture *out, const char *plain, const char *subj
     sim_copy(out->text, sizeof out->text, "Picture");
 }
 
-static int take_part(const uint8_t *b, size_t n, size_t *pos, mms_picture *out, char *plain, int *saw_html) {
+static int take_part(const uint8_t *b, size_t n, size_t *pos, mms_picture *out, char *plain) {
     size_t hlen = 0;
     size_t dlen = 0;
     size_t header;
@@ -455,9 +439,7 @@ static int take_part(const uint8_t *b, size_t n, size_t *pos, mms_picture *out, 
         }
     }
     data = b + header + hlen;
-    if (is_html(short_type, lit)) {
-        *saw_html = 1;
-    } else if (is_plain(short_type, lit)) {
+    if (is_plain(short_type, lit)) {
         take_plain(plain, SIM_BODY_MAX, data, dlen);
     } else {
         kind = image_kind_of(short_type, lit);
@@ -479,7 +461,6 @@ sim_status mms_retrieve(const uint8_t *bytes, size_t n, mms_picture *out) {
     size_t i;
     int msg_type = 0;
     int ct = -1;
-    int saw_html = 0;
     int walked;
     char url[4];
     char from[4];
@@ -507,7 +488,7 @@ sim_status mms_retrieve(const uint8_t *bytes, size_t n, mms_picture *out) {
             return SIM_ERR;
         }
         for (i = 0; i < count; i++) {
-            if (take_part(body, bn, &pos, out, plain, &saw_html) != 0) {
+            if (take_part(body, bn, &pos, out, plain) != 0) {
                 return SIM_ERR;
             }
         }
@@ -519,7 +500,7 @@ sim_status mms_retrieve(const uint8_t *bytes, size_t n, mms_picture *out) {
             out->image_kind = kind;
         }
     }
-    finish_caption(out, plain, subject, saw_html);
+    finish_caption(out, plain, subject);
     return SIM_OK;
 }
 

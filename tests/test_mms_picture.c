@@ -61,6 +61,15 @@ void test_mms_picture(void **state) {
     assert_string_equal(url, "http://mmsc.example/a.bin");
     assert_string_equal(from, "+15551212");
     assert_int_equal(mms_is_notification(mms_ud, sizeof mms_ud, 2948), 1);
+    assert_int_equal(mms_is_notification(mms_ud, sizeof mms_ud, 0), 1);
+    {
+        static const uint8_t not_mms[] = {0x01, 0x02, 0x03, 0x04};
+        static const uint8_t plain_utf[] = {0x8C, 0x84, 0x8D, 0x90, 0x84, 0xA3, 0x01, 0x01, 0x02, 0x83, 0xC3, 0xA9};
+        assert_int_equal(mms_is_notification(not_mms, sizeof not_mms, 2948), 0);
+        memset(&pic, 0, sizeof pic);
+        assert_int_equal(mms_retrieve(plain_utf, sizeof plain_utf, &pic), SIM_OK);
+        assert_string_equal(pic.text, "\xc3\xa9");
+    }
     pdu[n++] = 0x00;
     pdu[n++] = 0x44;
     pdu[n++] = 0x08;
@@ -104,7 +113,7 @@ void test_mms_picture(void **state) {
     assert_memory_equal(pic.image, "GIF89a", 6);
     memset(&pic, 0, sizeof pic);
     assert_int_equal(mms_retrieve(mms_html_body, sizeof mms_html_body, &pic), SIM_OK);
-    assert_string_equal(pic.text, "text/html");
+    assert_string_equal(pic.text, "Picture");
     assert_int_equal((int)pic.image_len, 0);
     assert_non_null(mkdtemp(dir));
     snprintf(path, sizeof path, "%s/fresh.sqlite3", dir);

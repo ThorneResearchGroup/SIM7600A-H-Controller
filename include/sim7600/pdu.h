@@ -26,6 +26,8 @@ typedef struct {
     int mr;
     int status_ok;
     int status_code;
+    int status_pending;
+    char service_time[40];
     int dest_port;
     int orig_port;
     int ud_raw_len;

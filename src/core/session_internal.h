@@ -152,7 +152,7 @@ struct session {
     int inbox_n;
     int delq[MAINT_MAX];
     int del_n;
-    report_slot reports[8];
+    report_slot reports[32];
     char at_path[SIM_PATH_MAX];
     char gnss_path[SIM_PATH_MAX];
     char pcm_path[SIM_PATH_MAX];

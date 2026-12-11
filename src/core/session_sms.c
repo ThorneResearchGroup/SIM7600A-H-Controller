@@ -23,10 +23,13 @@
 
 static void on_status_report(session *s, const pdu_message *msg) {
     int i;
-    for (i = 0; i < 8; i++) {
+    for (i = 0; i < 32; i++) {
         char status[16];
         if (!s->reports[i].live || !refs_have(s->reports[i].refs, msg->mr)) {
             continue;
+        }
+        if (msg->status_pending) {
+            return;
         }
         if (sms_refs_apply(s->reports[i].refs, sizeof s->reports[i].refs, msg->mr, msg->status_ok, status,
                            sizeof status) != SIM_OK) {
@@ -62,13 +65,17 @@ static void on_deliver(session *s, const pdu_message *msg) {
         begin_picture(s, msg, indexes, nindex);
         return;
     }
-    if (s->db != NULL && msg->number[0] != '\0') {
+    if (s->db != NULL && msg->kind == 0 && msg->number[0] != '\0') {
         char when[40];
         char who[SIM_NAME_MAX];
         char line[128];
         int64_t id = 0;
         int focused = numbers_same(s->focus_peer, msg->number);
-        iso_now(s, when, sizeof when);
+        if (msg->service_time[0] != '\0') {
+            sim_copy(when, sizeof when, msg->service_time);
+        } else {
+            iso_now(s, when, sizeof when);
+        }
         if (store_add_message(s->db, msg->number, "in", text, when, "received", 1, "", &id) == SIM_OK) {
             store_set_unread(s->db, msg->number, focused ? 0 : 1);
             log_sms_line(msg->number, strlen(text), line, sizeof line);
@@ -112,7 +119,7 @@ void finish_sms(session *s) {
     }
     if (!s->sms_failed && count > 0) {
         int i;
-        for (i = 0; i < 8; i++) {
+        for (i = 0; i < 32; i++) {
             if (s->reports[i].live) {
                 continue;
             }

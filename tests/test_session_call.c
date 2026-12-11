@@ -24,6 +24,7 @@
 #pragma message "call stays 8 khz"
 #pragma message "call audio stays up"
 #pragma message "pcm reg only"
+#pragma message "hangup sends chup"
 
 static int count_text(const char *hay, const char *needle) {
     int n = 0;
@@ -849,9 +850,9 @@ static void exercise_pcm_rate(void) {
     clear_sent(&fake);
     hangup_settled(modem, &fake);
     assert_null(strstr(fake.sent, "AT+CPCMFRM"));
-    reg = strstr(fake.sent, "AT+CPCMREG=0\n");
+    reg = strstr(fake.sent, "AT+CHUP\n");
     assert_non_null(reg);
-    assert_non_null(strstr(reg, "AT+CHUP\n"));
+    assert_non_null(strstr(reg, "AT+CPCMREG=0\n"));
     snprintf(path, sizeof path, "%s/voicemail/0-1.wav", vm_root);
     fd = open(path, O_RDONLY);
     assert_true(fd >= 0);
@@ -922,6 +923,98 @@ static void exercise_hangup_while_pending(void) {
     session_free(modem);
 }
 
+static void exercise_hangup_sends_chup(void) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    session *modem;
+    sim_request req;
+    session_event ev;
+    session_info info;
+    const char *chup;
+    const char *reg;
+    const char *atd;
+    int i;
+    int closes;
+    memset(&fake, 0, sizeof fake);
+    arm_platform(&io, &fake);
+    io.start_pcm = fake_start_pcm;
+    io.stop_pcm = fake_stop_pcm;
+    io.pcm_open = fake_pcm_open;
+    io.pcm_write = fake_pcm_write;
+    io.pcm_read = fake_pcm_read_dev;
+    io.pcm_close = fake_pcm_close;
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    sim_copy(cfg.pcm_port, sizeof cfg.pcm_port, "/dev/ttyUSB4");
+    cfg.audio_pi = 1;
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DIAL;
+    sim_copy(req.text, sizeof req.text, "+15551212");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.call_state = 0;
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (strstr(fake.sent, "ATD+15551212;\n") != NULL && info.call_state == 3) {
+            break;
+        }
+    }
+    assert_int_equal(info.call_state, 3);
+    reg = strstr(fake.sent, "AT+CPCMREG=0\n");
+    atd = strstr(fake.sent, "ATD+15551212;\n");
+    assert_non_null(reg);
+    assert_non_null(atd);
+    assert_true(reg < atd);
+
+    queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        if (strstr(fake.sent, "AT+CPCMREG=1\n") != NULL && fake.pcm_starts == 1) {
+            break;
+        }
+    }
+    assert_int_equal(fake.pcm_starts, 1);
+    assert_int_equal(fake.pcm_fd_set, 1);
+
+    clear_sent(&fake);
+    closes = fake.pcm_closes;
+    fake.pcm_reg_error = 1;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HANGUP;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.call_state = 2;
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_state == 0 && strstr(fake.sent, "AT+CHUP\n") != NULL) {
+            break;
+        }
+    }
+    assert_int_equal(info.call_state, 0);
+    assert_true(fake.pcm_closes > closes);
+    chup = strstr(fake.sent, "AT+CHUP\n");
+    assert_non_null(chup);
+    assert_true(fake.pcm_close_at <= (int)(chup - fake.sent));
+    reg = strstr(chup, "AT+CPCMREG=0\n");
+    assert_non_null(reg);
+    assert_int_equal(count_text(fake.sent, "AT+CHUP\n"), 1);
+    assert_null(strstr(fake.sent, "AT+CPCMFRM"));
+    assert_null(strstr(fake.sent, "AT+CPCMBANDWIDTH"));
+    assert_null(strstr(fake.sent, "AT+CRXVOL"));
+    assert_null(strstr(fake.sent, "AT+CLVL"));
+    for (i = 0; i < 20; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+    }
+    assert_int_equal(info.call_state, 0);
+    assert_int_equal(count_text(fake.sent, "AT+CHUP\n"), 1);
+    session_free(modem);
+}
+
 void session_call_control(void **state) {
     (void)state;
     sim_alloc_reset();
@@ -930,4 +1023,5 @@ void session_call_control(void **state) {
     exercise_call_control(0);
     exercise_pcm_rate();
     exercise_hangup_while_pending();
+    exercise_hangup_sends_chup();
 }

@@ -284,6 +284,7 @@ void http_append(session *s, const char *text);
 void transcript_add(session *s, const char *text, size_t n);
 void commit_voicemail(session *s);
 void arm_voicemail(session *s);
+void close_pcm_port(session *s);
 void finish_call(session *s, const char *result);
 void call_active(session *s);
 void mms_store_fallback(session *s, const char *err);

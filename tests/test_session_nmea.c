@@ -241,10 +241,10 @@ void session_nmea_ingest(void **state) {
     }
     assert_int_equal(info.call_state, 0);
     {
-        const char *reg = strstr(fake.sent, "AT+CPCMREG=0\n");
-        const char *chup = reg != NULL ? strstr(reg, "AT+CHUP\n") : NULL;
-        assert_non_null(reg);
+        const char *chup = strstr(fake.sent, "AT+CHUP\n");
+        const char *reg = chup != NULL ? strstr(chup, "AT+CPCMREG=0\n") : NULL;
         assert_non_null(chup);
+        assert_non_null(reg);
         assert_null(strstr(fake.sent, "AT+CPCMFRM"));
     }
     assert_int_equal(fake.pcm_starts, 1);
@@ -313,10 +313,10 @@ void session_nmea_ingest(void **state) {
         assert_int_equal(info.connected, 1);
         assert_int_equal(errors, 0);
         {
-            const char *reg = strstr(fake.sent, "AT+CPCMREG=0\n");
-            const char *chup = reg != NULL ? strstr(reg, "AT+CHUP\n") : NULL;
-            assert_non_null(reg);
+            const char *chup = strstr(fake.sent, "AT+CHUP\n");
+            const char *reg = chup != NULL ? strstr(chup, "AT+CPCMREG=0\n") : NULL;
             assert_non_null(chup);
+            assert_non_null(reg);
         }
     }
     fake.pcm_reg_error = 0;

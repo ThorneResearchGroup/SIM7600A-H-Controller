@@ -672,9 +672,10 @@ void start_one(session *s, const sim_request *req) {
         }
         sim_copy(s->call_result_pending, sizeof s->call_result_pending, result);
         s->call_ok_active = 0;
+        close_pcm_port(s);
         commands_reset(s);
-        script_pcm_reg(s, 0, 15000);
         script_add(s, cmd, TAG_NONE, 15000);
+        script_pcm_reg(s, 0, 15000);
         s->usb_reg = 0;
         s->voice_reg_on = 0;
         s->voice_reg_out = script_has_pcm(s, 0);

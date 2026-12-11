@@ -46,13 +46,14 @@ struct posix_state {
     int pcm_on;
     atomic_int gnss_stop;
     atomic_int pcm_stop;
-    pcm_desktop *desk;
-    pthread_t desk_cap;
-    pthread_t desk_play;
-    int desk_on;
-    atomic_int desk_stop;
     int pcm_rate;
     size_t pcm_frame;
+    void *gst_pipe;
+    void *gst_src;
+    void *gst_sink;
+    uint64_t gst_pts;
+    uint8_t gst_cap[5120];
+    size_t gst_cap_len;
     snd_pcm_t *wav_play;
     pa_simple *wav_pa;
     pthread_t wav_thread;
@@ -101,6 +102,7 @@ int prepare_headset(posix_state *st, const char *capture, char *playback, size_t
 void restore_then_shutdown(posix_state *st);
 int capture_is_direct(const char *device);
 int posix_audio_devices(void *ctx, int capture, char ids[][128], char labels[][128], int max, int *count);
+int pcm_gst_desc(char *out, size_t n, const char *playback, const char *capture, int rate_hz);
 int posix_pcm_open(void *ctx, const char *playback, const char *capture, int rate_hz);
 int posix_pcm_write(void *ctx, const void *data, size_t n);
 int posix_pcm_read(void *ctx, void *data, size_t n);

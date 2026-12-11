@@ -14,6 +14,7 @@ pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
 pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
 pkg_check_modules(ALSA REQUIRED IMPORTED_TARGET alsa)
 pkg_check_modules(PULSE REQUIRED IMPORTED_TARGET libpulse libpulse-simple)
+pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0 gstreamer-app-1.0)
 pkg_check_modules(CMOCKA REQUIRED IMPORTED_TARGET cmocka)
 
 add_library(sim7600_warnings INTERFACE)
@@ -94,7 +95,7 @@ add_library(sim7600_platform STATIC
     src/platform/posix_wav.c
     src/platform/posix_gnss.c
     src/platform/posix_init.c)
-target_link_libraries(sim7600_platform PUBLIC sim7600_core PkgConfig::ALSA PkgConfig::PULSE)
+target_link_libraries(sim7600_platform PUBLIC sim7600_core PkgConfig::ALSA PkgConfig::PULSE PkgConfig::GSTREAMER)
 sim7600_instrument(sim7600_platform)
 
 enable_testing()
@@ -153,13 +154,15 @@ add_test(NAME test_session COMMAND test_session)
 
 add_executable(test_platform tests/test_platform.c)
 target_link_libraries(test_platform PRIVATE sim7600_platform PkgConfig::CMOCKA)
+target_include_directories(test_platform PRIVATE src/platform)
 target_link_options(test_platform PRIVATE
     -Wl,--wrap=snd_pcm_open
     -Wl,--wrap=snd_pcm_set_params
     -Wl,--wrap=snd_pcm_writei
     -Wl,--wrap=snd_pcm_readi
     -Wl,--wrap=snd_pcm_close
-    -Wl,--wrap=pa_context_connect)
+    -Wl,--wrap=pa_context_connect
+    -Wl,--wrap=gst_element_set_state)
 add_test(NAME test_platform COMMAND test_platform)
 
 add_executable(sim7600-messenger

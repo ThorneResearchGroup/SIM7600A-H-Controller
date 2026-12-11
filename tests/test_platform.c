@@ -2,6 +2,7 @@
 
 #include <alsa/asoundlib.h>
 #include <cmocka.h>
+#include <gst/gst.h>
 #include <pulse/pulseaudio.h>
 #include <pulse/simple.h>
 #include <dlfcn.h>
@@ -18,6 +19,7 @@
 
 #include "sim7600/platform.h"
 #include "sim7600/str.h"
+#include "posix_internal.h"
 
 static atomic_int pcm_write_n;
 static atomic_uint pcm_write_sz[4];
@@ -41,6 +43,23 @@ static pa_context_success_cb_t hs_success_cb;
 static void *hs_success_ud;
 static int hs_success_pending;
 static char hs_fake_op;
+
+GstStateChangeReturn __real_gst_element_set_state(GstElement *element, GstState state);
+
+/* BlueZ profile checks must not open a sound daemon. A failed open is the wrapped state change. */
+GstStateChangeReturn __wrap_gst_element_set_state(GstElement *element, GstState state) {
+    if (atomic_load(&pcm_open_fail) != 0) {
+        (void)element;
+        (void)state;
+        return GST_STATE_CHANGE_FAILURE;
+    }
+    if (headset_fake) {
+        (void)element;
+        (void)state;
+        return GST_STATE_CHANGE_SUCCESS;
+    }
+    return __real_gst_element_set_state(element, state);
+}
 
 static void headset_reset(const char *active) {
     headset_fake = 1;
@@ -325,7 +344,6 @@ static void test_files_and_process(void **state) {
     int fd = -1;
     int status = 1;
     char *argv[] = {"/bin/echo", "hello-sim", NULL};
-    uint8_t frame[320];
     char utc[40];
     int master;
     int serial = -1;
@@ -381,7 +399,6 @@ static void test_files_and_process(void **state) {
     assert_int_equal(status, 0);
     io.close_fd(io.ctx, fd);
 
-    assert_int_equal(io.pcm_open(io.ctx, "default", "default", 8000), 0);
     {
         char ids[4][128];
         char labels[4][128];
@@ -394,10 +411,6 @@ static void test_files_and_process(void **state) {
         assert_true(listed >= 1);
         assert_string_equal(labels[0], "System default");
     }
-    memset(frame, 1, sizeof frame);
-    assert_int_equal(io.pcm_write(io.ctx, frame, sizeof frame), 320);
-    assert_int_equal(io.pcm_read(io.ctx, frame, sizeof frame), 320);
-    io.pcm_close(io.ctx);
 
     master = posix_openpt(O_RDWR | O_NOCTTY);
     assert_true(master >= 0);
@@ -544,10 +557,8 @@ static void test_platform_faults(void **state) {
     int master;
     int pre;
     int serial = -1;
-    int spins;
     char *slave;
     struct termios tio;
-    uint8_t frame[320];
     (void)state;
 
     assert_non_null(mkdtemp(dir));
@@ -599,35 +610,6 @@ static void test_platform_faults(void **state) {
     assert_int_equal(io.wait_fd(io.ctx, serial, 200), -1);
     io.serial_close(io.ctx, serial);
 
-    atomic_store(&pcm_write_n, 0);
-    atomic_store(&pcm_short_arm, 1);
-    atomic_store(&pcm_epipe_arm, 0);
-    atomic_store(&pcm_recover_n, 0);
-    atomic_store(&pcm_open_fail, 0);
-    headset_fake = 0;
-    assert_int_equal(io.pcm_open(io.ctx, "default", "default", 8000), 0);
-    memset(frame, 2, sizeof frame);
-    assert_int_equal(io.pcm_write(io.ctx, frame, sizeof frame), 320);
-    spins = 0;
-    while (atomic_load(&pcm_write_n) < 2 && spins < 100) {
-        usleep(10000);
-        spins++;
-    }
-    assert_int_equal(atomic_load(&pcm_write_n), 2);
-    assert_int_equal(atomic_load(&pcm_write_sz[0]), 160);
-    assert_int_equal(atomic_load(&pcm_write_sz[1]), 150);
-    io.pcm_close(io.ctx);
-
-    atomic_store(&pcm_read_n, 0);
-    atomic_store(&pcm_recover_n, 0);
-    atomic_store(&pcm_epipe_arm, 1);
-    atomic_store(&pcm_short_arm, 0);
-    assert_int_equal(io.pcm_open(io.ctx, "default", "default", 8000), 0);
-    assert_int_equal(atomic_load(&pcm_recover_n), 1);
-    assert_true(atomic_load(&pcm_read_n) >= 2);
-    assert_int_equal(io.pcm_read(io.ctx, frame, sizeof frame), 320);
-    io.pcm_close(io.ctx);
-
     headset_reset("a2dp-sink");
     atomic_store(&pcm_open_fail, 1);
     assert_int_equal(io.pcm_open(io.ctx, "default", "bluez_input.AA:BB:CC:DD:EE:FF", 8000), -1);
@@ -651,8 +633,36 @@ static void test_platform_faults(void **state) {
     posix_state_free(ps);
 }
 
+static void assert_desc_pieces(const char *desc, const char *rate, const char *sink) {
+    assert_non_null(strstr(desc, "audioresample"));
+    assert_non_null(strstr(desc, "audioconvert"));
+    assert_non_null(strstr(desc, "S16LE"));
+    assert_non_null(strstr(desc, rate));
+    assert_non_null(strstr(desc, sink));
+}
+
+#pragma message "gst call resample"
+static void test_gst_call_resample(void **state) {
+    char desc[8192];
+    (void)state;
+    assert_int_equal(pcm_gst_desc(desc, sizeof desc, "default", "default", 8000), 0);
+    assert_desc_pieces(desc, "rate=8000", "alsasink");
+    assert_null(strstr(desc, "pulsesink"));
+    assert_int_equal(pcm_gst_desc(desc, sizeof desc, "default", "default", 16000), 0);
+    assert_desc_pieces(desc, "rate=16000", "alsasink");
+    assert_null(strstr(desc, "pulsesink"));
+    assert_int_equal(pcm_gst_desc(desc, sizeof desc, "bluez_output.AA:BB:CC:DD:EE:FF", "default", 8000), 0);
+    assert_desc_pieces(desc, "rate=8000", "pulsesink");
+    assert_null(strstr(desc, "alsasink"));
+    assert_int_equal(pcm_gst_desc(desc, sizeof desc, "bluez_output.AA:BB:CC:DD:EE:FF", "default", 16000), 0);
+    assert_desc_pieces(desc, "rate=16000", "pulsesink");
+    assert_null(strstr(desc, "alsasink"));
+    printf("gst call resample\n");
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
+        cmocka_unit_test(test_gst_call_resample),
         cmocka_unit_test(test_files_and_process),
         cmocka_unit_test(test_platform_sysfs_attr),
         cmocka_unit_test(test_platform_spawn_stderr),

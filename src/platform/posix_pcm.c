@@ -103,6 +103,8 @@ static void desktop_threads_stop(posix_state *st) {
 }
 
 static int desktop_threads_start(posix_state *st) {
+    uint8_t buf[320];
+    int n;
     if (st->desk != NULL || st->desk_on) {
         return -1;
     }
@@ -111,6 +113,10 @@ static int desktop_threads_start(posix_state *st) {
         return -1;
     }
     atomic_store(&st->desk_stop, 0);
+    n = desktop_read_chunk(st, buf);
+    if (n > 0) {
+        pcm_desktop_capture(st->desk, buf, (size_t)n);
+    }
     if (pthread_create(&st->desk_cap, NULL, desktop_capture_loop, st) != 0) {
         pcm_desktop_close(st->desk);
         st->desk = NULL;

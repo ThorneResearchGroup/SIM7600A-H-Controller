@@ -497,21 +497,6 @@ static void set_pcm_hz(session *s, int hz) {
     }
 }
 
-static void script_remove_at(session *s, int index) {
-    int n;
-    if (index < 0 || index >= s->script_n) {
-        return;
-    }
-    n = s->script_n - index - 1;
-    if (n > 0) {
-        memmove(&s->script[index], &s->script[index + 1], (size_t)n * sizeof s->script[0]);
-    }
-    s->script_n--;
-    if (s->script_i > index) {
-        s->script_i--;
-    }
-}
-
 static int pcm_frm_line_value(const char *line) {
     const char *p;
     char *end = NULL;
@@ -540,7 +525,6 @@ static int pcm_frm_line_value(const char *line) {
 
 int note_pcm_frm_line(session *s, const char *line) {
     int value;
-    int i;
     const char *cmd;
     if (s == NULL || s->script_i < 0 || s->script_i >= s->script_n) {
         return 0;
@@ -553,21 +537,7 @@ int note_pcm_frm_line(session *s, const char *line) {
     if (value < 0) {
         return 0;
     }
-    if (value == 1) {
-        for (i = s->script_i + 1; i < s->script_n; i++) {
-            if (sim_eq(s->script[i].cmd, "AT+CPCMBANDWIDTH=1,1")) {
-                sim_copy(s->script[i].cmd, sizeof s->script[i].cmd, "AT+CPCMBANDWIDTH=0,0");
-            }
-        }
-        for (i = s->script_n - 1; i > s->script_i; i--) {
-            if (sim_eq(s->script[i].cmd, pcm_frm_command())) {
-                script_remove_at(s, i);
-            }
-        }
-        s->pcm_saw_16 = 1;
-        set_pcm_hz(s, 16000);
-        return 1;
-    }
+    /* +CPCMFRM: 1 is 16 kHz and is not kept. The call stays on the 8 kHz script. */
     s->pcm_saw_16 = 0;
     set_pcm_hz(s, 8000);
     return 1;

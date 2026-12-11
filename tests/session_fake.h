@@ -51,6 +51,7 @@ typedef struct {
     int pcm_frm_query;
     int pcm_rate;
     int next_error;
+    int withhold_ok;
     int cnmi_fail;
     int next_no_carrier;
     int pcm_short;

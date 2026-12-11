@@ -170,6 +170,10 @@ static int inject_held(const fake_io *fake) {
 }
 
 void reply_for(fake_io *fake, const char *cmd) {
+    if (fake->withhold_ok > 0) {
+        fake->withhold_ok--;
+        return;
+    }
     if (fake->next_error) {
         fake->next_error = 0;
         queue_text(fake, "\r\nERROR\r\n");

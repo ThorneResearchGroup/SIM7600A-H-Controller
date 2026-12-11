@@ -295,6 +295,9 @@ int session_wait(session *s, int timeout_ms) {
         return 0;
     }
     rc = s->io.wait_fd(s->io.ctx, s->fd, timeout_ms);
+    if (rc < 0) {
+        return 0;
+    }
     if (rc == 0) {
         return 1;
     }
@@ -315,7 +318,7 @@ unsigned session_rev(const session *s) {
 }
 
 const char *session_sms_cnmi(void) {
-    return "AT+CNMI=2,2,0,0,0";
+    return "AT+CNMI=2,2,0,1,0";
 }
 
 const char *session_payload(const session *s, size_t *len) {

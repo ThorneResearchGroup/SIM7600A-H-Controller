@@ -136,7 +136,7 @@ sim_status gsm7_to_utf8(const uint8_t *septets, size_t count, char *out, size_t 
 }
 
 int gsm7_can(const char *text) {
-    uint8_t buf[400];
+    uint8_t buf[1600];
     size_t count = 0;
     if (text == NULL) {
         return 0;
@@ -166,6 +166,9 @@ sim_status gsm7_pack(const uint8_t *septets, size_t count, uint8_t *out, size_t 
         }
     }
     if (bits > 0) {
+        if ((count % 8) == 7) {
+            bitbuf |= (unsigned)0x0d << bits;
+        }
         if (o >= cap) {
             return SIM_TRUNCATED;
         }

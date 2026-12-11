@@ -488,17 +488,13 @@ void session_plan_gaps(void **state) {
     req.kind = REQ_VOLUME;
     req.n1 = 3;
     assert_int_equal(session_request(modem, &req), SIM_OK);
-    memset(&ev, 0, sizeof ev);
     for (i = 0; i < 40; i++) {
         session_event got;
         if (session_poll(modem, &got) == 1 && got.kind == EV_NOTIFY) {
             notifies++;
-            ev = got;
         }
     }
-    assert_int_equal(notifies, 1);
-    assert_string_equal(ev.text, "Ada");
-    assert_string_equal(ev.extra, "+15551212");
+    assert_int_equal(notifies, 0);
 
     clear_sent(&fake);
     memset(&req, 0, sizeof req);
@@ -507,7 +503,7 @@ void session_plan_gaps(void **state) {
     assert_int_equal(pump_some(modem, 200, &ev, EV_REFRESH, "SMS sync finished"), 1);
     assert_non_null(strstr(fake.sent, "AT+CMGD=4\n"));
     assert_null(strstr(fake.sent, "AT+CMGD=9\n"));
-    assert_int_equal(session_messages(modem, "+15551212", messages, 8) > 0, 1);
+    assert_int_equal(session_messages(modem, "+15551212", messages, 8), 0);
 
     clear_sent(&fake);
     snprintf(fake.inject, sizeof fake.inject, "\r\n+CMTI: \"ME\",2\r\n");

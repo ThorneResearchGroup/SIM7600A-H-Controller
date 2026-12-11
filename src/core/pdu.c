@@ -2,6 +2,7 @@
 
 #include "sim7600/text.h"
 
+#include <stdio.h>
 #include <string.h>
 
 static int alphabet_of(uint8_t dcs, int *cls) {
@@ -13,8 +14,18 @@ static int alphabet_of(uint8_t dcs, int *cls) {
         *cls = dcs & 0x03;
         return 7;
     }
+    if ((dcs & 0xf0) == 0xd0) {
+        return 7;
+    }
+    if ((dcs & 0xf0) == 0xe0) {
+        return 16;
+    }
     if ((dcs & 0xc0) == 0x00 || (dcs & 0xc0) == 0x40) {
-        int alpha = (dcs >> 2) & 0x03;
+        int alpha;
+        if ((dcs & 0x20) != 0) {
+            return -1;
+        }
+        alpha = (dcs >> 2) & 0x03;
         if ((dcs & 0x10) != 0) {
             *cls = dcs & 0x03;
         }
@@ -142,6 +153,35 @@ static void udh_to_septets(const uint8_t *udh, size_t udh_len, uint8_t *sept, si
     *n = ns;
 }
 
+static uint8_t next_concat_ref(void) {
+    static uint8_t ref = 0;
+    ref++;
+    if (ref == 0) {
+        ref = 1;
+    }
+    return ref;
+}
+
+static size_t part_chunk(int alphabet, const uint8_t *septets, const uint8_t *ucs, size_t offset, size_t remain,
+                         size_t limit, int last) {
+    size_t chunk = remain;
+    if (!last && chunk > limit) {
+        chunk = limit;
+        if (alphabet == 7) {
+            if (chunk > 0 && septets[offset + chunk - 1] == 0x1b) {
+                chunk--;
+            }
+        } else if (chunk > 0) {
+            size_t bi = (offset + chunk - 1) * 2;
+            uint16_t cu = (uint16_t)((ucs[bi] << 8) | ucs[bi + 1]);
+            if (cu >= 0xd800 && cu <= 0xdbff) {
+                chunk--;
+            }
+        }
+    }
+    return chunk;
+}
+
 static void one_submit(const char *number, int report, int udhi, int alphabet, const uint8_t *ud,
                        size_t ud_octets, int udl, char *hex) {
     uint8_t addr[16];
@@ -195,54 +235,59 @@ sim_status pdu_build_submits(const char *number, const char *utf8, int report, c
         (void)utf16be_from_utf8(utf8, ucs, sizeof ucs, &total);
         limit = parts == 1 ? 70 : 67;
     }
-    for (i = 0; i < parts; i++) {
-        size_t offset = (size_t)i * (size_t)limit;
-        size_t chunk = total - offset;
-        uint8_t ud[200];
-        size_t ud_n = 0;
-        int udl;
-        int udhi = parts > 1;
-        if (chunk > (size_t)limit) {
-            chunk = (size_t)limit;
+    {
+        uint8_t ref = parts > 1 ? next_concat_ref() : 0;
+        size_t offset = 0;
+        for (i = 0; i < parts; i++) {
+            size_t remain = total - offset;
+            size_t chunk = part_chunk(info.alphabet, septets, ucs, offset, remain, (size_t)limit, i + 1 == parts);
+            uint8_t ud[200];
+            size_t ud_n = 0;
+            int udl;
+            int udhi = parts > 1;
+            if (chunk == 0 || chunk > remain) {
+                return SIM_ERR;
+            }
+            if (udhi && info.alphabet == 7) {
+                uint8_t udh[6];
+                uint8_t head[8];
+                size_t head_n = 0;
+                uint8_t all[180];
+                size_t all_n;
+                udh[0] = 0x05;
+                udh[1] = 0x00;
+                udh[2] = 0x03;
+                udh[3] = ref;
+                udh[4] = (uint8_t)parts;
+                udh[5] = (uint8_t)(i + 1);
+                udh_to_septets(udh, 6, head, &head_n);
+                memcpy(all, head, head_n);
+                memcpy(all + head_n, septets + offset, chunk);
+                all_n = head_n + chunk;
+                (void)gsm7_pack(all, all_n, ud, sizeof ud, &ud_n);
+                udl = (int)all_n;
+            } else if (udhi) {
+                size_t bytes = chunk * 2;
+                ud[0] = 0x05;
+                ud[1] = 0x00;
+                ud[2] = 0x03;
+                ud[3] = ref;
+                ud[4] = (uint8_t)parts;
+                ud[5] = (uint8_t)(i + 1);
+                memcpy(ud + 6, ucs + offset * 2, bytes);
+                ud_n = 6 + bytes;
+                udl = (int)ud_n;
+            } else if (info.alphabet == 7) {
+                (void)gsm7_pack(septets, chunk, ud, sizeof ud, &ud_n);
+                udl = (int)chunk;
+            } else {
+                ud_n = chunk * 2;
+                memcpy(ud, ucs + offset * 2, ud_n);
+                udl = (int)ud_n;
+            }
+            one_submit(normalized, report, udhi, info.alphabet, ud, ud_n, udl, hex[i]);
+            offset += chunk;
         }
-        if (udhi && info.alphabet == 7) {
-            uint8_t udh[6];
-            uint8_t head[8];
-            size_t head_n = 0;
-            uint8_t all[180];
-            size_t all_n;
-            udh[0] = 0x05;
-            udh[1] = 0x00;
-            udh[2] = 0x03;
-            udh[3] = 0x42;
-            udh[4] = (uint8_t)parts;
-            udh[5] = (uint8_t)(i + 1);
-            udh_to_septets(udh, 6, head, &head_n);
-            memcpy(all, head, head_n);
-            memcpy(all + head_n, septets + offset, chunk);
-            all_n = head_n + chunk;
-            (void)gsm7_pack(all, all_n, ud, sizeof ud, &ud_n);
-            udl = (int)all_n;
-        } else if (udhi) {
-            size_t bytes = chunk * 2;
-            ud[0] = 0x05;
-            ud[1] = 0x00;
-            ud[2] = 0x03;
-            ud[3] = 0x42;
-            ud[4] = (uint8_t)parts;
-            ud[5] = (uint8_t)(i + 1);
-            memcpy(ud + 6, ucs + offset * 2, bytes);
-            ud_n = 6 + bytes;
-            udl = (int)ud_n;
-        } else if (info.alphabet == 7) {
-            (void)gsm7_pack(septets, chunk, ud, sizeof ud, &ud_n);
-            udl = (int)chunk;
-        } else {
-            ud_n = chunk * 2;
-            memcpy(ud, ucs, ud_n);
-            udl = (int)ud_n;
-        }
-        one_submit(normalized, report, udhi, info.alphabet, ud, ud_n, udl, hex[i]);
     }
     *count = parts;
     return SIM_OK;
@@ -289,6 +334,21 @@ static sim_status decode_number(const uint8_t *raw, size_t raw_n, size_t *used, 
     octets = (digits + 1) / 2;
     if (2 + octets > raw_n || digits > 15) {
         return SIM_TRUNCATED;
+    }
+    if (type == 0xd0) {
+        size_t sept_n = (digits * 4) / 7;
+        uint8_t sept[32];
+        if (sept_n > sizeof sept) {
+            return SIM_TRUNCATED;
+        }
+        if (sept_n > 0 && gsm7_unpack(raw + 2, octets, sept_n, sept, sizeof sept) != SIM_OK) {
+            return SIM_TRUNCATED;
+        }
+        if (gsm7_to_utf8(sept_n == 0 ? NULL : sept, sept_n, number, SIM_NUM_MAX) != SIM_OK) {
+            return SIM_DENIED;
+        }
+        *used = 2 + octets;
+        return SIM_OK;
     }
     if (type == 0x91) {
         number[o++] = '+';
@@ -352,6 +412,49 @@ static void parse_udh(const uint8_t *ud, size_t ud_n, pdu_message *out, size_t *
     *skip_septets = (header * 8 + 6) / 7;
 }
 
+static void write_scts(const uint8_t ts[7], char *out, size_t n) {
+    int fields[6];
+    int i;
+    int year;
+    int qlo;
+    int qhi;
+    int quarters;
+    int tzh;
+    int tzm;
+    int sign;
+    if (out == NULL || n == 0) {
+        return;
+    }
+    out[0] = '\0';
+    for (i = 0; i < 6; i++) {
+        int lo = ts[i] & 0x0f;
+        int hi = (ts[i] >> 4) & 0x0f;
+        if (lo > 9 || hi > 9) {
+            return;
+        }
+        fields[i] = lo * 10 + hi;
+    }
+    qlo = ts[6] & 0x07;
+    qhi = (ts[6] >> 4) & 0x0f;
+    if (qlo > 9 || qhi > 9) {
+        return;
+    }
+    sign = (ts[6] & 0x08) != 0 ? -1 : 1;
+    quarters = qlo * 10 + qhi;
+    tzh = quarters / 4;
+    tzm = (quarters % 4) * 15;
+    year = fields[0] + (fields[0] >= 80 ? 1900 : 2000);
+    if (sign < 0) {
+        snprintf(out, n, "%04d-%02d-%02dT%02d:%02d:%02d-%02d:%02d", year, fields[1], fields[2], fields[3], fields[4],
+                 fields[5], tzh, tzm);
+    } else if (tzh == 0 && tzm == 0) {
+        snprintf(out, n, "%04d-%02d-%02dT%02d:%02d:%02dZ", year, fields[1], fields[2], fields[3], fields[4], fields[5]);
+    } else {
+        snprintf(out, n, "%04d-%02d-%02dT%02d:%02d:%02d+%02d:%02d", year, fields[1], fields[2], fields[3], fields[4],
+                 fields[5], tzh, tzm);
+    }
+}
+
 sim_status pdu_decode(const char *hex, pdu_message *out) {
     uint8_t raw[400];
     size_t raw_n = 0;
@@ -396,25 +499,30 @@ sim_status pdu_decode(const char *hex, pdu_message *out) {
     if (mti == 0x02) {
         uint8_t status;
         out->kind = 1;
+        if (pos >= raw_n) {
+            return SIM_TRUNCATED;
+        }
         out->mr = raw[pos++];
-        if (decode_number(raw + pos, raw_n - pos, &addr_used, out->number) != SIM_OK) {
+        if (pos >= raw_n || decode_number(raw + pos, raw_n - pos, &addr_used, out->number) != SIM_OK) {
             return SIM_TRUNCATED;
         }
         pos += addr_used;
-        if (pos + 7 + 7 + 1 > raw_n) {
+        if (pos > raw_n || raw_n - pos < 15) {
             return SIM_TRUNCATED;
         }
+        write_scts(raw + pos, out->service_time, sizeof out->service_time);
         pos += 14;
         status = raw[pos];
         out->status_code = status;
-        out->status_ok = status == 0;
+        out->status_ok = status == 0x00;
+        out->status_pending = status >= 0x20 && status <= 0x3f;
         return SIM_OK;
     }
     if (mti != 0x00 && mti != 0x01) {
         out->kind = 2;
         return SIM_OK;
     }
-    out->kind = 0;
+    out->kind = mti == 0x01 ? 2 : 0;
     if (mti == 0x01) {
         if (pos >= raw_n) {
             return SIM_TRUNCATED;
@@ -435,6 +543,7 @@ sim_status pdu_decode(const char *hex, pdu_message *out) {
         if (pos + 7 > raw_n) {
             return SIM_TRUNCATED;
         }
+        write_scts(raw + pos, out->service_time, sizeof out->service_time);
         pos += 7;
     }
     if (pos >= raw_n) {

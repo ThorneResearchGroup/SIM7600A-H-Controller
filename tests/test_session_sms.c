@@ -17,6 +17,7 @@
 #include "sim7600/text.h"
 
 #include "session_fake.h"
+#include "../src/core/session_internal.h"
 
 void test_session_sms(void **state) {
     fake_io fake;
@@ -86,6 +87,116 @@ void test_session_sms(void **state) {
     assert_string_equal(messages[0].status, "sent");
     assert_string_equal(messages[0].body, "hello");
     assert_string_equal(messages[0].refs, "7");
+
+    {
+        uint8_t frame[32];
+        uint8_t sept[8];
+        uint8_t packed[8];
+        char pdu_hex[80];
+        char cds[160];
+        size_t nsept = 0;
+        size_t npack = 0;
+        int ids[32];
+        int slot;
+        memset(frame, 0, sizeof frame);
+        frame[1] = 0x00;
+        frame[2] = 0x08;
+        frame[3] = 0x91;
+        frame[4] = 0x51;
+        frame[5] = 0x55;
+        frame[6] = 0x00;
+        frame[7] = 0x20;
+        frame[10] = 0x42;
+        frame[11] = 0x30;
+        frame[12] = 0x51;
+        frame[13] = 0x41;
+        frame[14] = 0x03;
+        frame[15] = 0x54;
+        assert_int_equal(gsm7_from_utf8("hello", sept, sizeof sept, &nsept), SIM_OK);
+        assert_int_equal(gsm7_pack(sept, nsept, packed, sizeof packed, &npack), SIM_OK);
+        frame[17] = (uint8_t)npack;
+        memcpy(frame + 18, packed, npack);
+        assert_int_equal(hex_encode(frame, 18 + npack, pdu_hex, sizeof pdu_hex), SIM_OK);
+        snprintf(fake.inject, sizeof fake.inject, "\r\n+CMT: ,%d\r\n%s\r\n", (int)(strlen(pdu_hex) / 2), pdu_hex);
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_VOLUME;
+        req.n1 = 3;
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        for (spins = 0; spins < 40; spins++) {
+            session_poll(modem, &ev);
+            if (session_messages(modem, "+15550002", messages, 4) == 1) {
+                break;
+            }
+        }
+        assert_int_equal(session_messages(modem, "+15550002", messages, 4), 1);
+        assert_string_equal(messages[0].direction, "in");
+        assert_string_equal(messages[0].created, "2024-03-15T14:30:45Z");
+        assert_string_equal(messages[0].body, "hello");
+
+        {
+            char submit[2][400];
+            int scount = 0;
+            assert_int_equal(pdu_build_submits("+15550003", "hello", 0, submit, &scount), SIM_OK);
+            snprintf(fake.inject, sizeof fake.inject, "\r\n+CMT: ,%d\r\n%s\r\n", (int)(strlen(submit[0]) / 2), submit[0]);
+            memset(&req, 0, sizeof req);
+            req.kind = REQ_VOLUME;
+            req.n1 = 3;
+            assert_int_equal(session_request(modem, &req), SIM_OK);
+            for (spins = 0; spins < 30; spins++) {
+                session_poll(modem, &ev);
+            }
+            assert_int_equal(session_messages(modem, "+15550003", messages, 4), 0);
+        }
+
+        memset(frame, 0, sizeof frame);
+        frame[1] = 0x02;
+        frame[2] = 0x07;
+        frame[3] = 0x08;
+        frame[4] = 0x91;
+        frame[5] = 0x51;
+        frame[6] = 0x55;
+        frame[7] = 0x21;
+        frame[8] = 0x21;
+        frame[23] = 0x20;
+        assert_int_equal(hex_encode(frame, 24, cds, sizeof cds), SIM_OK);
+        snprintf(fake.inject, sizeof fake.inject, "\r\n+CDS: 24\r\n%s\r\n", cds);
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_VOLUME;
+        req.n1 = 3;
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        for (spins = 0; spins < 40; spins++) {
+            session_poll(modem, &ev);
+        }
+        assert_int_equal(session_messages(modem, "+15551212", messages, 4), 1);
+        assert_string_equal(messages[0].status, "sent");
+        assert_string_equal(messages[0].refs, "7");
+        assert_string_equal(messages[0].direction, "out");
+
+        for (slot = 0; slot < 32; slot++) {
+            modem->reports[slot].live = 1;
+            modem->reports[slot].id = 500 + slot;
+            sim_copy(modem->reports[slot].refs, sizeof modem->reports[slot].refs, "3");
+            ids[slot] = modem->reports[slot].id;
+        }
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_SEND_SMS;
+        sim_copy(req.text, sizeof req.text, "again");
+        sim_copy(req.extra, sizeof req.extra, "+15550009");
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        for (spins = 0; spins < 200; spins++) {
+            session_poll(modem, &ev);
+            if (session_messages(modem, "+15550009", messages, 4) == 1 && strcmp(messages[0].status, "sent") == 0) {
+                break;
+            }
+        }
+        assert_int_equal(session_messages(modem, "+15550009", messages, 4), 1);
+        for (slot = 0; slot < 32; slot++) {
+            assert_int_equal(modem->reports[slot].live, 1);
+            assert_int_equal((int)modem->reports[slot].id, ids[slot]);
+            assert_string_equal(modem->reports[slot].refs, "3");
+        }
+    }
+
     memset(&req, 0, sizeof req);
     req.kind = REQ_QUIT;
     session_request(modem, &req);

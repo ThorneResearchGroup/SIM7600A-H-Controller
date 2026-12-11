@@ -99,7 +99,22 @@ sim7600_instrument(sim7600_platform)
 
 enable_testing()
 
-add_executable(test_foundation tests/test_foundation.c)
+add_executable(test_foundation
+    tests/test_foundation.c
+    tests/foundation_fake.c
+    tests/test_strings.c
+    tests/test_text.c
+    tests/test_config_and_log.c
+    tests/test_pdu_and_sms.c
+    tests/test_foundation_plan_gaps.c
+    tests/test_store.c
+    tests/test_foundation_branch_cover.c
+    tests/test_foundation_store_edges.c
+    tests/test_same_number.c
+    tests/test_voicemail_wav.c
+    tests/test_chime_and_audio_default.c
+    tests/test_mms_picture.c
+    tests/test_mms_send.c)
 target_link_libraries(test_foundation PRIVATE sim7600_core PkgConfig::CMOCKA)
 add_test(NAME test_foundation COMMAND test_foundation)
 

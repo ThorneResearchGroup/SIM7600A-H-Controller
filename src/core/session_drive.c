@@ -116,10 +116,35 @@ static int pop_request(session *s, sim_request *req) {
     return 1;
 }
 
+static int take_end_call(session *s) {
+    sim_request req;
+    int kind;
+    if (s->req_count <= 0) {
+        return 0;
+    }
+    kind = s->reqs[s->req_head].kind;
+    if (kind != REQ_HANGUP && kind != REQ_DECLINE) {
+        return 0;
+    }
+    if (!pop_request(s, &req)) {
+        return 0;
+    }
+    /* Drop the pending command only. The AT port stays open. */
+    if (s->at != NULL) {
+        at_reset(s->at);
+    }
+    start_one(s, &req);
+    memset(&req, 0, sizeof req);
+    return 1;
+}
+
 static void drive(session *s) {
     if (s->phase == PH_WAIT) {
         at_event ev;
         int rc;
+        if (take_end_call(s)) {
+            return;
+        }
         if (s->at == NULL) {
             return;
         }

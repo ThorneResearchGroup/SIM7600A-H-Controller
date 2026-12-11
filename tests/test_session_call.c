@@ -21,6 +21,7 @@
 
 #pragma message "pcm reg gate"
 #pragma message "pcm rate match"
+#pragma message "call stays 8 khz"
 
 static int count_text(const char *hay, const char *needle) {
     int n = 0;
@@ -823,15 +824,17 @@ static void exercise_pcm_rate(void) {
     assert_int_equal(info.connected, 1);
     assert_int_equal(info.call_state, 2);
     qry = strstr(fake.sent, "AT+CPCMFRM?\n");
-    bw = strstr(fake.sent, "AT+CPCMBANDWIDTH=0,0\n");
+    bw = strstr(fake.sent, "AT+CPCMBANDWIDTH=1,1\n");
+    frm = strstr(fake.sent, "AT+CPCMFRM=0\n");
     reg = strstr(fake.sent, "AT+CPCMREG=1\n");
     assert_non_null(qry);
     assert_non_null(bw);
+    assert_non_null(frm);
     assert_non_null(reg);
-    assert_true(qry < bw && bw < reg);
-    assert_null(strstr(fake.sent, "AT+CPCMFRM=0"));
+    assert_true(qry < bw && bw < frm && frm < reg);
+    assert_null(strstr(fake.sent, "AT+CPCMBANDWIDTH=0,0"));
     assert_null(strstr(fake.sent, "AT+CPCMFRM=1"));
-    assert_int_equal(fake.pcm_rate, 16000);
+    assert_int_equal(fake.pcm_rate, 8000);
     fake.pcm_mic_set = 1;
     fake.pcm_mic_sample = 20000;
     fake.pcm_from_dev = 0;
@@ -839,17 +842,17 @@ static void exercise_pcm_rate(void) {
     fake.pcm_to_dev = 0;
     fake.pcm_last_n = 0;
     fake.pcm_acc_n = 0;
-    assert_int_equal(session_pcm_uplink(modem, NULL), 640);
-    assert_int_equal(fake.pcm_from_dev, 640);
-    assert_int_equal(fake.pcm_to_modem, 640);
-    assert_int_equal(fake.pcm_last_n, 640);
+    assert_int_equal(session_pcm_uplink(modem, NULL), 320);
+    assert_int_equal(fake.pcm_from_dev, 320);
+    assert_int_equal(fake.pcm_to_modem, 320);
+    assert_int_equal(fake.pcm_last_n, 320);
     assert_int_equal(le_sample_at(fake.pcm_last), 20000);
-    fill_le_frame(modem_frame, 640, 1000);
-    assert_int_equal(session_on_pcm(modem, modem_frame, 640), 640);
-    assert_int_equal(fake.pcm_to_dev, 640);
-    assert_int_equal(fake.pcm_played_n, 640);
+    fill_le_frame(modem_frame, 320, 1000);
+    assert_int_equal(session_on_pcm(modem, modem_frame, 320), 320);
+    assert_int_equal(fake.pcm_to_dev, 320);
+    assert_int_equal(fake.pcm_played_n, 320);
     assert_int_equal(le_sample_at(fake.pcm_played), 1000);
-    assert_memory_equal(fake.pcm_played, modem_frame, 640);
+    assert_memory_equal(fake.pcm_played, modem_frame, 320);
     clear_sent(&fake);
     hangup_settled(modem, &fake);
     assert_null(strstr(fake.sent, "AT+CPCMFRM"));
@@ -859,12 +862,12 @@ static void exercise_pcm_rate(void) {
     assert_true(fd >= 0);
     got = read(fd, disk, sizeof disk);
     close(fd);
-    assert_int_equal((int)got, 44 + 640);
+    assert_int_equal((int)got, 44 + 320);
     assert_int_equal((int)(disk[22] | (disk[23] << 8)), 1);
-    assert_int_equal((int)(disk[24] | (disk[25] << 8) | (disk[26] << 16) | (disk[27] << 24)), 16000);
-    assert_int_equal((int)(disk[28] | (disk[29] << 8) | (disk[30] << 16) | (disk[31] << 24)), 32000);
+    assert_int_equal((int)(disk[24] | (disk[25] << 8) | (disk[26] << 16) | (disk[27] << 24)), 8000);
+    assert_int_equal((int)(disk[28] | (disk[29] << 8) | (disk[30] << 16) | (disk[31] << 24)), 16000);
     assert_int_equal((int)(disk[34] | (disk[35] << 8)), 16);
-    assert_memory_equal(disk + 44, modem_frame, 640);
+    assert_memory_equal(disk + 44, modem_frame, 320);
     remove(path);
 
     fake.pcm_frm_query = 2;
@@ -980,16 +983,68 @@ static void exercise_pcm_rate(void) {
     assert_int_equal(errors, 0);
     assert_int_equal(info.connected, 1);
     assert_int_equal(info.call_state, 2);
-    assert_non_null(strstr(fake.sent, "AT+CPCMBANDWIDTH=0,0\n"));
-    assert_null(strstr(fake.sent, "AT+CPCMFRM=0"));
+    assert_non_null(strstr(fake.sent, "AT+CPCMBANDWIDTH=1,1\n"));
+    assert_non_null(strstr(fake.sent, "AT+CPCMFRM=0\n"));
+    assert_null(strstr(fake.sent, "AT+CPCMBANDWIDTH=0,0"));
     assert_null(strstr(fake.sent, "AT+CPCMFRM=1"));
-    assert_int_equal(fake.pcm_rate, 16000);
+    assert_int_equal(fake.pcm_rate, 8000);
     hangup_settled(modem, &fake);
 
     session_free(modem);
     snprintf(path, sizeof path, "%s/voicemail", vm_root);
     rmdir(path);
     rmdir(vm_root);
+}
+
+static void exercise_hangup_while_pending(void) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    session *modem;
+    sim_request req;
+    session_event ev;
+    memset(&fake, 0, sizeof fake);
+    arm_platform(&io, &fake);
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+    fake.withhold_ok = 1;
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HANDSET;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    assert_int_equal(session_poll(modem, &ev), 0);
+    assert_non_null(strstr(fake.sent, "AT+CFUN?\n"));
+    assert_null(strstr(fake.sent, "AT+CNMP?"));
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_VOLUME;
+    req.n1 = 3;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    assert_int_equal(session_poll(modem, &ev), 0);
+    assert_null(strstr(fake.sent, "AT+CLVL"));
+    session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    arm_platform(&io, &fake);
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+    fake.withhold_ok = 1;
+    fake.now = 0;
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HANDSET;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    assert_int_equal(session_poll(modem, &ev), 0);
+    assert_non_null(strstr(fake.sent, "AT+CFUN?\n"));
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HANGUP;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    assert_null(strstr(fake.sent, "AT+CHUP"));
+    session_poll(modem, &ev);
+    assert_non_null(strstr(fake.sent, "AT+CHUP\n"));
+    assert_int_equal((int)fake.now, 0);
+    session_free(modem);
 }
 
 void session_call_control(void **state) {
@@ -999,4 +1054,5 @@ void session_call_control(void **state) {
     exercise_call_control(1);
     exercise_call_control(0);
     exercise_pcm_rate();
+    exercise_hangup_while_pending();
 }

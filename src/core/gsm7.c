@@ -2,58 +2,167 @@
 
 #include "sim7600/text.h"
 
+#include <osmocom/gsm/gsm_utils.h>
+
 #include <string.h>
 
-static const uint16_t kGsm[128] = {
-    0x0040, 0x00A3, 0x0024, 0x00A5, 0x00E8, 0x00E9, 0x00F9, 0x00EC,
-    0x00F2, 0x00C7, 0x000A, 0x00D8, 0x00F8, 0x000D, 0x00C5, 0x00E5,
-    0x0394, 0x005F, 0x03A6, 0x0393, 0x039B, 0x03A9, 0x03A0, 0x03A8,
-    0x03A3, 0x0398, 0x039E, 0x0000, 0x00C6, 0x00E6, 0x00DF, 0x00C9,
-    0x0020, 0x0021, 0x0022, 0x0023, 0x00A4, 0x0025, 0x0026, 0x0027,
-    0x0028, 0x0029, 0x002A, 0x002B, 0x002C, 0x002D, 0x002E, 0x002F,
-    0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037,
-    0x0038, 0x0039, 0x003A, 0x003B, 0x003C, 0x003D, 0x003E, 0x003F,
-    0x00A1, 0x0041, 0x0042, 0x0043, 0x0044, 0x0045, 0x0046, 0x0047,
-    0x0048, 0x0049, 0x004A, 0x004B, 0x004C, 0x004D, 0x004E, 0x004F,
-    0x0050, 0x0051, 0x0052, 0x0053, 0x0054, 0x0055, 0x0056, 0x0057,
-    0x0058, 0x0059, 0x005A, 0x00C4, 0x00D6, 0x00D1, 0x00DC, 0x00A7,
-    0x00BF, 0x0061, 0x0062, 0x0063, 0x0064, 0x0065, 0x0066, 0x0067,
-    0x0068, 0x0069, 0x006A, 0x006B, 0x006C, 0x006D, 0x006E, 0x006F,
-    0x0070, 0x0071, 0x0072, 0x0073, 0x0074, 0x0075, 0x0076, 0x0077,
-    0x0078, 0x0079, 0x007A, 0x00E4, 0x00F6, 0x00F1, 0x00FC, 0x00E0
-};
-
-static const uint8_t kExtSept[10] = {0x0A, 0x14, 0x28, 0x29, 0x2F, 0x3C, 0x3D, 0x3E, 0x40, 0x65};
-static const uint16_t kExtUni[10] = {0x000C, 0x005E, 0x007B, 0x007D, 0x005C, 0x005B, 0x007E, 0x005D, 0x007C, 0x20AC};
-
-static int basic_septet(uint32_t cp) {
-    int i;
-    for (i = 0; i < 128; i++) {
-        if (kGsm[i] != 0 && kGsm[i] == cp) {
-            return i;
-        }
+/* libosmogsm 1.11.0 does not round-trip these GSM 03.38 code points. */
+static int forced_septets(uint32_t cp, uint8_t out[2]) {
+    switch (cp) {
+    case 0x000C:
+        out[0] = 0x1B;
+        out[1] = 0x0A;
+        return 2;
+    case 0x00A4:
+        out[0] = 0x24;
+        return 1;
+    case 0x00A7:
+        out[0] = 0x5F;
+        return 1;
+    case 0x00BF:
+        out[0] = 0x60;
+        return 1;
+    case 0x0394:
+        out[0] = 0x10;
+        return 1;
+    case 0x0393:
+        out[0] = 0x13;
+        return 1;
+    case 0x039B:
+        out[0] = 0x14;
+        return 1;
+    case 0x0398:
+        out[0] = 0x19;
+        return 1;
+    case 0x039E:
+        out[0] = 0x1A;
+        return 1;
+    case 0x03A0:
+        out[0] = 0x16;
+        return 1;
+    case 0x03A3:
+        out[0] = 0x18;
+        return 1;
+    case 0x03A6:
+        out[0] = 0x12;
+        return 1;
+    case 0x03A8:
+        out[0] = 0x17;
+        return 1;
+    case 0x03A9:
+        out[0] = 0x15;
+        return 1;
+    case 0x20AC:
+        out[0] = 0x1B;
+        out[1] = 0x65;
+        return 2;
+    default:
+        return 0;
     }
-    return -1;
 }
 
-static int ext_septet(uint32_t cp) {
-    int i;
-    for (i = 0; i < 10; i++) {
-        if (kExtUni[i] == cp) {
-            return kExtSept[i];
-        }
+static uint32_t basic_override(uint8_t sept) {
+    switch (sept) {
+    case 0x0C:
+        return 0x00F8;
+    case 0x10:
+        return 0x0394;
+    case 0x12:
+        return 0x03A6;
+    case 0x13:
+        return 0x0393;
+    case 0x14:
+        return 0x039B;
+    case 0x15:
+        return 0x03A9;
+    case 0x16:
+        return 0x03A0;
+    case 0x17:
+        return 0x03A8;
+    case 0x18:
+        return 0x03A3;
+    case 0x19:
+        return 0x0398;
+    case 0x1A:
+        return 0x039E;
+    case 0x24:
+        return 0x00A4;
+    case 0x40:
+        return 0x00A1;
+    case 0x5B:
+        return 0x00C4;
+    case 0x5C:
+        return 0x00D6;
+    case 0x5D:
+        return 0x00D1;
+    case 0x5E:
+        return 0x00DC;
+    case 0x5F:
+        return 0x00A7;
+    case 0x60:
+        return 0x00BF;
+    case 0x7B:
+        return 0x00E4;
+    case 0x7C:
+        return 0x00F6;
+    case 0x7D:
+        return 0x00F1;
+    case 0x7E:
+        return 0x00FC;
+    default:
+        return 0;
     }
-    return -1;
 }
 
-static int ext_uni(uint8_t sept) {
-    int i;
-    for (i = 0; i < 10; i++) {
-        if (kExtSept[i] == sept) {
-            return kExtUni[i];
-        }
+static uint32_t basic_cp(uint8_t sept) {
+    uint8_t packed[2];
+    char latin[4];
+    int decoded;
+    uint32_t over = basic_override(sept);
+    if (gsm_septet_pack(packed, &sept, 1, 0) < 1) {
+        return over != 0 ? over : 0xFFFD;
     }
-    return -1;
+    decoded = gsm_7bit_decode_n(latin, sizeof latin, packed, 1);
+    if (over != 0) {
+        return over;
+    }
+    if (decoded != 1) {
+        return 0xFFFD;
+    }
+    return (unsigned char)latin[0];
+}
+
+static int extension_cp(uint8_t sept, uint32_t *cp) {
+    uint8_t pair[2];
+    uint8_t packed[4];
+    char latin[4];
+    int decoded;
+    pair[0] = 0x1B;
+    pair[1] = sept;
+    if (gsm_septet_pack(packed, pair, 2, 0) < 1) {
+        return 0;
+    }
+    decoded = gsm_7bit_decode_n(latin, sizeof latin, packed, 2);
+    if (sept == 0x65) {
+        *cp = 0x20AC;
+        return 1;
+    }
+    if (decoded != 1 || (unsigned char)latin[0] == 0xFF) {
+        return 0;
+    }
+    *cp = (unsigned char)latin[0];
+    return 1;
+}
+
+static int push_septets(uint8_t *septets, size_t cap, size_t *n, const uint8_t *raw, size_t raw_n) {
+    if (*n + raw_n > cap) {
+        return -1;
+    }
+    if (raw_n > 0) {
+        memcpy(septets + *n, raw, raw_n);
+    }
+    *n += raw_n;
+    return 0;
 }
 
 sim_status gsm7_from_utf8(const char *text, uint8_t *septets, size_t cap, size_t *count) {
@@ -66,29 +175,46 @@ sim_status gsm7_from_utf8(const char *text, uint8_t *septets, size_t cap, size_t
     while (text[i] != '\0') {
         uint32_t cp = 0;
         size_t adv = 0;
-        int basic;
-        int ext;
+        uint8_t forced[2];
+        int forced_n;
+        uint8_t packed[4];
+        uint8_t raw[4];
+        int octets = 0;
+        int encoded = 0;
         if (utf8_next(text + i, strlen(text + i), &cp, &adv) != 0) {
             return SIM_DENIED;
         }
         i += adv;
-        basic = basic_septet(cp);
-        if (basic >= 0) {
-            if (n >= cap) {
+        forced_n = forced_septets(cp, forced);
+        if (cp <= 0xFF) {
+            char latin[2];
+            latin[0] = (char)cp;
+            latin[1] = '\0';
+            encoded = gsm_7bit_encode_n(packed, sizeof packed, latin, &octets);
+        }
+        if (forced_n > 0) {
+            if (push_septets(septets, cap, &n, forced, (size_t)forced_n) != 0) {
                 return SIM_TRUNCATED;
             }
-            septets[n++] = (uint8_t)basic;
             continue;
         }
-        ext = ext_septet(cp);
-        if (ext < 0) {
+        if (cp > 0xFF || encoded <= 0 || encoded > 2 || octets <= 0 ||
+            gsm7_unpack(packed, (size_t)octets, (size_t)encoded, raw, sizeof raw) != SIM_OK) {
             return SIM_DENIED;
         }
-        if (n + 2 > cap) {
+        if (encoded == 1) {
+            if (basic_cp(raw[0]) != cp) {
+                return SIM_DENIED;
+            }
+        } else {
+            uint32_t ext = 0;
+            if (raw[0] != 0x1B || !extension_cp(raw[1], &ext) || ext != cp) {
+                return SIM_DENIED;
+            }
+        }
+        if (push_septets(septets, cap, &n, raw, (size_t)encoded) != 0) {
             return SIM_TRUNCATED;
         }
-        septets[n++] = 0x1B;
-        septets[n++] = (uint8_t)ext;
     }
     *count = n;
     return SIM_OK;
@@ -103,24 +229,23 @@ sim_status gsm7_to_utf8(const uint8_t *septets, size_t count, char *out, size_t 
     while (i < count) {
         uint32_t cp;
         int wrote;
+        if (septets[i] >= 0x80) {
+            i++;
+            continue;
+        }
         if (septets[i] == 0x1B) {
-            int uni;
             i++;
             if (i >= count) {
                 break;
             }
-            uni = ext_uni(septets[i]);
-            i++;
-            if (uni < 0) {
+            if (!extension_cp(septets[i], &cp)) {
+                i++;
                 continue;
             }
-            cp = (uint32_t)uni;
-        } else if (septets[i] < 128) {
-            cp = kGsm[septets[i]];
             i++;
         } else {
+            cp = basic_cp(septets[i]);
             i++;
-            continue;
         }
         wrote = utf8_encode(cp, out + o, out_n - o);
         if (wrote < 0) {
@@ -145,36 +270,27 @@ int gsm7_can(const char *text) {
 }
 
 sim_status gsm7_pack(const uint8_t *septets, size_t count, uint8_t *out, size_t cap, size_t *out_n) {
-    size_t i;
-    size_t o = 0;
-    unsigned bitbuf = 0;
-    int bits = 0;
+    size_t need;
+    int wrote;
     if (out_n == NULL || (septets == NULL && count > 0) || (out == NULL && cap > 0)) {
         return SIM_ERR;
     }
     *out_n = 0;
-    for (i = 0; i < count; i++) {
-        bitbuf |= (unsigned)(septets[i] & 0x7f) << bits;
-        bits += 7;
-        while (bits >= 8) {
-            if (o >= cap) {
-                return SIM_TRUNCATED;
-            }
-            out[o++] = (uint8_t)(bitbuf & 0xff);
-            bitbuf >>= 8;
-            bits -= 8;
-        }
+    if (count == 0) {
+        return SIM_OK;
     }
-    if (bits > 0) {
-        if ((count % 8) == 7) {
-            bitbuf |= (unsigned)0x0d << bits;
-        }
-        if (o >= cap) {
-            return SIM_TRUNCATED;
-        }
-        out[o++] = (uint8_t)(bitbuf & 0xff);
+    need = (count * 7 + 7) / 8;
+    if (need > cap) {
+        return SIM_TRUNCATED;
     }
-    *out_n = o;
+    wrote = gsm_septet_pack(out, septets, count, 0);
+    if (wrote < 0 || (size_t)wrote != need) {
+        return SIM_ERR;
+    }
+    if ((count % 8) == 7) {
+        out[wrote - 1] = (uint8_t)(out[wrote - 1] | (uint8_t)(0x0d << 1));
+    }
+    *out_n = (size_t)wrote;
     return SIM_OK;
 }
 

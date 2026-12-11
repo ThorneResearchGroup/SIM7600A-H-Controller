@@ -23,7 +23,7 @@ Debian, Ubuntu, or Raspberry Pi OS Bookworm. The code stays on the GTK 4.8 API.
 Packages:
 
 - `build-essential`, `cmake`, `pkg-config`, `gcc`
-- `libgtk-4-dev`, `libsqlite3-dev`, `libasound2-dev`, `libpulse-dev`, `libcmocka-dev`
+- `libgtk-4-dev`, `libsqlite3-dev`, `libasound2-dev`, `libpulse-dev`, `libcmocka-dev`, `libosmocore-dev`
 - `libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev`, `gstreamer1.0-plugins-base`, `gstreamer1.0-plugins-good`
 - `network-manager` (used when a data session should become the Pi's default route)
 

@@ -16,6 +16,7 @@ pkg_check_modules(ALSA REQUIRED IMPORTED_TARGET alsa)
 pkg_check_modules(PULSE REQUIRED IMPORTED_TARGET libpulse libpulse-simple)
 pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0 gstreamer-app-1.0)
 pkg_check_modules(CMOCKA REQUIRED IMPORTED_TARGET cmocka)
+pkg_check_modules(OSMOGSM REQUIRED IMPORTED_TARGET libosmogsm)
 
 add_library(sim7600_warnings INTERFACE)
 target_compile_options(sim7600_warnings INTERFACE
@@ -80,7 +81,7 @@ endfunction()
 
 add_library(sim7600_core STATIC ${SIM_CORE_SOURCES})
 target_include_directories(sim7600_core PUBLIC include)
-target_link_libraries(sim7600_core PUBLIC sim7600_warnings PkgConfig::SQLITE3 m)
+target_link_libraries(sim7600_core PUBLIC sim7600_warnings PkgConfig::SQLITE3 PkgConfig::OSMOGSM m)
 sim7600_instrument(sim7600_core)
 
 add_library(sim7600_platform STATIC

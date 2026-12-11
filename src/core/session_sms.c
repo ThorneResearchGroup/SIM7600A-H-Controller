@@ -1,0 +1,158 @@
+#define _XOPEN_SOURCE 700
+
+#include "session_internal.h"
+
+#include "sim7600/alloc.h"
+#include "sim7600/at.h"
+#include "sim7600/log.h"
+#include "sim7600/mm.h"
+#include "sim7600/mms.h"
+#include "sim7600/pdu.h"
+#include "sim7600/ports.h"
+#include "sim7600/sms.h"
+#include "sim7600/str.h"
+#include "sim7600/text.h"
+#include "sim7600/wav.h"
+
+#include <limits.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+static void on_status_report(session *s, const pdu_message *msg) {
+    int i;
+    for (i = 0; i < 8; i++) {
+        char status[16];
+        if (!s->reports[i].live || !refs_have(s->reports[i].refs, msg->mr)) {
+            continue;
+        }
+        if (sms_refs_apply(s->reports[i].refs, sizeof s->reports[i].refs, msg->mr, msg->status_ok, status,
+                           sizeof status) != SIM_OK) {
+            continue;
+        }
+        if (s->db != NULL) {
+            store_update_message(s->db, s->reports[i].id, status, s->reports[i].refs);
+        }
+        if (sim_eq(status, "delivered") || sim_eq(status, "failed")) {
+            s->reports[i].live = 0;
+        }
+        emit(s, EV_REFRESH, NULL, NULL, 0, 0, s->reports[i].id);
+        return;
+    }
+}
+
+static void on_deliver(session *s, const pdu_message *msg) {
+    char text[SIM_BODY_MAX];
+    int indexes[SIM_PARTS_MAX];
+    int nindex = 0;
+    int assembled;
+    int i;
+    assembled = sms_assemble(&s->assembly, msg, s->modem_index, text, sizeof text, indexes, &nindex);
+    s->modem_index = -1;
+    if (assembled == SMS_NEED) {
+        return;
+    }
+    if (assembled != SMS_DONE) {
+        emit(s, EV_ERROR, "A multipart SMS was dropped", NULL, 0, 0, 0);
+        return;
+    }
+    if (!msg->has_concat && mms_is_notification(msg->ud_raw, (size_t)msg->ud_raw_len, msg->dest_port)) {
+        begin_picture(s, msg, indexes, nindex);
+        return;
+    }
+    if (s->db != NULL && msg->number[0] != '\0') {
+        char when[40];
+        char who[SIM_NAME_MAX];
+        char line[128];
+        int64_t id = 0;
+        int focused = numbers_same(s->focus_peer, msg->number);
+        iso_now(s, when, sizeof when);
+        if (store_add_message(s->db, msg->number, "in", text, when, "received", 1, "", &id) == SIM_OK) {
+            store_set_unread(s->db, msg->number, focused ? 0 : 1);
+            log_sms_line(msg->number, strlen(text), line, sizeof line);
+            log_msg(s, line);
+            if (notify_should(focused)) {
+                contact_label(s, msg->number, who, sizeof who);
+                emit(s, EV_NOTIFY, who, msg->number, 0, 0, id);
+            }
+        }
+    }
+    if (s->sync_mem != 2) {
+        for (i = 0; i < nindex; i++) {
+            queue_push(s->delq, &s->del_n, MAINT_MAX, indexes[i]);
+        }
+    }
+    emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
+}
+
+void on_pdu(session *s, const char *hex) {
+    pdu_message msg;
+    if (pdu_decode(hex, &msg) != SIM_OK) {
+        return;
+    }
+    if (msg.kind == 1) {
+        on_status_report(s, &msg);
+        return;
+    }
+    on_deliver(s, &msg);
+}
+
+void finish_sms(session *s) {
+    char refs[64];
+    const char *status = "sent";
+    int count = s->sms_part;
+    refs[0] = '\0';
+    if (s->sms_failed) {
+        status = "failed";
+    }
+    if (count > 0) {
+        sms_refs_set(refs, sizeof refs, s->sms_mrs, count);
+    }
+    if (!s->sms_failed && count > 0) {
+        int i;
+        for (i = 0; i < 8; i++) {
+            if (s->reports[i].live) {
+                continue;
+            }
+            s->reports[i].live = 1;
+            s->reports[i].id = s->sms_id;
+            sim_copy(s->reports[i].refs, sizeof s->reports[i].refs, refs);
+            break;
+        }
+    }
+    if (s->db != NULL && s->sms_id > 0) {
+        store_update_message(s->db, s->sms_id, status, refs);
+    }
+    emit(s, EV_REFRESH, NULL, NULL, 0, 0, s->sms_id);
+    go_ready(s);
+}
+
+void send_first_cmgs(session *s) {
+    char cmd[64];
+    int len;
+    size_t hexlen;
+    s->sms_part = 0;
+    s->sms_failed = 0;
+    s->sms_mr_cur = -1;
+    len = cmgs_tpdu_len(s->sms_hex[0]);
+    if (len < 0) {
+        s->sms_failed = 1;
+        finish_sms(s);
+        return;
+    }
+    sim_fmt(cmd, sizeof cmd, "AT+CMGS=%d", len);
+    hexlen = strlen(s->sms_hex[0]);
+    commands_reset(s);
+    memcpy(s->payload, s->sms_hex[0], hexlen);
+    s->payload[hexlen] = 0x1a;
+    s->payload_len = (int)hexlen + 1;
+    if (script_add(s, cmd, TAG_CMGS, 60000) != 0) {
+        s->sms_failed = 1;
+        finish_sms(s);
+        return;
+    }
+    s->act = ACT_SMS_SEND;
+    send_step(s);
+}

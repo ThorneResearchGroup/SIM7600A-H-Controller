@@ -37,7 +37,14 @@ set(SIM_CORE_SOURCES
     src/core/mm.c
     src/core/cli.c
     src/core/modem.c
-    src/core/session.c
+    src/core/session_script.c
+    src/core/session_drive.c
+    src/core/session_http.c
+    src/core/session_call.c
+    src/core/session_mms.c
+    src/core/session_sms.c
+    src/core/session_at.c
+    src/core/session_connect.c
     src/core/chime.c
 )
 

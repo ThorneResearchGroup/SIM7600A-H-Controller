@@ -641,6 +641,7 @@ static void assert_desc_pieces(const char *desc, const char *rate, const char *s
     assert_non_null(strstr(desc, sink));
 }
 
+#pragma message "gst call resample"
 static void test_gst_call_resample(void **state) {
     char desc[8192];
     (void)state;

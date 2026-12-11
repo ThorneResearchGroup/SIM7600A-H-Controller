@@ -5,22 +5,24 @@
 #include "sim7600/mm.h"
 
 #pragma message "mm glib"
+#pragma message "mm root inhibit released"
 
 typedef struct {
     const char *chunks[40];
     int nchunks;
     int chunk_i;
-    int spawn_rc[2];
-    int spawn_pid[2];
-    int spawn_fd[2];
+    int spawn_rc[8];
+    int spawn_pid[8];
+    int spawn_fd[8];
     int spawn_i;
-    char seen[2][SIM_PATH_MAX];
-    int signals[6];
+    char seen[8][SIM_PATH_MAX];
+    int signals[8];
     int nsignals;
-    int waits[6];
+    int fail_signal_pid;
+    int waits[8];
     int nwaits;
     int wait_i;
-    int wait_ms[6];
+    int wait_ms[8];
     int nwait_ms;
     int closes;
     int last_fd;
@@ -48,7 +50,7 @@ static void join_argv(char *dst, size_t n, char *const argv[]) {
 static int fake_spawn(void *ctx, char *const argv[], int *pid, int *fd) {
     box *b = ctx;
     int i = b->spawn_i;
-    if (i >= 2) {
+    if (i >= 8) {
         return -1;
     }
     join_argv(b->seen[i], sizeof b->seen[i], argv);
@@ -90,9 +92,11 @@ static int fake_read(void *ctx, int fd, char *buf, size_t n) {
 
 static int fake_signal(void *ctx, int pid, int sig) {
     box *b = ctx;
-    (void)pid;
-    if (b->nsignals < 6) {
+    if (b->nsignals < 8) {
         b->signals[b->nsignals++] = sig;
+    }
+    if (b->fail_signal_pid != 0 && pid == b->fail_signal_pid) {
+        return -1;
     }
     return 0;
 }
@@ -103,7 +107,7 @@ static int fake_wait(void *ctx, int pid, int timeout_ms, int *status) {
     if (status != NULL) {
         *status = 0;
     }
-    if (b->nwait_ms < 6) {
+    if (b->nwait_ms < 8) {
         b->wait_ms[b->nwait_ms++] = timeout_ms;
     }
     if (b->wait_i >= b->nwaits) {
@@ -132,8 +136,12 @@ static void reset_box(box *b) {
     memset(b, 0, sizeof *b);
     b->spawn_pid[0] = 10;
     b->spawn_pid[1] = 11;
+    b->spawn_pid[2] = 12;
+    b->spawn_pid[3] = 13;
     b->spawn_fd[0] = 3;
     b->spawn_fd[1] = 4;
+    b->spawn_fd[2] = 5;
+    b->spawn_fd[3] = 6;
     b->waits[0] = 0;
     b->nwaits = 1;
 }
@@ -168,12 +176,16 @@ static void test_argv(void **state) {
     memset(big, 'p', 512);
     big[512] = '\0';
     assert_int_equal(mm_argv(0, big, arg, sizeof arg, argv, 5), SIM_ERR);
-    memset(arg, 'k', sizeof arg);
-    argv[0] = "keep";
-    assert_int_equal(mm_argv(0, "/sys/1-2", arg, sizeof arg, argv, 3), SIM_ERR);
-    assert_int_equal(mm_argv(1, "/sys/1-2", arg, sizeof arg, argv, 5), SIM_ERR);
-    assert_string_equal(argv[0], "keep");
-    assert_int_equal(arg[0], 'k');
+    assert_int_equal(mm_argv(0, "/sys/1-2", arg, sizeof arg, argv, 3), SIM_OK);
+    assert_string_equal(argv[0], "mmcli");
+    assert_string_equal(argv[1], "--inhibit-device=/sys/1-2");
+    assert_null(argv[2]);
+    assert_int_equal(mm_argv(1, "/sys/1-2", arg, sizeof arg, argv, 5), SIM_OK);
+    assert_string_equal(argv[0], "sudo");
+    assert_string_equal(argv[1], "-n");
+    assert_string_equal(argv[2], "mmcli");
+    assert_string_equal(argv[3], "--inhibit-device=/sys/1-2");
+    assert_null(argv[4]);
 }
 
 static void test_claim(void **state) {
@@ -181,6 +193,7 @@ static void test_claim(void **state) {
     platform io;
     mm_lease claim;
     char huge[513];
+    int i;
     (void)state;
     reset_box(&b);
     bind(&b, &io);
@@ -191,21 +204,160 @@ static void test_claim(void **state) {
     assert_int_equal(mm_claim(&io, NULL, &claim), SIM_ERR);
     assert_int_equal(mm_claim(&io, "", &claim), SIM_ERR);
     io.spawn = NULL;
+    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_ERR);
+    io.spawn = fake_spawn;
     io.read_fd = NULL;
+    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_ERR);
+    io.read_fd = fake_read;
     io.signal_pid = NULL;
+    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_ERR);
+    io.signal_pid = fake_signal;
     io.wait_pid = NULL;
+    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_ERR);
+    io.wait_pid = fake_wait;
+
     memset(huge, 'u', 512);
     huge[512] = '\0';
-    assert_int_equal(mm_claim(&io, huge, &claim), SIM_OK);
-    assert_int_equal(claim.held, 1);
-    assert_int_equal(claim.pid, -1);
-    assert_int_equal(claim.fd, -1);
+    assert_int_equal(mm_claim(&io, huge, &claim), SIM_ERR);
+    assert_int_equal(claim.held, 0);
     assert_int_equal(b.spawn_i, 0);
+    assert_int_equal(b.nsignals, 0);
+
+    reset_box(&b);
+    bind(&b, &io);
+    b.spawn_rc[0] = -1;
+    b.spawn_pid[0] = 40;
+    b.spawn_fd[0] = 7;
+    b.chunks[0] = "successfully inhibited";
+    b.nchunks = 1;
+    assert_int_equal(mm_claim(&io, "/sys/devices/1-2", &claim), SIM_OK);
+    assert_int_equal(claim.held, 1);
+    assert_int_equal(claim.pid, 11);
+    assert_int_equal(claim.fd, 4);
+    assert_string_equal(b.seen[0], "mmcli --inhibit-device=/sys/devices/1-2");
+    assert_string_equal(b.seen[1], "sudo -n mmcli --inhibit-device=/sys/devices/1-2");
+    assert_int_equal(b.signals[0], 2);
+    assert_int_equal(b.closes, 1);
+    assert_int_equal(b.last_fd, 7);
+    assert_int_equal(b.spawn_i, 2);
+
+    reset_box(&b);
+    bind(&b, &io);
+    b.spawn_pid[0] = -1;
+    b.chunks[0] = "successfully inhibited";
+    b.nchunks = 1;
+    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_OK);
+    assert_int_equal(claim.pid, 11);
+    assert_int_equal(b.nsignals, 0);
+
+    reset_box(&b);
+    bind(&b, &io);
+    b.spawn_fd[0] = -1;
+    b.chunks[0] = "successfully inhibited";
+    b.nchunks = 1;
+    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_OK);
+    assert_int_equal(claim.fd, 4);
+    assert_int_equal(b.closes, 0);
+    assert_int_equal(b.signals[0], 2);
+
+    reset_box(&b);
+    bind(&b, &io);
+    b.chunks[0] = "nope";
+    b.chunks[1] = "";
+    b.chunks[2] = "nope";
+    b.chunks[3] = "";
+    b.chunks[4] = "nope";
+    b.chunks[5] = "";
+    b.nchunks = 6;
+    b.waits[0] = 0;
+    b.waits[1] = 0;
+    b.waits[2] = 0;
+    b.waits[3] = 0;
+    b.nwaits = 4;
+    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_ERR);
+    assert_int_equal(claim.held, 0);
+    assert_int_equal(b.spawn_i, 4);
+    assert_string_equal(b.seen[0], "mmcli --inhibit-device=/sys/1-2");
+    assert_string_equal(b.seen[1], "sudo -n mmcli --inhibit-device=/sys/1-2");
+    assert_string_equal(b.seen[2], "sudo -n pkill -f --inhibit-device=/sys/1-2");
+    assert_string_equal(b.seen[3], "sudo -n mmcli --inhibit-device=/sys/1-2");
+
+    reset_box(&b);
+    bind(&b, &io);
+    b.chunks[0] = "nope";
+    b.chunks[1] = "";
+    b.chunks[2] = "nope";
+    b.chunks[3] = "";
+    b.chunks[4] = "successfully inhibited";
+    b.nchunks = 5;
+    b.waits[0] = 0;
+    b.waits[1] = 0;
+    b.waits[2] = 0;
+    b.nwaits = 3;
+    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_OK);
+    assert_int_equal(claim.held, 1);
+    assert_int_equal(claim.pid, 13);
+    assert_int_equal(claim.fd, 6);
+    assert_int_equal(b.spawn_i, 4);
+    assert_string_equal(b.seen[0], "mmcli --inhibit-device=/sys/1-2");
+    assert_string_equal(b.seen[1], "sudo -n mmcli --inhibit-device=/sys/1-2");
+    assert_string_equal(b.seen[2], "sudo -n pkill -f --inhibit-device=/sys/1-2");
+    assert_string_equal(b.seen[3], "sudo -n mmcli --inhibit-device=/sys/1-2");
+
+    reset_box(&b);
+    bind(&b, &io);
+    b.chunks[0] = "successfully ";
+    b.chunks[1] = "inhibited";
+    b.nchunks = 2;
+    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_OK);
+    assert_int_equal(claim.pid, 10);
+    assert_int_equal(claim.fd, 3);
+    assert_int_equal(b.spawn_i, 1);
     assert_int_equal(b.nsignals, 0);
     mm_release(&io, &claim);
     assert_int_equal(claim.held, 0);
-    assert_int_equal(b.nsignals, 0);
-    assert_int_equal(b.closes, 0);
+    assert_int_equal(b.closes, 1);
+    assert_int_equal(b.last_fd, 3);
+    assert_int_equal(b.signals[0], 2);
+    assert_int_equal(b.spawn_i, 1);
+    mm_release(&io, &claim);
+    assert_int_equal(b.nsignals, 1);
+
+    reset_box(&b);
+    bind(&b, &io);
+    b.chunks[0] = "FILL";
+    b.chunks[1] = "successfully inhibited";
+    b.nchunks = 2;
+    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_OK);
+    assert_int_equal(claim.pid, 11);
+    assert_int_equal(b.spawn_i, 2);
+
+    reset_box(&b);
+    bind(&b, &io);
+    b.chunks[0] = "HUGE";
+    b.chunks[1] = "successfully inhibited";
+    b.nchunks = 2;
+    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_OK);
+    assert_int_equal(b.spawn_i, 2);
+
+    reset_box(&b);
+    bind(&b, &io);
+    b.chunks[0] = "FAIL";
+    b.chunks[1] = "successfully inhibited";
+    b.nchunks = 2;
+    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_OK);
+    assert_int_equal(b.spawn_i, 2);
+
+    reset_box(&b);
+    bind(&b, &io);
+    for (i = 0; i < 32; i++) {
+        b.chunks[i] = "x";
+    }
+    b.chunks[32] = "successfully inhibited";
+    b.nchunks = 33;
+    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_OK);
+    assert_int_equal(claim.pid, 11);
+    assert_int_equal(b.spawn_i, 2);
 }
 
 static void test_reset(void **state) {
@@ -309,7 +461,8 @@ static void test_release(void **state) {
     io.close_fd = NULL;
     mm_release(&io, &claim);
     assert_int_equal(b.closes, 0);
-    assert_int_equal(b.nsignals, 0);
+    assert_int_equal(b.signals[0], 2);
+    assert_int_equal(b.spawn_i, 0);
 
     reset_box(&b);
     bind(&b, &io);
@@ -319,7 +472,7 @@ static void test_release(void **state) {
     mm_release(&io, &claim);
     assert_int_equal(b.closes, 1);
     assert_int_equal(b.nsignals, 0);
-    assert_int_equal(b.last_fd, 6);
+    assert_int_equal(b.spawn_i, 0);
 
     reset_box(&b);
     bind(&b, &io);
@@ -330,18 +483,73 @@ static void test_release(void **state) {
     mm_release(&io, &claim);
     assert_int_equal(b.closes, 1);
     assert_int_equal(b.nsignals, 0);
+    assert_int_equal(b.spawn_i, 0);
+
+    reset_box(&b);
+    bind(&b, &io);
+    claim.held = 1;
+    claim.pid = 5;
+    claim.fd = 6;
+    io.wait_pid = NULL;
+    mm_release(&io, &claim);
+    assert_int_equal(b.nsignals, 1);
+    assert_int_equal(b.signals[0], 2);
+    assert_int_equal(b.nwait_ms, 0);
+    assert_int_equal(b.spawn_i, 0);
 
     reset_box(&b);
     bind(&b, &io);
     claim.held = 1;
     claim.pid = 8;
     claim.fd = 9;
+    b.waits[0] = -1;
+    b.waits[1] = 0;
+    b.nwaits = 2;
     mm_release(&io, &claim);
-    assert_int_equal(b.nsignals, 0);
-    assert_int_equal(b.closes, 1);
-    assert_int_equal(b.last_fd, 9);
-    assert_int_equal(claim.pid, -1);
+    assert_int_equal(b.nsignals, 2);
+    assert_int_equal(b.signals[0], 2);
+    assert_int_equal(b.signals[1], 15);
+    assert_int_equal(b.spawn_i, 0);
     assert_int_equal(claim.held, 0);
+
+    reset_box(&b);
+    bind(&b, &io);
+    claim.held = 1;
+    claim.pid = 8;
+    claim.fd = 9;
+    b.waits[0] = -1;
+    b.waits[1] = -1;
+    b.waits[2] = 0;
+    b.nwaits = 3;
+    mm_release(&io, &claim);
+    assert_int_equal(b.nsignals, 3);
+    assert_int_equal(b.signals[0], 2);
+    assert_int_equal(b.signals[1], 15);
+    assert_int_equal(b.signals[2], 9);
+    assert_int_equal(b.nwait_ms, 3);
+    assert_int_equal(b.wait_ms[0], 2000);
+    assert_int_equal(b.wait_ms[1], 1000);
+    assert_int_equal(b.wait_ms[2], 1000);
+    assert_int_equal(b.last_fd, 9);
+    assert_int_equal(b.spawn_i, 0);
+    assert_int_equal(claim.held, 0);
+
+    reset_box(&b);
+    bind(&b, &io);
+    claim.held = 1;
+    claim.pid = 8;
+    claim.fd = 9;
+    b.fail_signal_pid = 8;
+    b.waits[0] = -1;
+    b.waits[1] = 0;
+    b.nwaits = 2;
+    mm_release(&io, &claim);
+    assert_string_equal(b.seen[0], "sudo -n kill -s INT 8");
+    assert_int_equal(b.spawn_i, 1);
+    assert_int_equal(b.nsignals, 1);
+    assert_int_equal(b.signals[0], 2);
+    assert_int_equal(claim.held, 0);
+    assert_int_equal(claim.pid, -1);
 }
 
 static void test_glib_fields(void **state) {

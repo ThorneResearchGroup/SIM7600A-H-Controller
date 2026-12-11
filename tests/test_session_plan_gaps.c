@@ -36,7 +36,7 @@ void session_plan_gaps(void **state) {
     session_event ev;
     session_info info;
     store_message messages[8];
-    store_call calls[8];
+    store_call calls[16];
     cmd_list list;
     char dir[] = "/tmp/sim7600-gaps-XXXXXX";
     char db_path[256];
@@ -440,6 +440,102 @@ void session_plan_gaps(void **state) {
     count = session_calls(modem, calls, 8);
     assert_string_equal(calls[count - 1].result, "answered");
 
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DIAL;
+    sim_copy(req.text, sizeof req.text, "+15557777");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (strstr(fake.sent, "ATD+15557777;\n") != NULL && info.call_state == 3) {
+            break;
+        }
+    }
+    assert_int_equal(info.call_state, 3);
+    assert_int_equal(info.call_answered, 0);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DIAL;
+    sim_copy(req.text, sizeof req.text, "+15558888");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    {
+        int saw = 0;
+        for (i = 0; i < 20; i++) {
+            if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR &&
+                strcmp(ev.text, "A call is already in progress") == 0) {
+                saw = 1;
+            }
+        }
+        assert_int_equal(saw, 1);
+    }
+    assert_null(strstr(fake.sent, "ATD+15558888;"));
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HANGUP;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_state == 0) {
+            break;
+        }
+    }
+    assert_int_equal(info.call_state, 0);
+    count = session_calls(modem, calls, 16);
+    assert_string_equal(calls[count - 1].result, "ended");
+
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DIAL;
+    sim_copy(req.text, sizeof req.text, "+15556666");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (strstr(fake.sent, "ATD+15556666;\n") != NULL && info.call_state == 3) {
+            break;
+        }
+    }
+    assert_int_equal(info.call_state, 3);
+    queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_state == 2) {
+            break;
+        }
+    }
+    assert_int_equal(info.call_state, 2);
+    assert_int_equal(info.call_answered, 1);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HANGUP;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_state == 0) {
+            break;
+        }
+    }
+    assert_int_equal(info.call_state, 0);
+    count = session_calls(modem, calls, 16);
+    assert_string_equal(calls[count - 1].result, "answered");
+
+    count = session_calls(modem, calls, 16);
+    clear_sent(&fake);
+    sim_copy(fake.inject, sizeof fake.inject, "\r\nNO CARRIER\r\n");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_VOLUME;
+    req.n1 = 3;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 30; i++) {
+        session_poll(modem, &ev);
+    }
+    assert_int_equal(session_calls(modem, calls, 16), count);
+    assert_null(strstr(fake.sent, "AT+CEER"));
+    session_info_copy(modem, &info);
+    assert_int_equal(info.call_state, 0);
+    assert_int_equal(info.connected, 1);
+
     notifies = 0;
     sim_copy(fake.inject, sizeof fake.inject, "\r\n+CLIP: \"+15550001\",145,,,,0\r\n");
     memset(&req, 0, sizeof req);
@@ -459,6 +555,29 @@ void session_plan_gaps(void **state) {
     assert_string_equal(ev.extra, "");
     session_info_copy(modem, &info);
     assert_string_equal(info.call_peer, "+15550001");
+    assert_int_equal(info.call_state, 1);
+    sim_copy(fake.inject, sizeof fake.inject, "\r\nRING\r\n");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_VOLUME;
+    req.n1 = 3;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 30; i++) {
+        session_poll(modem, &ev);
+    }
+    session_info_copy(modem, &info);
+    assert_string_equal(info.call_peer, "+15550001");
+    assert_int_equal(info.call_state, 1);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HANGUP;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_state == 0) {
+            break;
+        }
+    }
+    assert_int_equal(info.call_state, 0);
 
     memset(&req, 0, sizeof req);
     req.kind = REQ_SEEN;
@@ -676,7 +795,7 @@ void session_plan_gaps(void **state) {
     fake.plan = 1;
     arm_platform(&io, &fake);
     modem = boot_modem(&fake, &io, &cfg, db, NULL);
-    count = session_calls(modem, calls, 8);
+    count = session_calls(modem, calls, 16);
     clear_sent(&fake);
     sim_copy(fake.inject, sizeof fake.inject, "\r\nNO CARRIER\r\n");
     memset(&req, 0, sizeof req);
@@ -693,7 +812,7 @@ void session_plan_gaps(void **state) {
     assert_int_equal(session_messages(modem, "+15550999", messages, 8), 1);
     assert_string_equal(messages[0].status, "failed");
     assert_string_equal(messages[0].direction, "out");
-    assert_int_equal(session_calls(modem, calls, 8), count);
+    assert_int_equal(session_calls(modem, calls, 16), count);
     assert_null(strstr(fake.sent, "AT+CEER\n"));
     session_free(modem);
 

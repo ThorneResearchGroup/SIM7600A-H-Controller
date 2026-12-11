@@ -236,6 +236,10 @@ void on_clip(session *s, const char *line) {
         return;
     }
     sim_copy(s->info.call_peer, sizeof s->info.call_peer, number);
+    if (s->info.call_state == 0) {
+        s->info.call_state = 1;
+        s->info.call_answered = 0;
+    }
     if (s->info.call_id == 0 && s->db != NULL && s->info.call_state != 0) {
         char when[40];
         int64_t id = 0;
@@ -343,6 +347,9 @@ int take_voice(session *s, const char *line) {
     if (kind == 0) {
         return 0;
     }
+    if (kind == 1 && s->info.call_state == 3) {
+        call_active(s);
+    }
     on_voice_line(s, kind);
     return 1;
 }
@@ -446,6 +453,10 @@ void note_call_ok(session *s) {
         return;
     }
     cmd = s->script[s->script_i].cmd;
+    if (strncmp(cmd, "ATD", 3) == 0) {
+        s->call_ok_active = 0;
+        return;
+    }
     if (strncmp(cmd, "AT+CMUT=", 8) == 0 && (cmd[8] == '0' || cmd[8] == '1') && cmd[9] == '\0') {
         s->info.call_muted = cmd[8] == '1';
         s->call_refresh = 1;
@@ -639,7 +650,7 @@ int session_pcm_uplink(session *s, int *peak) {
     }
     memcpy(s->pcm_mic, cap, sizeof s->pcm_mic);
     s->pcm_mic_have = 1;
-    /* A short write is retried. A zero write stops when the uplink stop flag is set. */
+    /* A short write is retried. One empty write is retried; the next empty write returns. */
     {
         int zeros = 0;
         while (off < sizeof cap) {
@@ -651,7 +662,7 @@ int session_pcm_uplink(session *s, int *peak) {
                 return (int)off;
             }
             if (wrote == 0) {
-                if (atomic_load(&session_pcm_uplink_stop) || zeros >= 8) {
+                if (atomic_load(&session_pcm_uplink_stop) || zeros >= 1) {
                     if (peak != NULL) {
                         *peak = pcm_sample_peak(cap, off);
                     }
@@ -660,7 +671,6 @@ int session_pcm_uplink(session *s, int *peak) {
                 zeros++;
                 continue;
             }
-            zeros = 0;
             off += (size_t)wrote;
         }
     }

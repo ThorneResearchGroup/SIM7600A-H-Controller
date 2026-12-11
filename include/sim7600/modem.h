@@ -133,6 +133,7 @@ sim_status gps_power_command(int on, char *out, size_t n);
 sim_status gps_query_command(char *out, size_t n);
 sim_status gps_parse_info(const char *line, gps_fix *out);
 sim_status nmea_parse(const char *sentence, gps_fix *out);
+sim_status gps_fix_from_tpv(const char *json, gps_fix *out);
 
 sim_status ussd_command(const char *text, char *out, size_t n);
 sim_status ussd_cancel_command(char *out, size_t n);

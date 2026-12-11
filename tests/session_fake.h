@@ -35,6 +35,8 @@ typedef struct {
     int gnss_fd_set;
     int pcm_fd;
     int pcm_fd_set;
+    int pcm_closes;
+    int pcm_close_at;
     int read_gnss;
     int read_pcm;
     int gnss_starts;

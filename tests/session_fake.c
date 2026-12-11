@@ -329,8 +329,11 @@ int fake_open(void *ctx, const char *path, int baud, int *fd) {
 }
 
 void fake_close(void *ctx, int fd) {
-    (void)ctx;
-    (void)fd;
+    fake_io *fake = ctx;
+    if (fake != NULL && fake->pcm_fd_set && fd == fake->pcm_fd) {
+        fake->pcm_closes++;
+        fake->pcm_close_at = (int)fake->sent_len;
+    }
 }
 
 int fake_write(void *ctx, int fd, const void *data, size_t n) {

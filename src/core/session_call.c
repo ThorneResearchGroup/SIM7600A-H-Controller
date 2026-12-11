@@ -135,7 +135,7 @@ void arm_voicemail(session *s) {
     s->vm_on = 1;
 }
 
-static void close_pcm_port(session *s) {
+void close_pcm_port(session *s) {
     stop_pcm_thread(s);
     if (s->pcm_fd >= 0 && s->io.serial_close != NULL) {
         s->io.serial_close(s->io.ctx, s->pcm_fd);
@@ -458,6 +458,15 @@ void note_call_ok(session *s) {
         return;
     }
     cmd = s->script[s->script_i].cmd;
+    /* OK on AT+CHUP ends the call. Leave the script so AT+CPCMREG=0 can follow.
+     * call_ok_active stays clear so script_finished does not open the call again. */
+    if (sim_eq(cmd, "AT+CHUP")) {
+        s->call_ok_active = 0;
+        if (s->info.call_state != 0 || s->call_result_pending[0] != '\0') {
+            finish_call(s, s->call_result_pending[0] != '\0' ? s->call_result_pending : "ended");
+        }
+        return;
+    }
     if (strncmp(cmd, "ATD", 3) == 0) {
         s->call_ok_active = 0;
         return;
@@ -494,7 +503,7 @@ int pcm_setup_error_advances(session *s) {
         return 0;
     }
     cmd = s->script[s->script_i].cmd;
-    /* A failed USB-off still continues to ATD, ATA, or AT+CHUP. */
+    /* A failed AT+CPCMREG=0 continues. Do not end the call or send AT+CHUP from here. */
     if (sim_eq(cmd, pcm_reg_command(0))) {
         s->voice_reg_out = 0;
         s->pcm_reg_ok = 0;

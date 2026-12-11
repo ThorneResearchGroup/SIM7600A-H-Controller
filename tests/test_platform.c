@@ -1,23 +1,74 @@
-#define _XOPEN_SOURCE 700
+#define _GNU_SOURCE
 
 #include <alsa/asoundlib.h>
 #include <cmocka.h>
 #include <pulse/pulseaudio.h>
+#include <pulse/simple.h>
+#include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include "sim7600/platform.h"
 #include "sim7600/str.h"
 
+static atomic_int pcm_write_n;
+static atomic_uint pcm_write_sz[4];
+static atomic_int pcm_short_arm;
+static atomic_int pcm_read_n;
+static atomic_int pcm_recover_n;
+static atomic_int pcm_epipe_arm;
+static atomic_int pcm_open_fail;
+static int headset_fake;
+static char hs_active[64];
+static char hs_sets[4][64];
+static int hs_set_n;
+static pa_context_notify_cb_t hs_state_cb;
+static void *hs_state_ud;
+static pa_context *hs_ctx;
+static int hs_state_sent;
+static pa_card_info_cb_t hs_info_cb;
+static void *hs_info_ud;
+static int hs_info_pending;
+static pa_context_success_cb_t hs_success_cb;
+static void *hs_success_ud;
+static int hs_success_pending;
+static char hs_fake_op;
+
+static void headset_reset(const char *active) {
+    headset_fake = 1;
+    hs_set_n = 0;
+    hs_state_cb = NULL;
+    hs_state_ud = NULL;
+    hs_ctx = NULL;
+    hs_state_sent = 0;
+    hs_info_cb = NULL;
+    hs_info_ud = NULL;
+    hs_info_pending = 0;
+    hs_success_cb = NULL;
+    hs_success_ud = NULL;
+    hs_success_pending = 0;
+    memset(hs_active, 0, sizeof hs_active);
+    memset(hs_sets, 0, sizeof hs_sets);
+    if (active != NULL) {
+        strncpy(hs_active, active, sizeof hs_active - 1);
+    }
+}
+
 int __wrap_snd_pcm_open(snd_pcm_t **pcmp, const char *name, snd_pcm_stream_t stream, int mode) {
     (void)name;
     (void)stream;
     (void)mode;
+    if (atomic_load(&pcm_open_fail) != 0) {
+        return -1;
+    }
     *pcmp = (snd_pcm_t *)(intptr_t)1;
     return 0;
 }
@@ -35,15 +86,38 @@ int __wrap_snd_pcm_set_params(snd_pcm_t *pcm, snd_pcm_format_t format, snd_pcm_a
 }
 
 snd_pcm_sframes_t __wrap_snd_pcm_writei(snd_pcm_t *pcm, const void *buffer, snd_pcm_uframes_t size) {
+    int n;
     (void)pcm;
     (void)buffer;
+    n = atomic_fetch_add(&pcm_write_n, 1);
+    if (n >= 0 && n < 4) {
+        atomic_store(&pcm_write_sz[n], (unsigned int)size);
+    }
+    if (atomic_load(&pcm_short_arm) != 0 && size == 160) {
+        atomic_store(&pcm_short_arm, 0);
+        return 10;
+    }
     return (snd_pcm_sframes_t)size;
 }
 
 snd_pcm_sframes_t __wrap_snd_pcm_readi(snd_pcm_t *pcm, void *buffer, snd_pcm_uframes_t size) {
     (void)pcm;
+    atomic_fetch_add(&pcm_read_n, 1);
+    if (atomic_exchange(&pcm_epipe_arm, 0) != 0) {
+        return -EPIPE;
+    }
     memset(buffer, 0, size * 2);
     return (snd_pcm_sframes_t)size;
+}
+
+int snd_pcm_recover(snd_pcm_t *pcm, int err, int silent) {
+    (void)pcm;
+    (void)silent;
+    atomic_fetch_add(&pcm_recover_n, 1);
+    if (err == -EPIPE) {
+        return 0;
+    }
+    return err < 0 ? err : -err;
 }
 
 int __wrap_snd_pcm_close(snd_pcm_t *pcm) {
@@ -52,11 +126,188 @@ int __wrap_snd_pcm_close(snd_pcm_t *pcm) {
 }
 
 int __wrap_pa_context_connect(pa_context *c, const char *server, pa_context_flags_t flags, const pa_spawn_api *api) {
-    (void)c;
     (void)server;
     (void)flags;
     (void)api;
-    return -1;
+    if (!headset_fake) {
+        return -1;
+    }
+    hs_ctx = c;
+    hs_state_sent = 0;
+    hs_info_pending = 0;
+    hs_success_pending = 0;
+    return 0;
+}
+
+static void load_fn(void *dst, const char *name) {
+    void *sym = dlsym(RTLD_NEXT, name);
+    memcpy(dst, &sym, sizeof sym);
+}
+
+pa_context_state_t pa_context_get_state(const pa_context *c) {
+    pa_context_state_t (*real)(const pa_context *);
+    if (headset_fake) {
+        (void)c;
+        return PA_CONTEXT_READY;
+    }
+    load_fn(&real, "pa_context_get_state");
+    return real(c);
+}
+
+void pa_context_set_state_callback(pa_context *c, pa_context_notify_cb_t cb, void *userdata) {
+    void (*real)(pa_context *, pa_context_notify_cb_t, void *);
+    if (headset_fake) {
+        hs_state_cb = cb;
+        hs_state_ud = userdata;
+        hs_state_sent = 0;
+    }
+    load_fn(&real, "pa_context_set_state_callback");
+    real(c, cb, userdata);
+}
+
+int pa_mainloop_prepare(pa_mainloop *m, int timeout) {
+    int (*real)(pa_mainloop *, int);
+    if (headset_fake) {
+        (void)m;
+        (void)timeout;
+        return 0;
+    }
+    load_fn(&real, "pa_mainloop_prepare");
+    return real(m, timeout);
+}
+
+int pa_mainloop_poll(pa_mainloop *m) {
+    int (*real)(pa_mainloop *);
+    if (headset_fake) {
+        (void)m;
+        return 0;
+    }
+    load_fn(&real, "pa_mainloop_poll");
+    return real(m);
+}
+
+static void hs_emit_card(void) {
+    pa_card_profile_info2 a2dp;
+    pa_card_profile_info2 hfp;
+    pa_card_profile_info2 *list[3];
+    pa_card_info info;
+    pa_card_info_cb_t cb;
+    void *ud;
+    if (!hs_info_pending || hs_info_cb == NULL) {
+        return;
+    }
+    cb = hs_info_cb;
+    ud = hs_info_ud;
+    hs_info_pending = 0;
+    memset(&a2dp, 0, sizeof a2dp);
+    memset(&hfp, 0, sizeof hfp);
+    memset(&info, 0, sizeof info);
+    a2dp.name = "a2dp-sink";
+    hfp.name = "headset-head-unit";
+    list[0] = &a2dp;
+    list[1] = &hfp;
+    list[2] = NULL;
+    info.profiles2 = list;
+    info.n_profiles = 2;
+    info.active_profile2 = strcmp(hs_active, "headset-head-unit") == 0 ? &hfp : &a2dp;
+    cb(hs_ctx, &info, 0, ud);
+    cb(hs_ctx, NULL, 1, ud);
+}
+
+int pa_mainloop_dispatch(pa_mainloop *m) {
+    int (*real)(pa_mainloop *);
+    if (!headset_fake) {
+        load_fn(&real, "pa_mainloop_dispatch");
+        return real(m);
+    }
+    (void)m;
+    if (hs_state_cb != NULL && !hs_state_sent) {
+        pa_context_notify_cb_t cb = hs_state_cb;
+        void *ud = hs_state_ud;
+        hs_state_sent = 1;
+        cb(hs_ctx, ud);
+    }
+    hs_emit_card();
+    if (hs_success_pending && hs_success_cb != NULL) {
+        pa_context_success_cb_t cb = hs_success_cb;
+        void *ud = hs_success_ud;
+        hs_success_pending = 0;
+        cb(hs_ctx, 1, ud);
+    }
+    return 0;
+}
+
+pa_operation *pa_context_get_card_info_by_name(pa_context *c, const char *name, pa_card_info_cb_t cb, void *userdata) {
+    pa_operation *(*real)(pa_context *, const char *, pa_card_info_cb_t, void *);
+    if (!headset_fake) {
+        load_fn(&real, "pa_context_get_card_info_by_name");
+        return real(c, name, cb, userdata);
+    }
+    (void)c;
+    (void)name;
+    hs_info_cb = cb;
+    hs_info_ud = userdata;
+    hs_info_pending = 1;
+    return (pa_operation *)&hs_fake_op;
+}
+
+pa_operation *pa_context_set_card_profile_by_name(pa_context *c, const char *name, const char *profile,
+                                                 pa_context_success_cb_t cb, void *userdata) {
+    pa_operation *(*real)(pa_context *, const char *, const char *, pa_context_success_cb_t, void *);
+    if (!headset_fake) {
+        load_fn(&real, "pa_context_set_card_profile_by_name");
+        return real(c, name, profile, cb, userdata);
+    }
+    (void)c;
+    (void)name;
+    if (profile != NULL) {
+        strncpy(hs_active, profile, sizeof hs_active - 1);
+        hs_active[sizeof hs_active - 1] = '\0';
+        if (hs_set_n < 4) {
+            strncpy(hs_sets[hs_set_n], profile, sizeof hs_sets[0] - 1);
+            hs_sets[hs_set_n][sizeof hs_sets[0] - 1] = '\0';
+            hs_set_n++;
+        }
+    }
+    hs_success_cb = cb;
+    hs_success_ud = userdata;
+    hs_success_pending = 1;
+    return (pa_operation *)&hs_fake_op;
+}
+
+void pa_operation_unref(pa_operation *o) {
+    void (*real)(pa_operation *);
+    if (headset_fake) {
+        (void)o;
+        return;
+    }
+    load_fn(&real, "pa_operation_unref");
+    real(o);
+}
+
+void pa_operation_cancel(pa_operation *o) {
+    void (*real)(pa_operation *);
+    if (headset_fake) {
+        (void)o;
+        return;
+    }
+    load_fn(&real, "pa_operation_cancel");
+    real(o);
+}
+
+pa_simple *pa_simple_new(const char *server, const char *name, pa_stream_direction_t dir, const char *dev,
+                         const char *stream_name, const pa_sample_spec *ss, const pa_channel_map *map,
+                         const pa_buffer_attr *attr, int *error) {
+    pa_simple *(*real)(const char *, const char *, pa_stream_direction_t, const char *, const char *,
+                       const pa_sample_spec *, const pa_channel_map *, const pa_buffer_attr *, int *);
+    if (headset_fake) {
+        if (error != NULL) {
+            *error = PA_ERR_CONNECTIONREFUSED;
+        }
+        return NULL;
+    }
+    load_fn(&real, "pa_simple_new");
+    return real(server, name, dir, dev, stream_name, ss, map, attr, error);
 }
 
 static void test_files_and_process(void **state) {
@@ -280,11 +531,132 @@ static void test_platform_spawn_stderr(void **state) {
     posix_state_free(ps);
 }
 
+static void test_platform_faults(void **state) {
+    posix_state *ps;
+    platform io;
+    char dir[] = "/tmp/sim7600-posix-fault-XXXXXX";
+    char path[512];
+    char buf[64];
+    char names[8][64];
+    size_t got = 0;
+    int count = 0;
+    int i;
+    int master;
+    int pre;
+    int serial = -1;
+    int spins;
+    char *slave;
+    struct termios tio;
+    uint8_t frame[320];
+    (void)state;
+
+    assert_non_null(mkdtemp(dir));
+    ps = posix_state_new();
+    assert_non_null(ps);
+    platform_posix_init(&io, ps);
+    snprintf(path, sizeof path, "%s/note.txt", dir);
+    assert_int_equal(io.write_file(io.ctx, path, "old", 3, 0600), 0);
+    assert_int_equal(chmod(dir, 0555), 0);
+    i = io.write_file(io.ctx, path, "new", 3, 0600);
+    assert_int_equal(chmod(dir, 0700), 0);
+    assert_int_equal(i, -1);
+    assert_int_equal(io.read_file(io.ctx, path, buf, sizeof buf, &got), 0);
+    assert_string_equal(buf, "old");
+    assert_int_equal(io.write_file(io.ctx, path, "new", 3, 0600), 0);
+    assert_int_equal(io.read_file(io.ctx, path, buf, sizeof buf, &got), 0);
+    assert_string_equal(buf, "new");
+
+    for (i = 0; i < 5; i++) {
+        int fd;
+        snprintf(path, sizeof path, "%s/n%d", dir, i);
+        fd = open(path, O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+        assert_true(fd >= 0);
+        close(fd);
+    }
+    assert_int_equal(io.list_dir(io.ctx, dir, names, 4, &count), -1);
+    assert_int_equal(io.list_dir(io.ctx, dir, names, 8, &count), 0);
+    assert_int_equal(count, 6);
+
+    master = posix_openpt(O_RDWR | O_NOCTTY);
+    assert_true(master >= 0);
+    assert_int_equal(grantpt(master), 0);
+    assert_int_equal(unlockpt(master), 0);
+    slave = ptsname(master);
+    assert_non_null(slave);
+    pre = open(slave, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    assert_true(pre >= 0);
+    assert_int_equal(tcgetattr(pre, &tio), 0);
+    tio.c_cflag |= (tcflag_t)(CSTOPB | CRTSCTS);
+    assert_int_equal(tcsetattr(pre, TCSANOW, &tio), 0);
+    close(pre);
+    assert_int_equal(io.serial_open(io.ctx, slave, 115200, &serial), 0);
+    assert_int_equal(tcgetattr(serial, &tio), 0);
+    assert_int_equal(tio.c_cflag & CSTOPB, 0);
+    assert_int_equal(tio.c_cflag & CRTSCTS, 0);
+    assert_int_equal(io.serial_read(io.ctx, serial, buf, sizeof buf, 30), 0);
+    close(master);
+    assert_int_equal(io.serial_read(io.ctx, serial, buf, sizeof buf, 200), -1);
+    assert_int_equal(io.wait_fd(io.ctx, serial, 200), -1);
+    io.serial_close(io.ctx, serial);
+
+    atomic_store(&pcm_write_n, 0);
+    atomic_store(&pcm_short_arm, 1);
+    atomic_store(&pcm_epipe_arm, 0);
+    atomic_store(&pcm_recover_n, 0);
+    atomic_store(&pcm_open_fail, 0);
+    headset_fake = 0;
+    assert_int_equal(io.pcm_open(io.ctx, "default", "default"), 0);
+    memset(frame, 2, sizeof frame);
+    assert_int_equal(io.pcm_write(io.ctx, frame, sizeof frame), 320);
+    spins = 0;
+    while (atomic_load(&pcm_write_n) < 2 && spins < 100) {
+        usleep(10000);
+        spins++;
+    }
+    assert_int_equal(atomic_load(&pcm_write_n), 2);
+    assert_int_equal(atomic_load(&pcm_write_sz[0]), 160);
+    assert_int_equal(atomic_load(&pcm_write_sz[1]), 150);
+    io.pcm_close(io.ctx);
+
+    atomic_store(&pcm_read_n, 0);
+    atomic_store(&pcm_recover_n, 0);
+    atomic_store(&pcm_epipe_arm, 1);
+    atomic_store(&pcm_short_arm, 0);
+    assert_int_equal(io.pcm_open(io.ctx, "default", "default"), 0);
+    assert_int_equal(atomic_load(&pcm_recover_n), 1);
+    assert_true(atomic_load(&pcm_read_n) >= 2);
+    assert_int_equal(io.pcm_read(io.ctx, frame, sizeof frame), 320);
+    io.pcm_close(io.ctx);
+
+    headset_reset("a2dp-sink");
+    atomic_store(&pcm_open_fail, 1);
+    assert_int_equal(io.pcm_open(io.ctx, "default", "bluez_input.AA:BB:CC:DD:EE:FF"), -1);
+    assert_int_equal(hs_set_n, 2);
+    assert_string_equal(hs_sets[0], "headset-head-unit");
+    assert_string_equal(hs_sets[1], "a2dp-sink");
+    assert_string_equal(hs_active, "a2dp-sink");
+    headset_fake = 0;
+
+    headset_reset("a2dp-sink");
+    atomic_store(&pcm_open_fail, 0);
+    assert_int_equal(io.pcm_open(io.ctx, "default", "bluez_input.AA:BB:CC:DD:EE:FF"), 0);
+    assert_int_equal(hs_set_n, 1);
+    assert_string_equal(hs_sets[0], "headset-head-unit");
+    assert_string_equal(hs_active, "headset-head-unit");
+    io.pcm_close(io.ctx);
+    assert_int_equal(hs_set_n, 2);
+    assert_string_equal(hs_sets[1], "a2dp-sink");
+    assert_string_equal(hs_active, "a2dp-sink");
+    headset_fake = 0;
+    posix_state_free(ps);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_files_and_process),
         cmocka_unit_test(test_platform_sysfs_attr),
         cmocka_unit_test(test_platform_spawn_stderr),
+        cmocka_unit_test(test_platform_faults),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

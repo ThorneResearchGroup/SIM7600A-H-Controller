@@ -82,15 +82,18 @@ static int fs_list(void *ctx, const char *path, char names[][64], int max, int *
     int i;
     int n;
     if (b->list_fail && strcmp(path, "FAIL") == 0) {
+        *count = 0;
         return -1;
     }
     ent = find_fs(b, path);
     if (ent == NULL) {
+        *count = 0;
         return -1;
     }
     n = ent->nkids;
     if (n > max) {
-        n = max;
+        *count = max;
+        return -1;
     }
     for (i = 0; i < n; i++) {
         strncpy(names[i], ent->kids[i], 63);
@@ -491,6 +494,146 @@ static void test_scan_edges(void **state) {
         assert_string_equal(scan.usb, "1-4");
         assert_int_equal(scan.n, 0);
     }
+}
+
+typedef struct {
+    int root_max;
+    int child_max;
+} wide_box;
+
+static int wide_read(void *ctx, const char *path, char *buf, size_t n, size_t *out) {
+    const char *body = NULL;
+    size_t len;
+    (void)ctx;
+    if (strcmp(path, "/w/d39/idVendor") == 0 || strcmp(path, "/w/d39/idProduct") == 0) {
+        body = strcmp(path, "/w/d39/idVendor") == 0 ? "1e0e\n" : "9001\n";
+    } else if (strcmp(path, "/w/d39/i39:1.0/bInterfaceNumber") == 0) {
+        body = "02\n";
+    } else if (strncmp(path, "/w/d", 4) == 0 && strstr(path, "/idVendor") != NULL) {
+        body = "0000\n";
+    } else if (strstr(path, "/idProduct") != NULL) {
+        body = "0000\n";
+    } else {
+        return 1;
+    }
+    len = strlen(body);
+    if (len >= n) {
+        return -1;
+    }
+    memcpy(buf, body, len);
+    buf[len] = '\0';
+    *out = len;
+    return 0;
+}
+
+static int wide_list(void *ctx, const char *path, char names[][64], int max, int *count) {
+    wide_box *seen = ctx;
+    int i;
+    if (strcmp(path, "/w") == 0) {
+        seen->root_max = max;
+        if (max < 40) {
+            *count = max;
+            return -1;
+        }
+        for (i = 0; i < 40; i++) {
+            snprintf(names[i], 64, "d%02d", i);
+        }
+        *count = 40;
+        return 0;
+    }
+    if (strcmp(path, "/w/d39") == 0) {
+        if (max > seen->child_max) {
+            seen->child_max = max;
+        }
+        if (max < 40) {
+            *count = max;
+            return -1;
+        }
+        for (i = 0; i < 39; i++) {
+            snprintf(names[i], 64, "c%02d", i);
+        }
+        snprintf(names[39], 64, "i39:1.0");
+        *count = 40;
+        return 0;
+    }
+    if (strcmp(path, "/w/d39/i39:1.0") == 0) {
+        if (max > seen->child_max) {
+            seen->child_max = max;
+        }
+        if (max < 1) {
+            *count = max;
+            return -1;
+        }
+        snprintf(names[0], 64, "ttyUSB0");
+        *count = 1;
+        return 0;
+    }
+    *count = 0;
+    return -1;
+}
+
+static int trunc_read(void *ctx, const char *path, char *buf, size_t n, size_t *out) {
+    const char *body = NULL;
+    size_t len;
+    (void)ctx;
+    if (strcmp(path, "/t/dev/idVendor") == 0) {
+        body = "1e0e\n";
+    } else if (strcmp(path, "/t/dev/idProduct") == 0) {
+        body = "9001\n";
+    } else {
+        return 1;
+    }
+    len = strlen(body);
+    if (len >= n) {
+        return -1;
+    }
+    memcpy(buf, body, len);
+    buf[len] = '\0';
+    *out = len;
+    return 0;
+}
+
+static int trunc_list(void *ctx, const char *path, char names[][64], int max, int *count) {
+    (void)ctx;
+    if (strcmp(path, "/t") == 0) {
+        if (max < 1) {
+            *count = max;
+            return -1;
+        }
+        snprintf(names[0], 64, "dev");
+        *count = 1;
+        return 0;
+    }
+    if (strcmp(path, "/t/dev") == 0) {
+        *count = max;
+        return -1;
+    }
+    *count = 0;
+    return -1;
+}
+
+static void test_scan_wide(void **state) {
+    wide_box seen;
+    platform io;
+    port_scan scan;
+    (void)state;
+    memset(&seen, 0, sizeof seen);
+    memset(&io, 0, sizeof io);
+    io.ctx = &seen;
+    io.read_file = wide_read;
+    io.list_dir = wide_list;
+    assert_int_equal(ports_scan(&io, "/w", &scan), SIM_OK);
+    assert_int_equal(scan.n, 1);
+    assert_string_equal(scan.usb, "d39");
+    assert_string_equal(scan.nodes[0].path, "/dev/ttyUSB0");
+    assert_int_equal(scan.nodes[0].iface, 2);
+    assert_true(seen.root_max >= 128);
+    assert_true(seen.child_max >= 64);
+
+    memset(&io, 0, sizeof io);
+    io.read_file = trunc_read;
+    io.list_dir = trunc_list;
+    assert_int_equal(ports_scan(&io, "/t", &scan), SIM_ERR);
 }
 
 static void test_classify(void **state) {
@@ -1065,6 +1208,7 @@ int main(void) {
         cmocka_unit_test(test_choose),
         cmocka_unit_test(test_scan),
         cmocka_unit_test(test_scan_edges),
+        cmocka_unit_test(test_scan_wide),
         cmocka_unit_test(test_classify),
         cmocka_unit_test(test_ports_pcm_unopened),
         cmocka_unit_test_teardown(test_ports_usb_log, clear_log_sink),

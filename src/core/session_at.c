@@ -425,6 +425,9 @@ static int handle_netopen_line(session *s, const char *line) {
 
 static void on_line(session *s, const char *line) {
     int tag;
+    if (note_pcm_frm_line(s, line)) {
+        return;
+    }
     if (take_voice(s, line)) {
         return;
     }
@@ -925,6 +928,7 @@ static void on_ok(session *s) {
             return;
         }
     }
+    note_pcm_query_ok(s);
     note_pcm_reg_ok(s);
     note_call_ok(s);
     advance(s);
@@ -937,8 +941,7 @@ static void on_error(session *s, const at_event *ev) {
         on_ok(s);
         return;
     }
-    if (s->act == ACT_CALL && s->script_i >= 0 && s->script_i < s->script_n &&
-        sim_eq(s->script[s->script_i].cmd, pcm_frm_command())) {
+    if (pcm_setup_error_advances(s)) {
         advance(s);
         return;
     }

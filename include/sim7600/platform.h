@@ -28,7 +28,7 @@ struct platform {
     int (*signal_pid)(void *ctx, int pid, int sig);
     int (*wait_pid)(void *ctx, int pid, int timeout_ms, int *status);
     void (*close_fd)(void *ctx, int fd);
-    int (*pcm_open)(void *ctx, const char *playback, const char *capture);
+    int (*pcm_open)(void *ctx, const char *playback, const char *capture, int rate_hz);
     int (*pcm_write)(void *ctx, const void *data, size_t n);
     int (*pcm_read)(void *ctx, void *data, size_t n);
     void (*pcm_close)(void *ctx);

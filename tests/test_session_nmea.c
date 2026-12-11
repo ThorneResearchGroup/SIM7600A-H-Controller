@@ -113,11 +113,17 @@ void session_nmea_ingest(void **state) {
         }
     }
     {
+        const char *qry = strstr(fake.sent, "AT+CPCMFRM?\n");
+        const char *bw = strstr(fake.sent, "AT+CPCMBANDWIDTH=1,1\n");
         const char *frm = strstr(fake.sent, "AT+CPCMFRM=0\n");
         const char *reg = strstr(fake.sent, "AT+CPCMREG=1\n");
+        assert_non_null(qry);
+        assert_non_null(bw);
         assert_non_null(frm);
         assert_non_null(reg);
-        assert_true(frm < reg);
+        assert_true(qry < bw && bw < frm && frm < reg);
+        assert_null(strstr(fake.sent, "AT+CPCMFRM=1"));
+        assert_int_equal(fake.pcm_rate, 8000);
     }
     assert_int_equal(fake.pcm_starts, 1);
 #pragma message "pcm frame clock"
@@ -175,25 +181,25 @@ void session_nmea_ingest(void **state) {
         size_t used = 9;
         memset(chunk, 0x5a, sizeof chunk);
         memset(rest, 0xee, sizeof rest);
-        assert_int_equal(pcm_collect(rest, &len, sizeof rest, chunk, 100, &used, got), 0);
+        assert_int_equal(pcm_collect(rest, &len, sizeof rest, chunk, 100, &used, got, 320), 0);
         assert_int_equal(len, 100);
         assert_int_equal(used, 100);
         assert_int_equal(rest[0], 0x5a);
         assert_int_equal(rest[99], 0x5a);
         used = 9;
-        assert_int_equal(pcm_collect(rest, &len, sizeof rest, chunk, 0, &used, got), 0);
+        assert_int_equal(pcm_collect(rest, &len, sizeof rest, chunk, 0, &used, got, 320), 0);
         assert_int_equal(len, 100);
         assert_int_equal(used, 0);
         assert_int_equal(rest[0], 0x5a);
         assert_int_equal(rest[99], 0x5a);
-        assert_int_equal(pcm_collect(rest, &len, sizeof rest, chunk, 300, &used, got), 1);
+        assert_int_equal(pcm_collect(rest, &len, sizeof rest, chunk, 300, &used, got, 320), 1);
         assert_int_equal(len, 80);
         assert_int_equal(got[0], 0x5a);
         assert_int_equal(got[319], 0x5a);
         assert_int_equal(rest[0], 0x5a);
         assert_int_equal(rest[79], 0x5a);
         used = 9;
-        assert_int_equal(pcm_collect(rest, &len, sizeof rest, NULL, 0, &used, got), 0);
+        assert_int_equal(pcm_collect(rest, &len, sizeof rest, NULL, 0, &used, got, 320), 0);
         assert_int_equal(len, 80);
         assert_int_equal(used, 0);
     }
@@ -205,15 +211,16 @@ void session_nmea_ingest(void **state) {
     memset(frame, 0, sizeof frame);
     assert_int_equal(session_on_pcm(modem, frame, 320), 320);
     assert_int_equal(fake.pcm_played_n, 320);
-    assert_int_equal(le_sample_at(fake.pcm_played), 5000);
+    assert_int_equal(le_sample_at(fake.pcm_played), 0);
     fill_le_frame(frame, sizeof frame, 30000);
     assert_int_equal(session_on_pcm(modem, frame, 320), 320);
-    assert_int_equal(le_sample_at(fake.pcm_played), 32767);
+    assert_int_equal(le_sample_at(fake.pcm_played), 30000);
     fill_le_frame(frame, sizeof frame, -30000);
     fake.pcm_mic_sample = -20000;
     assert_int_equal(session_pcm_uplink(modem, NULL), 320);
+    assert_int_equal(le_sample_at(fake.pcm_last), -20000);
     assert_int_equal(session_on_pcm(modem, frame, 320), 320);
-    assert_int_equal(le_sample_at(fake.pcm_played), -32768);
+    assert_int_equal(le_sample_at(fake.pcm_played), -30000);
     fake.pcm_mic_set = 0;
 #pragma message "pcm sidetone"
     printf("pcm sidetone\n");

@@ -66,13 +66,13 @@ int posix_start_gnss(void *ctx, session *sess, int fd) {
     return 0;
 }
 
-static void pcm_note_down(int *down_bytes, int *down_peak, const uint8_t *frame, int played) {
+static void pcm_note_down(int *down_bytes, int *down_peak, const uint8_t *frame, int played, int frame_n) {
     int peak;
     if (played <= 0 || frame == NULL) {
         return;
     }
-    if (played > 320) {
-        played = 320;
+    if (frame_n > 0 && played > frame_n) {
+        played = frame_n;
     }
     *down_bytes += played;
     peak = pcm_sample_peak(frame, (size_t)played);
@@ -96,13 +96,16 @@ static void *pcm_loop(void *arg) {
     posix_state *st = arg;
     uint8_t hold[2048];
     size_t held = 0;
+    size_t frame_n = st->pcm_frame == 640 ? 640u : 320u;
     int64_t next_up;
     int64_t next_log;
     int down_bytes = 0;
     int down_peak = 0;
     int up_bytes = 0;
     int up_peak = 0;
-    log_debug("pcm clock 8000 frame 320");
+    char note[64];
+    sim_fmt(note, sizeof note, "pcm clock %d frame %u", frame_n == 640u ? 16000 : 8000, (unsigned)frame_n);
+    log_debug(note);
     next_up = posix_mono(NULL);
     if (next_up < 0) {
         next_up = 0;
@@ -110,7 +113,7 @@ static void *pcm_loop(void *arg) {
     next_log = next_up + 1000;
     while (atomic_load(&st->pcm_stop) == 0) {
         uint8_t buf[512];
-        uint8_t frame[320];
+        uint8_t frame[640];
         const uint8_t *in;
         size_t left;
         int64_t now;
@@ -169,7 +172,7 @@ static void *pcm_loop(void *arg) {
         left = (size_t)n;
         while (atomic_load(&st->pcm_stop) == 0) {
             size_t used = 0;
-            int rc = pcm_collect(hold, &held, sizeof hold, in, left, &used, frame);
+            int rc = pcm_collect(hold, &held, sizeof hold, in, left, &used, frame, frame_n);
             int played;
             if (rc < 0) {
                 break;
@@ -183,10 +186,10 @@ static void *pcm_loop(void *arg) {
                 break;
             }
             if (st->pcm_session != NULL) {
-                played = session_on_pcm(st->pcm_session, frame, sizeof frame);
-                pcm_note_down(&down_bytes, &down_peak, frame, played);
+                played = session_on_pcm(st->pcm_session, frame, frame_n);
+                pcm_note_down(&down_bytes, &down_peak, frame, played, (int)frame_n);
             }
-            if (left == 0 && held < 320) {
+            if (left == 0 && held < frame_n) {
                 break;
             }
         }

@@ -381,7 +381,7 @@ static void test_files_and_process(void **state) {
     assert_int_equal(status, 0);
     io.close_fd(io.ctx, fd);
 
-    assert_int_equal(io.pcm_open(io.ctx, "default", "default"), 0);
+    assert_int_equal(io.pcm_open(io.ctx, "default", "default", 8000), 0);
     {
         char ids[4][128];
         char labels[4][128];
@@ -605,7 +605,7 @@ static void test_platform_faults(void **state) {
     atomic_store(&pcm_recover_n, 0);
     atomic_store(&pcm_open_fail, 0);
     headset_fake = 0;
-    assert_int_equal(io.pcm_open(io.ctx, "default", "default"), 0);
+    assert_int_equal(io.pcm_open(io.ctx, "default", "default", 8000), 0);
     memset(frame, 2, sizeof frame);
     assert_int_equal(io.pcm_write(io.ctx, frame, sizeof frame), 320);
     spins = 0;
@@ -622,7 +622,7 @@ static void test_platform_faults(void **state) {
     atomic_store(&pcm_recover_n, 0);
     atomic_store(&pcm_epipe_arm, 1);
     atomic_store(&pcm_short_arm, 0);
-    assert_int_equal(io.pcm_open(io.ctx, "default", "default"), 0);
+    assert_int_equal(io.pcm_open(io.ctx, "default", "default", 8000), 0);
     assert_int_equal(atomic_load(&pcm_recover_n), 1);
     assert_true(atomic_load(&pcm_read_n) >= 2);
     assert_int_equal(io.pcm_read(io.ctx, frame, sizeof frame), 320);
@@ -630,7 +630,7 @@ static void test_platform_faults(void **state) {
 
     headset_reset("a2dp-sink");
     atomic_store(&pcm_open_fail, 1);
-    assert_int_equal(io.pcm_open(io.ctx, "default", "bluez_input.AA:BB:CC:DD:EE:FF"), -1);
+    assert_int_equal(io.pcm_open(io.ctx, "default", "bluez_input.AA:BB:CC:DD:EE:FF", 8000), -1);
     assert_int_equal(hs_set_n, 2);
     assert_string_equal(hs_sets[0], "headset-head-unit");
     assert_string_equal(hs_sets[1], "a2dp-sink");
@@ -639,7 +639,7 @@ static void test_platform_faults(void **state) {
 
     headset_reset("a2dp-sink");
     atomic_store(&pcm_open_fail, 0);
-    assert_int_equal(io.pcm_open(io.ctx, "default", "bluez_input.AA:BB:CC:DD:EE:FF"), 0);
+    assert_int_equal(io.pcm_open(io.ctx, "default", "bluez_input.AA:BB:CC:DD:EE:FF", 8000), 0);
     assert_int_equal(hs_set_n, 1);
     assert_string_equal(hs_sets[0], "headset-head-unit");
     assert_string_equal(hs_active, "headset-head-unit");

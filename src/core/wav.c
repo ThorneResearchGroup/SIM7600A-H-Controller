@@ -9,6 +9,7 @@
 struct wav_file {
     FILE *fp;
     uint32_t data_bytes;
+    uint32_t rate;
 };
 
 static void put_le16(unsigned char *p, unsigned v) {
@@ -23,7 +24,11 @@ static void put_le32(unsigned char *p, unsigned v) {
     p[3] = (unsigned char)((v >> 24) & 0xffu);
 }
 
-static void fill_header(unsigned char hdr[44], uint32_t data_bytes) {
+static uint32_t wav_rate_of(int rate_hz) {
+    return rate_hz == 16000 ? 16000u : 8000u;
+}
+
+static void fill_header(unsigned char hdr[44], uint32_t rate, uint32_t data_bytes) {
     memset(hdr, 0, 44);
     memcpy(hdr, "RIFF", 4);
     put_le32(hdr + 4, 36u + data_bytes);
@@ -32,15 +37,15 @@ static void fill_header(unsigned char hdr[44], uint32_t data_bytes) {
     put_le32(hdr + 16, 16);
     put_le16(hdr + 20, 1);
     put_le16(hdr + 22, 1);
-    put_le32(hdr + 24, 8000);
-    put_le32(hdr + 28, 16000);
+    put_le32(hdr + 24, rate);
+    put_le32(hdr + 28, rate * 2u);
     put_le16(hdr + 32, 2);
     put_le16(hdr + 34, 16);
     memcpy(hdr + 36, "data", 4);
     put_le32(hdr + 40, data_bytes);
 }
 
-wav_file *wav_create(const char *path) {
+wav_file *wav_create(const char *path, int rate_hz) {
     wav_file *w;
     unsigned char hdr[44];
     if (path == NULL || path[0] == '\0') {
@@ -50,12 +55,13 @@ wav_file *wav_create(const char *path) {
     if (w == NULL) {
         return NULL;
     }
+    w->rate = wav_rate_of(rate_hz);
     w->fp = fopen(path, "wb");
     if (w->fp == NULL) {
         sim_free(w);
         return NULL;
     }
-    fill_header(hdr, 0);
+    fill_header(hdr, w->rate, 0);
     if (fwrite(hdr, 1, sizeof hdr, w->fp) != sizeof hdr) {
         fclose(w->fp);
         sim_free(w);
@@ -63,6 +69,13 @@ wav_file *wav_create(const char *path) {
         return NULL;
     }
     return w;
+}
+
+void wav_set_rate(wav_file *w, int rate_hz) {
+    if (w == NULL) {
+        return;
+    }
+    w->rate = wav_rate_of(rate_hz);
 }
 
 sim_status wav_write(wav_file *w, const void *pcm, size_t n) {
@@ -91,7 +104,7 @@ sim_status wav_finish(wav_file *w) {
         sim_free(w);
         return SIM_ERR;
     }
-    fill_header(hdr, w->data_bytes);
+    fill_header(hdr, w->rate == 0 ? 8000u : w->rate, w->data_bytes);
     if (fseek(w->fp, 0, SEEK_SET) != 0 || fwrite(hdr, 1, sizeof hdr, w->fp) != sizeof hdr) {
         status = SIM_ERR;
     }

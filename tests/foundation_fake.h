@@ -39,7 +39,7 @@ int unused_spawn(void *ctx, char *const argv[], int *pid, int *out_fd);
 int unused_readfd(void *ctx, int fd, char *buf, size_t n);
 int unused_sig(void *ctx, int pid, int sig);
 int unused_wait(void *ctx, int pid, int timeout_ms, int *status);
-int unused_pcm(void *ctx, const char *playback, const char *capture);
+int unused_pcm(void *ctx, const char *playback, const char *capture, int rate_hz);
 int unused_pcm_io(void *ctx, const void *data, size_t n);
 int unused_pcm_in(void *ctx, void *data, size_t n);
 void unused_pcm_close(void *ctx);

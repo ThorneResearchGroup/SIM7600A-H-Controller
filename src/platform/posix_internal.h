@@ -51,6 +51,8 @@ struct posix_state {
     pthread_t desk_play;
     int desk_on;
     atomic_int desk_stop;
+    int pcm_rate;
+    size_t pcm_frame;
     snd_pcm_t *wav_play;
     pa_simple *wav_pa;
     pthread_t wav_thread;
@@ -91,7 +93,7 @@ int open_alsa_stream(snd_pcm_t **out, const char *name, snd_pcm_stream_t stream,
 int open_pa_stream(pa_simple **out, const char *device, pa_stream_direction_t dir, const char *stream,
                           const pa_buffer_attr *attr);
 int open_resolved_capture(snd_pcm_t **alsa, pa_simple **pa, const char *configured, const char *stream);
-int open_directed(snd_pcm_t **alsa, pa_simple **pa, const char *device, int capture, const char *stream);
+int open_directed(snd_pcm_t **alsa, pa_simple **pa, const char *device, int capture, const char *stream, int rate_hz);
 int pulse_wait(pa_mainloop *ml, int64_t deadline, const int *flag);
 void pulse_drop(pa_mainloop *ml, pa_context *context, pa_operation *op, int *dead);
 int probe_capture_name(const char *configured, char *chosen, size_t chosen_n);
@@ -99,7 +101,7 @@ int prepare_headset(posix_state *st, const char *capture, char *playback, size_t
 void restore_then_shutdown(posix_state *st);
 int capture_is_direct(const char *device);
 int posix_audio_devices(void *ctx, int capture, char ids[][128], char labels[][128], int max, int *count);
-int posix_pcm_open(void *ctx, const char *playback, const char *capture);
+int posix_pcm_open(void *ctx, const char *playback, const char *capture, int rate_hz);
 int posix_pcm_write(void *ctx, const void *data, size_t n);
 int posix_pcm_read(void *ctx, void *data, size_t n);
 void posix_pcm_close(void *ctx);

@@ -271,6 +271,22 @@ void reply_for(fake_io *fake, const char *cmd) {
             fake->clcc[0] = '\0';
         }
         queue_text(fake, "\r\nOK\r\n");
+    } else if (strcmp(cmd, "AT+CPCMFRM?") == 0) {
+        if (fake->pcm_query_error) {
+            queue_text(fake, "\r\nERROR\r\n");
+        } else if (fake->pcm_frm_query == 1) {
+            queue_text(fake, "\r\n+CPCMFRM: 1\r\n\r\nOK\r\n");
+        } else if (fake->pcm_frm_query == 2) {
+            queue_text(fake, "\r\n+CPCMFRM: 0\r\n\r\nOK\r\n");
+        } else {
+            queue_text(fake, "\r\nOK\r\n");
+        }
+    } else if (strncmp(cmd, "AT+CPCMBANDWIDTH=", 17) == 0) {
+        if (fake->pcm_bw_error) {
+            queue_text(fake, "\r\nERROR\r\n");
+        } else {
+            queue_text(fake, "\r\nOK\r\n");
+        }
     } else if (fake->pcm_frm_error && strcmp(cmd, "AT+CPCMFRM=0") == 0) {
         queue_text(fake, "\r\nERROR\r\n");
     } else if (fake->pcm_reg_error && strncmp(cmd, "AT+CPCMREG=", 11) == 0) {
@@ -344,19 +360,22 @@ int fake_write(void *ctx, int fd, const void *data, size_t n) {
         if (fake->pcm_short > 0 && take > (size_t)fake->pcm_short) {
             take = (size_t)fake->pcm_short;
         }
-        if (fake->pcm_acc_n < 320) {
-            int room = 320 - fake->pcm_acc_n;
-            int copy = (int)take < room ? (int)take : room;
-            if (copy > 0) {
-                memcpy(fake->pcm_acc + fake->pcm_acc_n, data, (size_t)copy);
-                fake->pcm_acc_n += copy;
+        {
+            int frame_n = fake->pcm_rate == 16000 ? 640 : 320;
+            if (fake->pcm_acc_n < frame_n) {
+                int room = frame_n - fake->pcm_acc_n;
+                int copy = (int)take < room ? (int)take : room;
+                if (copy > 0) {
+                    memcpy(fake->pcm_acc + fake->pcm_acc_n, data, (size_t)copy);
+                    fake->pcm_acc_n += copy;
+                }
             }
-        }
-        fake->pcm_to_modem += (int)take;
-        if (fake->pcm_acc_n == 320) {
-            memcpy(fake->pcm_last, fake->pcm_acc, 320);
-            fake->pcm_last_n = 320;
-            fake->pcm_acc_n = 0;
+            fake->pcm_to_modem += (int)take;
+            if (fake->pcm_acc_n == frame_n) {
+                memcpy(fake->pcm_last, fake->pcm_acc, (size_t)frame_n);
+                fake->pcm_last_n = frame_n;
+                fake->pcm_acc_n = 0;
+            }
         }
         return (int)take;
     }
@@ -592,10 +611,13 @@ void fake_stop_pcm(void *ctx) {
     fake->pcm_stops++;
 }
 
-int fake_pcm_open(void *ctx, const char *playback, const char *capture) {
-    (void)ctx;
+int fake_pcm_open(void *ctx, const char *playback, const char *capture, int rate_hz) {
+    fake_io *fake = ctx;
     (void)playback;
     (void)capture;
+    if (fake != NULL) {
+        fake->pcm_rate = rate_hz;
+    }
     return 0;
 }
 
@@ -628,16 +650,19 @@ int fake_pcm_write(void *ctx, const void *data, size_t n) {
 
 int fake_pcm_read_dev(void *ctx, void *data, size_t n) {
     fake_io *fake = ctx;
-    if (data == NULL || n != 320) {
-        return -1;
+    {
+        int frame_n = fake->pcm_rate == 16000 ? 640 : 320;
+        if (data == NULL || (int)n != frame_n) {
+            return -1;
+        }
+        if (fake->pcm_mic_set) {
+            fill_le_frame(data, n, fake->pcm_mic_sample);
+        } else {
+            memset(data, 0x11, (size_t)frame_n);
+        }
+        fake->pcm_from_dev += frame_n;
+        return frame_n;
     }
-    if (fake->pcm_mic_set) {
-        fill_le_frame(data, n, fake->pcm_mic_sample);
-    } else {
-        memset(data, 0x11, 320);
-    }
-    fake->pcm_from_dev += 320;
-    return 320;
 }
 
 void fake_pcm_close(void *ctx) {

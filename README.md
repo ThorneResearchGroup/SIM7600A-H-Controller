@@ -23,7 +23,7 @@ Debian, Ubuntu, or Raspberry Pi OS Bookworm. The code stays on the GTK 4.8 API.
 Packages:
 
 - `build-essential`, `cmake`, `pkg-config`, `gcc`
-- `libgtk-4-dev`, `libsqlite3-dev`, `libasound2-dev`, `libpulse-dev`, `libcmocka-dev`, `libosmocore-dev`, `libgps-dev`, `gpsd`
+- `libgtk-4-dev`, `libsqlite3-dev`, `libasound2-dev`, `libpulse-dev`, `libcmocka-dev`, `libosmocore-dev`, `libgps-dev`, `gpsd`, `libcurl4-openssl-dev`
 - `libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev`, `gstreamer1.0-plugins-base`, `gstreamer1.0-plugins-good`
 - `network-manager` (used when a data session should become the Pi's default route)
 
@@ -68,7 +68,7 @@ Pi internet and the modem's own IP stack are mutually exclusive. Switching asks 
 
 A TCP listener and active FTP use the modem's address. Carrier NAT often blocks inbound connections. Transparent socket mode seizes the AT port until you send `+++`.
 
-HTTP responses larger than 1 MiB are saved through a file chooser and are not shown in the window. FTP and mail attachments are staged on the modem and capped at 5 MiB.
+HTTP, FTP, and mail use libcurl on this computer. MMS retrieval still uses the modem AT HTTP commands. HTTP responses larger than 1 MiB are not shown in the window. Mail attachments are capped at 5 MiB.
 
 ## Tests
 

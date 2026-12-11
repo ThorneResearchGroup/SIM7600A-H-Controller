@@ -1,8 +1,12 @@
+#define _XOPEN_SOURCE 700
+
 #include <cmocka.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #pragma message "gpsd client"
+#pragma message "libcurl fetch"
 
 #include "sim7600/modem.h"
 #include "sim7600/str.h"
@@ -354,6 +358,37 @@ static void test_modem_commands(void **state) {
     assert_int_equal(sock_send_plan(1, 4, &list), SIM_OK);
     assert_int_equal(list.prompt, 0);
     assert_int_equal(sock_close_plan(1, &list), SIM_OK);
+    {
+        FILE *fp;
+        char url[128];
+        uint8_t raw[32];
+        size_t got = 0;
+        const char *path = "/tmp/sim7600-libcurl-fetch.txt";
+        app_config net;
+        sock_request closed;
+        fp = fopen(path, "wb");
+        assert_non_null(fp);
+        assert_int_equal(fwrite("hello\nworld", 1, 11, fp), 11);
+        fclose(fp);
+        snprintf(url, sizeof url, "file://%s", path);
+        assert_int_equal(http_fetch("HEAD", url, NULL, raw, sizeof raw, &got), SIM_DENIED);
+        assert_int_equal(http_fetch("GET", url, NULL, raw, sizeof raw, &got), SIM_OK);
+        assert_int_equal(got, 11);
+        assert_memory_equal(raw, "hello\nworld", 11);
+        unlink(path);
+        config_init(&net);
+        sim_copy(net.ftp_host, sizeof net.ftp_host, "127.0.0.1");
+        net.ftp_port = 1;
+        assert_int_equal(ftp_fetch(&net, FTP_LIST, 0, NULL, NULL, raw, sizeof raw, &got), SIM_ERR);
+        sim_copy(net.mail_smtp, sizeof net.mail_smtp, "127.0.0.1");
+        net.mail_smtp_port = 1;
+        sim_copy(net.mail_from, sizeof net.mail_from, "me@example.com");
+        assert_int_equal(mail_deliver(&net, MAIL_OP_SEND, "a@b.c", "Hi", "body", NULL, 0, raw, sizeof raw, &got), SIM_ERR);
+        memset(&closed, 0, sizeof closed);
+        closed.port = 1;
+        sim_copy(closed.host, sizeof closed.host, "127.0.0.1");
+        assert_int_equal(tcp_exchange(SOCK_OP_OPEN, &closed, NULL, 0, NULL, 0, NULL), SIM_ERR);
+    }
 
     assert_int_equal(parse_csq("+CSQ: 18,0", &rssi), SIM_OK);
     assert_int_equal(rssi, 18);

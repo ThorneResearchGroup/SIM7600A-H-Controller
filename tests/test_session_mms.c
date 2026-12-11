@@ -197,16 +197,30 @@ void test_session_mms(void **state) {
 
     fake.http_mode = 1;
     fake.http_fail = 0;
-    memset(&req, 0, sizeof req);
-    req.kind = REQ_HTTP;
-    sim_copy(req.name, sizeof req.name, "GET");
-    sim_copy(req.extra, sizeof req.extra, "https://example.test/");
-    assert_int_equal(session_request(modem, &req), SIM_OK);
-    assert_int_equal(pump_some(modem, 80, &ev, EV_HTTP, NULL), 1);
-    payload = session_payload(modem, &payload_n);
-    assert_non_null(payload);
-    assert_int_equal(payload_n, 11);
-    assert_memory_equal(payload, "hello\nworld", 11);
+    {
+        char hello_path[512];
+        char url[576];
+        FILE *fp;
+        snprintf(hello_path, sizeof hello_path, "%s/hello.txt", dir);
+        fp = fopen(hello_path, "wb");
+        assert_non_null(fp);
+        assert_int_equal(fwrite("hello\nworld", 1, 11, fp), 11);
+        fclose(fp);
+        snprintf(url, sizeof url, "file://%s", hello_path);
+        clear_sent(&fake);
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_HTTP;
+        sim_copy(req.name, sizeof req.name, "GET");
+        sim_copy(req.extra, sizeof req.extra, url);
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        assert_int_equal(pump_some(modem, 80, &ev, EV_HTTP, NULL), 1);
+        payload = session_payload(modem, &payload_n);
+        assert_non_null(payload);
+        assert_int_equal(payload_n, 11);
+        assert_memory_equal(payload, "hello\nworld", 11);
+        assert_null(strstr(fake.sent, "AT+HTTPINIT\n"));
+        unlink(hello_path);
+    }
 
     clear_sent(&fake);
     fake.http_mode = 0;

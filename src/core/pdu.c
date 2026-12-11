@@ -9,7 +9,6 @@
 
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
 
 static int alphabet_of(uint8_t dcs, int *cls) {
     int alpha;
@@ -450,9 +449,6 @@ static void write_scts(const uint8_t ts[7], char *out, size_t n) {
     int tzh;
     int tzm;
     int sign;
-    uint8_t copy[8];
-    uint8_t generated[7];
-    time_t decoded;
     if (out == NULL || n == 0) {
         return;
     }
@@ -472,14 +468,6 @@ static void write_scts(const uint8_t ts[7], char *out, size_t n) {
     }
     sign = (ts[6] & 0x08) != 0 ? -1 : 1;
     quarters = gsm411_unbcdify((uint8_t)((ts[6] & 0x07) | (ts[6] & 0xf0)));
-    /* gsm340_scts applies the host zone, so the text keeps the SMSC semi-octets. */
-    memcpy(copy, ts, 7);
-    copy[7] = 0;
-    decoded = gsm340_scts(copy);
-    if (decoded != (time_t)-1 && localtime(&decoded) != NULL) {
-        gsm340_gen_scts(generated, decoded);
-        (void)generated;
-    }
     tzh = quarters / 4;
     tzm = (quarters % 4) * 15;
     year = fields[0] + (fields[0] >= 80 ? 1900 : 2000);

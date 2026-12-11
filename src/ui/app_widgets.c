@@ -1,0 +1,437 @@
+#define _GNU_SOURCE
+
+#include "app_internal.h"
+
+char *buffer_text(GtkTextBuffer *buf) {
+    GtkTextIter start;
+    GtkTextIter end;
+    gtk_text_buffer_get_bounds(buf, &start, &end);
+    return gtk_text_buffer_get_text(buf, &start, &end, FALSE);
+}
+
+const char *editable_text(GtkWidget *widget) {
+    const char *text = gtk_editable_get_text(GTK_EDITABLE(widget));
+    return text != NULL ? text : "";
+}
+
+int selected_index(GtkWidget *drop, int max_index) {
+    guint sel = gtk_drop_down_get_selected(GTK_DROP_DOWN(drop));
+    if (sel > (guint)max_index) {
+        return 0;
+    }
+    return (int)sel;
+}
+
+void format_local(const char *iso, char *out, size_t n) {
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    int hour = 0;
+    int min = 0;
+    int sec = 0;
+    struct tm utc;
+    struct tm local;
+    time_t when;
+    if (iso == NULL || sscanf(iso, "%d-%d-%dT%d:%d:%d", &year, &month, &day, &hour, &min, &sec) != 6) {
+        sim_copy(out, n, iso != NULL ? iso : "");
+        return;
+    }
+    memset(&utc, 0, sizeof utc);
+    utc.tm_year = year - 1900;
+    utc.tm_mon = month - 1;
+    utc.tm_mday = day;
+    utc.tm_hour = hour;
+    utc.tm_min = min;
+    utc.tm_sec = sec;
+    when = timegm(&utc);
+    if (when == (time_t)-1 || localtime_r(&when, &local) == NULL || strftime(out, n, "%Y-%m-%d %H:%M", &local) == 0) {
+        sim_copy(out, n, iso);
+    }
+}
+
+void title_word(const char *in, char *out, size_t n) {
+    sim_copy(out, n, in != NULL ? in : "");
+    if (out[0] >= 'a' && out[0] <= 'z') {
+        out[0] = (char)(out[0] - 'a' + 'A');
+    }
+}
+
+void list_clear(GtkWidget *box) {
+    GtkWidget *child = gtk_widget_get_first_child(box);
+    while (child != NULL) {
+        GtkWidget *next = gtk_widget_get_next_sibling(child);
+#if GTK_CHECK_VERSION(4, 10, 0)
+        gtk_list_box_remove(GTK_LIST_BOX(box), child);
+#else
+        gtk_widget_unparent(child);
+#endif
+        child = next;
+    }
+}
+
+GtkWidget *vbox_new(void) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_margin_top(box, 8);
+    gtk_widget_set_margin_bottom(box, 8);
+    gtk_widget_set_margin_start(box, 8);
+    gtk_widget_set_margin_end(box, 8);
+    return box;
+}
+
+GtkWidget *scrolled(GtkWidget *child) {
+    GtkWidget *window = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(window), child);
+    gtk_widget_set_vexpand(window, TRUE);
+    gtk_widget_set_hexpand(window, TRUE);
+    return window;
+}
+
+GtkWidget *labeled(const char *name, GtkWidget *child) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *lab = gtk_label_new(name);
+    gtk_widget_set_hexpand(child, TRUE);
+    gtk_box_append(GTK_BOX(box), lab);
+    gtk_box_append(GTK_BOX(box), child);
+    return box;
+}
+
+GtkWidget *view_new(void) {
+    GtkWidget *view = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(view), FALSE);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(view), TRUE);
+    return view;
+}
+
+void set_view_text(GtkWidget *view, const char *text) {
+    GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
+    gtk_text_buffer_set_text(buf, text != NULL ? text : "", -1);
+}
+
+int normalize_number(const char *in, char *out, size_t n) {
+    return number_normalize(in, out, n) == SIM_OK;
+}
+
+gboolean hide_on_close(GtkWindow *win, gpointer user) {
+    (void)user;
+    gtk_widget_set_visible(GTK_WIDGET(win), FALSE);
+    return TRUE;
+}
+
+void remember_tool(Ui *ui, GtkWidget **slot, const char *title, GtkWidget *child, int w, int h) {
+    GtkWidget *win;
+    if (*slot != NULL) {
+        gtk_window_present(GTK_WINDOW(*slot));
+        return;
+    }
+    win = gtk_window_new();
+    gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(ui->main_window));
+    gtk_window_set_title(GTK_WINDOW(win), title);
+    gtk_window_set_default_size(GTK_WINDOW(win), w, h);
+    gtk_window_set_child(GTK_WINDOW(win), child);
+    g_signal_connect(win, "close-request", G_CALLBACK(hide_on_close), NULL);
+    *slot = win;
+    gtk_window_present(GTK_WINDOW(win));
+}
+
+unsigned mix_text(unsigned h, const char *text) {
+    if (text == NULL) {
+        return h;
+    }
+    while (*text != '\0') {
+        h = h * 33u + (unsigned char)(*text);
+        text++;
+    }
+    return h;
+}
+
+static void strip_trailing_slash(char *text) {
+    size_t n;
+    if (text == NULL) {
+        return;
+    }
+    n = strlen(text);
+    while (n > 1 && text[n - 1] == '/') {
+        text[--n] = '\0';
+    }
+}
+
+static int dirs_equal(const char *a, const char *b) {
+    char left[SIM_PATH_MAX];
+    char right[SIM_PATH_MAX];
+    char real_left[PATH_MAX];
+    char real_right[PATH_MAX];
+    if (a == NULL || b == NULL) {
+        return 0;
+    }
+    sim_copy(left, sizeof left, a);
+    sim_copy(right, sizeof right, b);
+    strip_trailing_slash(left);
+    strip_trailing_slash(right);
+    if (sim_eq(left, right)) {
+        return 1;
+    }
+    if (realpath(left, real_left) != NULL && realpath(right, real_right) != NULL && sim_eq(real_left, real_right)) {
+        return 1;
+    }
+    return 0;
+}
+
+static int join_tls_path(char *out, size_t n, const char *dir, const char *name) {
+    size_t dir_len;
+    size_t name_len;
+    int slash;
+    if (out == NULL || dir == NULL || dir[0] == '\0' || name == NULL || name[0] == '\0' || n == 0) {
+        return -1;
+    }
+    dir_len = strlen(dir);
+    name_len = strlen(name);
+    slash = dir[dir_len - 1] != '/';
+    if (dir_len + (size_t)slash + name_len + 1 > n) {
+        return -1;
+    }
+    memcpy(out, dir, dir_len);
+    if (slash) {
+        out[dir_len] = '/';
+        memcpy(out + dir_len + 1, name, name_len + 1);
+    } else {
+        memcpy(out + dir_len, name, name_len + 1);
+    }
+    return 0;
+}
+
+static int write_full(int fd, const char *buf, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        ssize_t wrote = write(fd, buf + off, n - off);
+        if (wrote < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (wrote == 0) {
+            return -1;
+        }
+        off += (size_t)wrote;
+    }
+    return 0;
+}
+
+static int same_file(const char *a, const char *b) {
+    struct stat left;
+    struct stat right;
+    if (stat(a, &left) != 0 || stat(b, &right) != 0) {
+        return 0;
+    }
+    return left.st_ino == right.st_ino && left.st_dev == right.st_dev;
+}
+
+static int copy_file_0600(const char *src, const char *dst) {
+    int in_fd;
+    int out_fd;
+    char buf[8192];
+    ssize_t got;
+    if (src == NULL || dst == NULL) {
+        return -1;
+    }
+    if (same_file(src, dst)) {
+        out_fd = open(dst, O_RDONLY | O_CLOEXEC);
+        if (out_fd < 0 || fchmod(out_fd, 0600) != 0) {
+            if (out_fd >= 0) {
+                close(out_fd);
+            }
+            return -1;
+        }
+        return close(out_fd) == 0 ? 0 : -1;
+    }
+    in_fd = open(src, O_RDONLY | O_CLOEXEC);
+    if (in_fd < 0) {
+        return -1;
+    }
+    out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (out_fd < 0) {
+        close(in_fd);
+        return -1;
+    }
+    if (fchmod(out_fd, 0600) != 0) {
+        close(in_fd);
+        close(out_fd);
+        return -1;
+    }
+    for (;;) {
+        got = read(in_fd, buf, sizeof buf);
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(in_fd);
+            close(out_fd);
+            return -1;
+        }
+        if (got == 0) {
+            break;
+        }
+        if (write_full(out_fd, buf, (size_t)got) != 0) {
+            close(in_fd);
+            close(out_fd);
+            return -1;
+        }
+    }
+    close(in_fd);
+    if (close(out_fd) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static void store_tls_path(Ui *ui, GtkWidget *entry, const char *path) {
+    char *dst = NULL;
+    size_t cap = 0;
+    if (strlen(path) >= SIM_PATH_MAX) {
+        show_notice(ui, "Could not copy the TLS file");
+        return;
+    }
+    gtk_editable_set_text(GTK_EDITABLE(entry), path);
+    if (entry == ui->set_ca) {
+        dst = ui->cfg->tls_ca;
+        cap = sizeof ui->cfg->tls_ca;
+    } else if (entry == ui->set_cert) {
+        dst = ui->cfg->tls_cert;
+        cap = sizeof ui->cfg->tls_cert;
+    } else if (entry == ui->set_key) {
+        dst = ui->cfg->tls_key;
+        cap = sizeof ui->cfg->tls_key;
+    }
+    if (dst == NULL) {
+        return;
+    }
+    g_mutex_lock(&ui->req_mu);
+    sim_copy(dst, cap, path);
+    ui->cfg_dirty = 1;
+    g_mutex_unlock(&ui->req_mu);
+}
+
+static void apply_tls_choice(Ui *ui, GtkWidget *entry, const char *path, const char *tls_name) {
+    char *parent;
+    char dest[SIM_PATH_MAX];
+    const char *stored = path;
+    if (ui == NULL || entry == NULL || path == NULL || path[0] == '\0' || tls_name == NULL) {
+        return;
+    }
+    parent = g_path_get_dirname(path);
+    if (parent != NULL && dirs_equal(parent, ui->cfg->config_dir)) {
+        g_free(parent);
+        store_tls_path(ui, entry, path);
+        return;
+    }
+    g_free(parent);
+    if (join_tls_path(dest, sizeof dest, ui->cfg->config_dir, tls_name) != 0 || copy_file_0600(path, dest) != 0) {
+        show_notice(ui, "Could not copy the TLS file");
+        return;
+    }
+    stored = dest;
+    store_tls_path(ui, entry, stored);
+}
+
+static void on_pick_file(GtkWidget *widget, int response, gpointer user) {
+    PickTarget *pick = user;
+    if (response == GTK_RESPONSE_ACCEPT) {
+        GFile *file;
+        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+        file = gtk_file_chooser_get_file(GTK_FILE_CHOOSER(widget));
+        G_GNUC_END_IGNORE_DEPRECATIONS
+        if (file != NULL) {
+            char *path = g_file_get_path(file);
+            if (path != NULL) {
+                if (pick->tls_name[0] != '\0') {
+                    apply_tls_choice(pick->ui, pick->entry, path, pick->tls_name);
+                } else {
+                    gtk_editable_set_text(GTK_EDITABLE(pick->entry), path);
+                }
+                g_free(path);
+            }
+            g_object_unref(file);
+        }
+    }
+    gtk_window_destroy(GTK_WINDOW(widget));
+    g_free(pick);
+}
+
+static void pick_file(Ui *ui, GtkWidget *entry, const char *title, const char *tls_name) {
+    GtkWidget *dialog;
+    PickTarget *pick = g_new0(PickTarget, 1);
+    pick->entry = entry;
+    pick->ui = ui;
+    if (tls_name != NULL) {
+        sim_copy(pick->tls_name, sizeof pick->tls_name, tls_name);
+    }
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    dialog = gtk_file_chooser_dialog_new(title, GTK_WINDOW(ui->main_window), GTK_FILE_CHOOSER_ACTION_OPEN, "_Cancel",
+                                         GTK_RESPONSE_CANCEL, "_Open", GTK_RESPONSE_ACCEPT, NULL);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+    g_signal_connect(dialog, "response", G_CALLBACK(on_pick_file), pick);
+    gtk_window_present(GTK_WINDOW(dialog));
+}
+
+static void on_pick_clicked(GtkButton *button, gpointer user) {
+    Ui *ui = user;
+    GtkWidget *entry = g_object_get_data(G_OBJECT(button), "entry");
+    pick_file(ui, entry, "Choose a file", NULL);
+}
+
+static void on_tls_choose(GtkButton *button, gpointer user) {
+    Ui *ui = user;
+    GtkWidget *entry = g_object_get_data(G_OBJECT(button), "entry");
+    const char *tls_name = g_object_get_data(G_OBJECT(button), "tls");
+    pick_file(ui, entry, "Choose a file", tls_name);
+}
+
+GtkWidget *path_row(Ui *ui, const char *name, GtkWidget **entry_out) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *entry = gtk_entry_new();
+    GtkWidget *button = gtk_button_new_with_label("Browse");
+    *entry_out = entry;
+    gtk_widget_set_hexpand(entry, TRUE);
+    g_object_set_data(G_OBJECT(button), "entry", entry);
+    g_signal_connect(button, "clicked", G_CALLBACK(on_pick_clicked), ui);
+    gtk_box_append(GTK_BOX(box), gtk_label_new(name));
+    gtk_box_append(GTK_BOX(box), entry);
+    gtk_box_append(GTK_BOX(box), button);
+    return box;
+}
+
+int entry_fits(const char *text, size_t cap) {
+    return text == NULL || strlen(text) < cap;
+}
+
+void copy_entry(char *dst, size_t n, GtkWidget *entry) {
+    sim_copy(dst, n, editable_text(entry));
+}
+
+GtkWidget *secret_entry(void) {
+    GtkWidget *entry = gtk_entry_new();
+    gtk_entry_set_visibility(GTK_ENTRY(entry), FALSE);
+    return entry;
+}
+
+GtkWidget *section_frame(const char *title, GtkWidget **body) {
+    GtkWidget *frame = gtk_frame_new(title);
+    GtkWidget *box = vbox_new();
+    gtk_frame_set_child(GTK_FRAME(frame), box);
+    *body = box;
+    return frame;
+}
+
+GtkWidget *tls_row(Ui *ui, const char *name, GtkWidget *entry, const char *tls_name) {
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *button = gtk_button_new_with_label("Choose");
+    gtk_widget_set_hexpand(entry, TRUE);
+    g_object_set_data(G_OBJECT(button), "entry", entry);
+    g_object_set_data_full(G_OBJECT(button), "tls", g_strdup(tls_name), g_free);
+    g_signal_connect(button, "clicked", G_CALLBACK(on_tls_choose), ui);
+    gtk_box_append(GTK_BOX(row), gtk_label_new(name));
+    gtk_box_append(GTK_BOX(row), entry);
+    gtk_box_append(GTK_BOX(row), button);
+    return row;
+}

@@ -1,0 +1,454 @@
+#define _GNU_SOURCE
+
+#include "app_internal.h"
+
+static void on_decline(GtkButton *button, gpointer user);
+static void on_hangup(GtkButton *button, gpointer user);
+static void on_answer_waiting(GtkButton *button, gpointer user);
+static void on_decline_waiting(GtkButton *button, gpointer user);
+static void on_mute(GtkButton *button, gpointer user);
+static void on_hold(GtkButton *button, gpointer user);
+static void on_speaker(GtkButton *button, gpointer user);
+static void on_voicemail(GtkButton *button, gpointer user);
+static void on_answer(GtkButton *button, gpointer user);
+static void on_join(GtkButton *button, gpointer user);
+static void on_pin_cancel(GtkButton *button, gpointer user);
+static void on_pin_ok(GtkButton *button, gpointer user);
+
+static void on_call_focus(GtkEventControllerFocus *controller, gpointer user) {
+    (void)controller;
+    mark_seen(user, "", 1);
+}
+
+static void on_call_leave(GtkEventControllerFocus *controller, gpointer user) {
+    (void)controller;
+    mark_seen(user, "", 0);
+}
+
+static int tone_from_key(guint keyval, char *out) {
+    if (keyval >= GDK_KEY_0 && keyval <= GDK_KEY_9) {
+        *out = (char)('0' + (int)(keyval - GDK_KEY_0));
+        return 1;
+    }
+    if (keyval >= GDK_KEY_KP_0 && keyval <= GDK_KEY_KP_9) {
+        *out = (char)('0' + (int)(keyval - GDK_KEY_KP_0));
+        return 1;
+    }
+    if (keyval == GDK_KEY_asterisk || keyval == GDK_KEY_KP_Multiply) {
+        *out = '*';
+        return 1;
+    }
+    if (keyval == GDK_KEY_numbersign) {
+        *out = '#';
+        return 1;
+    }
+    return 0;
+}
+
+static void note_tone(Ui *ui, char key) {
+    size_t n = strlen(ui->call_tones);
+    if (n >= 32) {
+        return;
+    }
+    ui->call_tones[n] = key;
+    ui->call_tones[n + 1] = '\0';
+    if (ui->call_tones_label != NULL) {
+        gtk_label_set_text(GTK_LABEL(ui->call_tones_label), ui->call_tones);
+    }
+}
+
+static void send_dtmf(Ui *ui, const char *tone) {
+    sim_request req;
+    if (ui == NULL || ui->shown_call_state != 2 || ui->shown_call_held || tone == NULL || tone[0] == '\0' ||
+        tone[1] != '\0') {
+        return;
+    }
+    req = req_kind(REQ_DTMF);
+    sim_copy(req.text, sizeof req.text, tone);
+    push_req(ui, &req);
+    note_tone(ui, tone[0]);
+}
+
+static void on_dtmf_key(GtkButton *button, gpointer user) {
+    const char *tone = g_object_get_data(G_OBJECT(button), "tone");
+    send_dtmf(user, tone);
+}
+
+static gboolean on_call_key(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state,
+                            gpointer user) {
+    Ui *ui = user;
+    char key = 0;
+    char text[2];
+    (void)controller;
+    (void)keycode;
+    (void)state;
+    if (ui->shown_call_state != 2 || ui->shown_call_held || !tone_from_key(keyval, &key)) {
+        return FALSE;
+    }
+    text[0] = key;
+    text[1] = '\0';
+    send_dtmf(ui, text);
+    return TRUE;
+}
+
+void present_call(Ui *ui) {
+    GtkWidget *box;
+    GtkEventController *focus;
+    GtkEventController *keys;
+    static const char *pad[] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"};
+    int i;
+    if (ui->call_window != NULL) {
+        gtk_widget_set_visible(ui->call_window, TRUE);
+        gtk_window_present(GTK_WINDOW(ui->call_window));
+        return;
+    }
+    ui->call_window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(ui->call_window), "Call");
+    gtk_window_set_transient_for(GTK_WINDOW(ui->call_window), GTK_WINDOW(ui->main_window));
+    gtk_window_set_default_size(GTK_WINDOW(ui->call_window), 320, 640);
+    box = vbox_new();
+    ui->call_label = gtk_label_new("No call");
+    gtk_label_set_wrap(GTK_LABEL(ui->call_label), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(ui->call_label), 0);
+    ui->call_pad = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(ui->call_pad), 6);
+    gtk_grid_set_column_spacing(GTK_GRID(ui->call_pad), 6);
+    gtk_grid_set_row_homogeneous(GTK_GRID(ui->call_pad), TRUE);
+    gtk_grid_set_column_homogeneous(GTK_GRID(ui->call_pad), TRUE);
+    for (i = 0; i < 12; i++) {
+        ui->call_keys[i] = gtk_button_new_with_label(pad[i]);
+        g_object_set_data(G_OBJECT(ui->call_keys[i]), "tone", (gpointer)pad[i]);
+        g_signal_connect(ui->call_keys[i], "clicked", G_CALLBACK(on_dtmf_key), ui);
+        gtk_grid_attach(GTK_GRID(ui->call_pad), ui->call_keys[i], i % 3, i / 3, 1, 1);
+    }
+    ui->call_tones_label = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(ui->call_tones_label), 0);
+    gtk_label_set_wrap(GTK_LABEL(ui->call_tones_label), TRUE);
+    ui->call_answer = gtk_button_new_with_label("Answer");
+    ui->call_voicemail = gtk_button_new_with_label("Voicemail");
+    ui->call_decline = gtk_button_new_with_label("Decline");
+    ui->call_hangup = gtk_button_new_with_label("Hang up");
+    ui->call_mute = gtk_button_new_with_label("Mute");
+    ui->call_speaker = gtk_button_new_with_label("Speaker");
+    ui->call_hold = gtk_button_new_with_label("Hold");
+    ui->call_join = gtk_button_new_with_label("Join");
+    ui->call_answer_waiting = gtk_button_new_with_label("Answer waiting");
+    ui->call_decline_waiting = gtk_button_new_with_label("Decline waiting");
+    gtk_widget_set_visible(ui->call_voicemail, FALSE);
+    gtk_widget_set_visible(ui->call_mute, FALSE);
+    gtk_widget_set_visible(ui->call_speaker, FALSE);
+    gtk_widget_set_visible(ui->call_hold, FALSE);
+    gtk_widget_set_visible(ui->call_join, FALSE);
+    gtk_widget_set_visible(ui->call_answer_waiting, FALSE);
+    gtk_widget_set_visible(ui->call_decline_waiting, FALSE);
+    g_signal_connect(ui->call_answer, "clicked", G_CALLBACK(on_answer), ui);
+    g_signal_connect(ui->call_voicemail, "clicked", G_CALLBACK(on_voicemail), ui);
+    g_signal_connect(ui->call_decline, "clicked", G_CALLBACK(on_decline), ui);
+    g_signal_connect(ui->call_hangup, "clicked", G_CALLBACK(on_hangup), ui);
+    g_signal_connect(ui->call_mute, "clicked", G_CALLBACK(on_mute), ui);
+    g_signal_connect(ui->call_speaker, "clicked", G_CALLBACK(on_speaker), ui);
+    g_signal_connect(ui->call_hold, "clicked", G_CALLBACK(on_hold), ui);
+    g_signal_connect(ui->call_join, "clicked", G_CALLBACK(on_join), ui);
+    g_signal_connect(ui->call_answer_waiting, "clicked", G_CALLBACK(on_answer_waiting), ui);
+    g_signal_connect(ui->call_decline_waiting, "clicked", G_CALLBACK(on_decline_waiting), ui);
+    gtk_box_append(GTK_BOX(box), ui->call_label);
+    gtk_box_append(GTK_BOX(box), ui->call_pad);
+    gtk_box_append(GTK_BOX(box), ui->call_tones_label);
+    gtk_box_append(GTK_BOX(box), ui->call_mute);
+    gtk_box_append(GTK_BOX(box), ui->call_speaker);
+    gtk_box_append(GTK_BOX(box), ui->call_hold);
+    gtk_box_append(GTK_BOX(box), ui->call_join);
+    gtk_box_append(GTK_BOX(box), ui->call_answer_waiting);
+    gtk_box_append(GTK_BOX(box), ui->call_decline_waiting);
+    gtk_box_append(GTK_BOX(box), ui->call_answer);
+    gtk_box_append(GTK_BOX(box), ui->call_voicemail);
+    gtk_box_append(GTK_BOX(box), ui->call_decline);
+    gtk_box_append(GTK_BOX(box), ui->call_hangup);
+    gtk_window_set_child(GTK_WINDOW(ui->call_window), box);
+    focus = gtk_event_controller_focus_new();
+    g_signal_connect(focus, "enter", G_CALLBACK(on_call_focus), ui);
+    g_signal_connect(focus, "leave", G_CALLBACK(on_call_leave), ui);
+    gtk_widget_add_controller(ui->call_window, focus);
+    keys = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(keys), GTK_PHASE_CAPTURE);
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(on_call_key), ui);
+    gtk_widget_add_controller(ui->call_window, keys);
+    g_signal_connect(ui->call_window, "close-request", G_CALLBACK(hide_on_close), NULL);
+    gtk_window_present(GTK_WINDOW(ui->call_window));
+}
+
+static void on_answer(GtkButton *button, gpointer user) {
+    (void)button;
+    send_simple(user, REQ_ANSWER);
+}
+
+static void on_voicemail(GtkButton *button, gpointer user) {
+    (void)button;
+    send_simple(user, REQ_VOICEMAIL);
+}
+
+static void on_decline(GtkButton *button, gpointer user) {
+    (void)button;
+    send_simple(user, REQ_DECLINE);
+}
+
+static void on_hangup(GtkButton *button, gpointer user) {
+    (void)button;
+    send_simple(user, REQ_HANGUP);
+}
+
+static int call_flag(Ui *ui, int which) {
+    int value = 0;
+    g_mutex_lock(&ui->model_mu);
+    if (which == 0) {
+        value = ui->info.call_muted;
+    } else if (which == 1) {
+        value = ui->info.call_speaker_muted;
+    } else {
+        value = ui->info.call_held;
+    }
+    g_mutex_unlock(&ui->model_mu);
+    return value;
+}
+
+static void on_mute(GtkButton *button, gpointer user) {
+    (void)button;
+    send_n1(user, REQ_MUTE, call_flag(user, 0) ? 0 : 1);
+}
+
+static void on_speaker(GtkButton *button, gpointer user) {
+    (void)button;
+    send_n1(user, REQ_SPEAKER_MUTE, call_flag(user, 1) ? 0 : 1);
+}
+
+static void on_hold(GtkButton *button, gpointer user) {
+    (void)button;
+    send_n1(user, REQ_HOLD, 2);
+}
+
+static void on_join(GtkButton *button, gpointer user) {
+    (void)button;
+    send_n1(user, REQ_HOLD, 3);
+}
+
+static void on_answer_waiting(GtkButton *button, gpointer user) {
+    (void)button;
+    send_n1(user, REQ_HOLD, 2);
+}
+
+static void on_decline_waiting(GtkButton *button, gpointer user) {
+    (void)button;
+    send_n1(user, REQ_HOLD, 0);
+}
+
+static void sync_call_pad(Ui *ui, const session_info *info) {
+    int state = info->call_state;
+    int show = state == 2 || state == 3;
+    int live = state == 2 && !info->call_held;
+    int i;
+    if (ui->call_pad != NULL) {
+        gtk_widget_set_visible(ui->call_pad, show);
+    }
+    if (ui->call_tones_label != NULL) {
+        gtk_widget_set_visible(ui->call_tones_label, show);
+        gtk_label_set_text(GTK_LABEL(ui->call_tones_label), ui->call_tones);
+    }
+    for (i = 0; i < 12; i++) {
+        if (ui->call_keys[i] != NULL) {
+            gtk_widget_set_sensitive(ui->call_keys[i], live);
+        }
+    }
+}
+
+void sync_call(Ui *ui, const session_info *info) {
+    char line[160];
+    const char *peer = info->call_peer[0] != '\0' ? info->call_peer : "unknown";
+    if (ui->call_window == NULL && info->call_state == 0) {
+        return;
+    }
+    if (info->call_state != 0 && ui->call_window == NULL) {
+        present_call(ui);
+    }
+    if (info->call_state != ui->shown_call_state && info->call_state != 0) {
+        present_call(ui);
+    }
+    ui->shown_call_state = info->call_state;
+    ui->shown_call_held = info->call_state == 2 && info->call_held;
+    if (info->call_state == 0) {
+        ui->call_timing = 0;
+        ui->call_tones[0] = '\0';
+        if (ui->call_tones_label != NULL) {
+            gtk_label_set_text(GTK_LABEL(ui->call_tones_label), "");
+        }
+        if (ui->call_window != NULL) {
+            gtk_widget_set_visible(ui->call_window, FALSE);
+        }
+        return;
+    }
+    if (info->call_state == 2 && !ui->call_timing) {
+        ui->call_timing = 1;
+        ui->call_mark = g_get_monotonic_time();
+    }
+    if (info->call_state != 2) {
+        ui->call_timing = 0;
+    }
+    if (info->call_state == 1) {
+        sim_fmt(line, sizeof line, "Incoming call from %s", peer);
+    } else if (info->call_state == 2) {
+        gint64 secs = (g_get_monotonic_time() - ui->call_mark) / G_USEC_PER_SEC;
+        if (secs < 0) {
+            secs = 0;
+        }
+        if (info->call_waiting[0] != '\0') {
+            sim_fmt(line, sizeof line, "In call with %s\nWaiting %s\n%lld s", peer, info->call_waiting, (long long)secs);
+        } else {
+            sim_fmt(line, sizeof line, "In call with %s\n%lld s", peer, (long long)secs);
+        }
+    } else {
+        sim_fmt(line, sizeof line, "Calling %s", peer);
+    }
+    gtk_label_set_text(GTK_LABEL(ui->call_label), line);
+    gtk_widget_set_sensitive(ui->call_answer, info->call_state == 1);
+    if (ui->call_voicemail != NULL) {
+        gtk_widget_set_visible(ui->call_voicemail, info->call_state == 1);
+    }
+    gtk_widget_set_sensitive(ui->call_decline, info->call_state == 1);
+    gtk_widget_set_sensitive(ui->call_hangup, info->call_state == 2 || info->call_state == 3);
+    if (ui->call_mute != NULL) {
+        gtk_button_set_label(GTK_BUTTON(ui->call_mute), info->call_muted ? "Unmute" : "Mute");
+        gtk_widget_set_visible(ui->call_mute, info->call_state == 2);
+    }
+    if (ui->call_speaker != NULL) {
+        gtk_button_set_label(GTK_BUTTON(ui->call_speaker), info->call_speaker_muted ? "Speaker on" : "Speaker");
+        gtk_widget_set_visible(ui->call_speaker, info->call_state == 2);
+    }
+    if (ui->call_hold != NULL) {
+        gtk_button_set_label(GTK_BUTTON(ui->call_hold), info->call_held ? "Resume" : "Hold");
+        gtk_widget_set_visible(ui->call_hold, info->call_state == 2);
+    }
+    if (ui->call_join != NULL) {
+        gtk_widget_set_visible(ui->call_join, info->call_state == 2 && info->call_held);
+    }
+    if (ui->call_answer_waiting != NULL) {
+        gtk_widget_set_visible(ui->call_answer_waiting, info->call_state == 2 && info->call_waiting[0] != '\0');
+    }
+    if (ui->call_decline_waiting != NULL) {
+        gtk_widget_set_visible(ui->call_decline_waiting, info->call_state == 2 && info->call_waiting[0] != '\0');
+    }
+    sync_call_pad(ui, info);
+}
+
+void show_pin(Ui *ui, int attempts) {
+    char line[64];
+    GtkWidget *box;
+    if (attempts >= 0) {
+        sim_fmt(line, sizeof line, "Attempts left: %d", attempts);
+    } else {
+        sim_copy(line, sizeof line, "Attempts left: unknown");
+    }
+    if (ui->pin_window == NULL) {
+        GtkWidget *ok = gtk_button_new_with_label("OK");
+        GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+        ui->pin_window = gtk_window_new();
+        gtk_window_set_title(GTK_WINDOW(ui->pin_window), "SIM PIN");
+        gtk_window_set_modal(GTK_WINDOW(ui->pin_window), TRUE);
+        gtk_window_set_transient_for(GTK_WINDOW(ui->pin_window), GTK_WINDOW(ui->main_window));
+        box = vbox_new();
+        ui->pin_attempts = gtk_label_new(line);
+        ui->pin_entry = gtk_entry_new();
+        gtk_entry_set_visibility(GTK_ENTRY(ui->pin_entry), FALSE);
+        gtk_entry_set_placeholder_text(GTK_ENTRY(ui->pin_entry), "PIN");
+        gtk_box_append(GTK_BOX(box), gtk_label_new("SIM PIN required"));
+        gtk_box_append(GTK_BOX(box), ui->pin_attempts);
+        gtk_box_append(GTK_BOX(box), ui->pin_entry);
+        gtk_box_append(GTK_BOX(box), ok);
+        gtk_box_append(GTK_BOX(box), cancel);
+        gtk_window_set_child(GTK_WINDOW(ui->pin_window), box);
+        g_signal_connect(ok, "clicked", G_CALLBACK(on_pin_ok), ui);
+        g_signal_connect(cancel, "clicked", G_CALLBACK(on_pin_cancel), ui);
+        g_signal_connect(ui->pin_window, "close-request", G_CALLBACK(hide_on_close), NULL);
+    }
+    gtk_label_set_text(GTK_LABEL(ui->pin_attempts), line);
+    gtk_widget_set_visible(ui->pin_window, TRUE);
+    gtk_window_present(GTK_WINDOW(ui->pin_window));
+}
+
+static void submit_pin(Ui *ui) {
+    sim_request req = req_kind(REQ_PIN);
+    sim_copy(req.text, sizeof req.text, editable_text(ui->pin_entry));
+    gtk_editable_set_text(GTK_EDITABLE(ui->pin_entry), "");
+    push_req(ui, &req);
+    gtk_widget_set_visible(ui->pin_window, FALSE);
+}
+
+static void on_pin_ok(GtkButton *button, gpointer user) {
+    (void)button;
+    submit_pin(user);
+}
+
+static void on_pin_cancel(GtkButton *button, gpointer user) {
+    Ui *ui = user;
+    (void)button;
+    gtk_editable_set_text(GTK_EDITABLE(ui->pin_entry), "");
+    gtk_widget_set_visible(ui->pin_window, FALSE);
+}
+
+static void on_puk_ok(GtkButton *button, gpointer user) {
+    Ui *ui = user;
+    sim_request req = req_kind(REQ_PUK);
+    (void)button;
+    sim_copy(req.text, sizeof req.text, editable_text(ui->puk_entry));
+    sim_copy(req.extra, sizeof req.extra, editable_text(ui->puk_new_entry));
+    gtk_editable_set_text(GTK_EDITABLE(ui->puk_entry), "");
+    gtk_editable_set_text(GTK_EDITABLE(ui->puk_new_entry), "");
+    push_req(ui, &req);
+    gtk_widget_set_visible(ui->puk_window, FALSE);
+}
+
+static void on_puk_cancel(GtkButton *button, gpointer user) {
+    Ui *ui = user;
+    (void)button;
+    gtk_editable_set_text(GTK_EDITABLE(ui->puk_entry), "");
+    gtk_editable_set_text(GTK_EDITABLE(ui->puk_new_entry), "");
+    gtk_widget_set_visible(ui->puk_window, FALSE);
+}
+
+void show_puk(Ui *ui, int attempts) {
+    char line[64];
+    GtkWidget *box;
+    ui->puk_left_ui = attempts;
+    if (attempts >= 0) {
+        sim_fmt(line, sizeof line, "Attempts left: %d", attempts);
+    } else {
+        sim_copy(line, sizeof line, "Attempts left: unknown");
+    }
+    if (ui->puk_window == NULL) {
+        GtkWidget *ok = gtk_button_new_with_label("OK");
+        GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+        ui->puk_window = gtk_window_new();
+        gtk_window_set_title(GTK_WINDOW(ui->puk_window), "SIM PUK");
+        gtk_window_set_modal(GTK_WINDOW(ui->puk_window), TRUE);
+        gtk_window_set_transient_for(GTK_WINDOW(ui->puk_window), GTK_WINDOW(ui->main_window));
+        box = vbox_new();
+        ui->puk_attempts = gtk_label_new(line);
+        ui->puk_entry = gtk_entry_new();
+        ui->puk_new_entry = gtk_entry_new();
+        gtk_entry_set_visibility(GTK_ENTRY(ui->puk_entry), FALSE);
+        gtk_entry_set_visibility(GTK_ENTRY(ui->puk_new_entry), FALSE);
+        gtk_entry_set_placeholder_text(GTK_ENTRY(ui->puk_entry), "PUK");
+        gtk_entry_set_placeholder_text(GTK_ENTRY(ui->puk_new_entry), "New PIN");
+        gtk_box_append(GTK_BOX(box), gtk_label_new("Another wrong PUK blocks the SIM."));
+        gtk_box_append(GTK_BOX(box), ui->puk_attempts);
+        gtk_box_append(GTK_BOX(box), ui->puk_entry);
+        gtk_box_append(GTK_BOX(box), ui->puk_new_entry);
+        gtk_box_append(GTK_BOX(box), ok);
+        gtk_box_append(GTK_BOX(box), cancel);
+        gtk_window_set_child(GTK_WINDOW(ui->puk_window), box);
+        g_signal_connect(ok, "clicked", G_CALLBACK(on_puk_ok), ui);
+        g_signal_connect(cancel, "clicked", G_CALLBACK(on_puk_cancel), ui);
+        g_signal_connect(ui->puk_window, "close-request", G_CALLBACK(hide_on_close), NULL);
+    }
+    gtk_label_set_text(GTK_LABEL(ui->puk_attempts), line);
+    gtk_widget_set_visible(ui->puk_window, TRUE);
+    gtk_window_present(GTK_WINDOW(ui->puk_window));
+}

@@ -162,6 +162,7 @@ int session_wait(session *s, int timeout_ms);
 unsigned session_rev(const session *s);
 const char *session_sms_cnmi(void);
 void session_on_nmea(session *s, const char *sentence);
+void session_on_fix(session *s, const gps_fix *fix);
 int session_on_pcm(session *s, const void *frame, size_t n);
 int session_pcm_uplink(session *s, int *peak);
 const char *session_payload(const session *s, size_t *len);

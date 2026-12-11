@@ -738,6 +738,16 @@ void session_on_nmea(session *s, const char *sentence) {
     pthread_mutex_unlock(&s->mu);
 }
 
+void session_on_fix(session *s, const gps_fix *fix) {
+    if (s == NULL || fix == NULL || fix->valid != 1) {
+        return;
+    }
+    pthread_mutex_lock(&s->mu);
+    s->info.gps = *fix;
+    emit_in(s, EV_GPS, NULL, NULL, 0, 1, 0);
+    pthread_mutex_unlock(&s->mu);
+}
+
 int session_on_pcm(session *s, const void *frame, size_t n) {
     int played = 0;
     int frame_n;

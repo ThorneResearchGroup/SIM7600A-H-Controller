@@ -2,10 +2,41 @@
 
 #include "posix_internal.h"
 
+#include <gps.h>
+
+static struct gps_data_t gnss_gps;
+static int gnss_gps_open;
+
 static void *gnss_loop(void *arg) {
     posix_state *st = arg;
     char acc[256];
     size_t len = 0;
+    if (gps_open("localhost", "2947", &gnss_gps) == 0) {
+        gnss_gps_open = 1;
+        gps_stream(&gnss_gps, WATCH_ENABLE | WATCH_JSON, NULL);
+        while (atomic_load(&st->gnss_stop) == 0) {
+            char msg[4096];
+            gps_fix fix;
+            int n;
+            if (!gps_waiting(&gnss_gps, 200000)) {
+                if (errno != 0 && errno != EINTR) {
+                    break;
+                }
+                continue;
+            }
+            n = gps_read(&gnss_gps, msg, (int)sizeof msg);
+            if (n < 0) {
+                break;
+            }
+            if (n == 0) {
+                continue;
+            }
+            if (gps_fix_from_tpv(msg, &fix) == SIM_OK) {
+                session_on_fix(st->gnss_session, &fix);
+            }
+        }
+        return NULL;
+    }
     while (atomic_load(&st->gnss_stop) == 0) {
         char buf[128];
         int n;
@@ -41,6 +72,10 @@ void posix_stop_gnss(void *ctx) {
     }
     atomic_store(&st->gnss_stop, 1);
     pthread_join(st->gnss_thread, NULL);
+    if (gnss_gps_open) {
+        gps_close(&gnss_gps);
+        gnss_gps_open = 0;
+    }
     st->gnss_on = 0;
     st->gnss_session = NULL;
     st->gnss_fd = -1;

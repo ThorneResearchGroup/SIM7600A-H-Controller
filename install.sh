@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")"
 sudo apt-get update
-sudo apt-get install -y build-essential cmake pkg-config gcc libgtk-4-dev libsqlite3-dev libcmocka-dev libasound2-dev libpulse-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good network-manager libosmocore-dev
+sudo apt-get install -y build-essential cmake pkg-config gcc libgtk-4-dev libsqlite3-dev libcmocka-dev libasound2-dev libpulse-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good network-manager libosmocore-dev libgps-dev gpsd
 if ! id -nG "$USER" | grep -qw dialout; then
   sudo usermod -aG dialout "$USER"
   echo "Added $USER to dialout. Log out and back in before using the modem."

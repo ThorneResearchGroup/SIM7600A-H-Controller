@@ -3,6 +3,8 @@
 #include "modem_field.h"
 #include "sim7600/str.h"
 
+#include <gps.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -190,6 +192,42 @@ sim_status nmea_parse(const char *sentence, gps_fix *out) {
     apply_hemi(&out->lon, ew, 'W');
     if (gga) {
         sim_copy(out->utc, sizeof out->utc, tim);
+    }
+    return SIM_OK;
+}
+
+sim_status gps_fix_from_tpv(const char *json, gps_fix *out) {
+    struct gps_data_t data;
+    if (out == NULL) {
+        return SIM_ERR;
+    }
+    memset(out, 0, sizeof *out);
+    if (json == NULL) {
+        return SIM_ERR;
+    }
+    memset(&data, 0, sizeof data);
+    if (gps_unpack(json, &data) < 0) {
+        return SIM_ERR;
+    }
+    if (data.fix.mode != 2 && data.fix.mode != 3) {
+        return SIM_ERR;
+    }
+    out->valid = 1;
+    out->fix = data.fix.mode;
+    out->lat = data.fix.latitude;
+    out->lon = data.fix.longitude;
+    if (isfinite(data.fix.altitude)) {
+        out->alt = data.fix.altitude;
+    } else if (isfinite(data.fix.altHAE)) {
+        out->alt = data.fix.altHAE;
+    } else if (isfinite(data.fix.altMSL)) {
+        out->alt = data.fix.altMSL;
+    }
+    if (isfinite(data.fix.speed)) {
+        out->speed = data.fix.speed;
+    }
+    if (isfinite(data.fix.track)) {
+        out->course = data.fix.track;
     }
     return SIM_OK;
 }

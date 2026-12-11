@@ -2,6 +2,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#pragma message "gpsd client"
+
 #include "sim7600/modem.h"
 #include "sim7600/str.h"
 
@@ -209,6 +211,18 @@ static void test_modem_commands(void **state) {
     strcpy(other, "$GPGSV,1,1,00");
     finish_nmea(other);
     assert_int_equal(nmea_parse(other, &fix), SIM_UNSUPPORTED);
+    assert_int_equal(gps_fix_from_tpv("{\"class\":\"TPV\",\"mode\":3,\"lat\":45.5,\"lon\":-73.5,\"alt\":12.25,\"speed\":1.5,\"track\":90.0}",
+                                      &fix),
+                     SIM_OK);
+    assert_int_equal(fix.valid, 1);
+    assert_true(fix.lat > 45.49 && fix.lat < 45.51);
+    assert_true(fix.lon < -73.49 && fix.lon > -73.51);
+    fix.valid = 1;
+    assert_int_equal(gps_fix_from_tpv("{\"class\":\"TPV\",\"mode\":0}", &fix), SIM_ERR);
+    assert_int_equal(fix.valid, 0);
+    fix.valid = 1;
+    assert_int_equal(gps_fix_from_tpv("", &fix), SIM_ERR);
+    assert_int_equal(fix.valid, 0);
 
     assert_int_equal(ussd_command("*100#", cmd, sizeof cmd), SIM_OK);
     assert_non_null(strstr(cmd, "AT+CUSD=1,"));

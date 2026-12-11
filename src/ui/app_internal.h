@@ -44,9 +44,7 @@ typedef struct {
     GtkTextBuffer *composer;
     GtkWidget *counter;
     char peer[SIM_NUM_MAX];
-    int shown_n;
-    int64_t shown_tail;
-    char shown_status[16];
+    char shown_sig[UI_MSG * 40 + 1];
 } ChatUi;
 
 typedef struct {
@@ -284,7 +282,7 @@ extern int g_have_file_modem;
 extern const char *k_pause_text;
 
 void show_notice(Ui *ui, const char *text);
-void push_req(Ui *ui, const sim_request *req);
+int push_req(Ui *ui, const sim_request *req);
 sim_request req_kind(int kind);
 char *buffer_text(GtkTextBuffer *buf);
 const char *editable_text(GtkWidget *widget);

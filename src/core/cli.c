@@ -1,8 +1,37 @@
 #include "sim7600/cli.h"
 
 #include "sim7600/str.h"
+#include "sim7600/text.h"
 
 #include <string.h>
+
+int chat_status_changed(const char *previous, const char *current) {
+    if (previous == NULL || current == NULL) {
+        return previous != current;
+    }
+    return strcmp(previous, current) != 0;
+}
+
+int call_hold_chld(const char *waiting) {
+    if (waiting != NULL && waiting[0] != '\0') {
+        return -1;
+    }
+    return 2;
+}
+
+int cli_sms_row_matches(const char *direction, const char *row_peer, const char *row_body, const char *want_peer,
+                        const char *want_body) {
+    if (!sim_eq(direction, "out")) {
+        return 0;
+    }
+    if (!numbers_same(row_peer, want_peer)) {
+        return 0;
+    }
+    if (!sim_eq(row_body, want_body)) {
+        return 0;
+    }
+    return 1;
+}
 
 static void fail(cli_opts *out, const char *message) {
     sim_copy(out->error, sizeof out->error, message);

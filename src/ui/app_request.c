@@ -11,13 +11,16 @@ void show_notice(Ui *ui, const char *text) {
     }
 }
 
-void push_req(Ui *ui, const sim_request *req) {
+int push_req(Ui *ui, const sim_request *req) {
+    int queued = 0;
     g_mutex_lock(&ui->req_mu);
     if (ui->req_n < UI_REQ) {
         ui->reqs[ui->req_n] = *req;
         ui->req_n++;
+        queued = 1;
     }
     g_mutex_unlock(&ui->req_mu);
+    return queued;
 }
 
 sim_request req_kind(int kind) {

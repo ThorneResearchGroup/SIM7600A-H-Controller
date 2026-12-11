@@ -2,6 +2,8 @@
 
 #include "app_internal.h"
 
+#include "sim7600/cli.h"
+
 static void on_decline(GtkButton *button, gpointer user);
 static void on_hangup(GtkButton *button, gpointer user);
 static void on_answer_waiting(GtkButton *button, gpointer user);
@@ -222,8 +224,18 @@ static void on_speaker(GtkButton *button, gpointer user) {
 }
 
 static void on_hold(GtkButton *button, gpointer user) {
+    Ui *ui = user;
+    char waiting[SIM_NUM_MAX];
+    int chld;
     (void)button;
-    send_n1(user, REQ_HOLD, 2);
+    g_mutex_lock(&ui->model_mu);
+    sim_copy(waiting, sizeof waiting, ui->info.call_waiting);
+    g_mutex_unlock(&ui->model_mu);
+    chld = call_hold_chld(waiting);
+    if (chld < 0) {
+        return;
+    }
+    send_n1(ui, REQ_HOLD, chld);
 }
 
 static void on_join(GtkButton *button, gpointer user) {

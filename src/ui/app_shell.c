@@ -2,6 +2,8 @@
 
 #include "app_internal.h"
 
+#include "sim7600/cli.h"
+
 static void save_main_size(Ui *ui) {
     int width;
     int height;
@@ -27,10 +29,12 @@ static void request_quit(Ui *ui) {
     if (ui->closing) {
         return;
     }
-    ui->closing = 1;
     save_main_size(ui);
     req = req_kind(REQ_QUIT);
-    push_req(ui, &req);
+    if (push_req(ui, &req) != 1) {
+        return;
+    }
+    ui->closing = 1;
 }
 
 static gboolean on_main_close(GtkWindow *win, gpointer user) {
@@ -284,6 +288,37 @@ static void apply_learned(Ui *ui, const session_info *info) {
     fill_learned_entry(ui->set_mailbox, info->mailbox, info->learned_mailbox);
 }
 
+static void chat_visible_signature(const UiChat *chat, char *out, size_t n) {
+    size_t used = 0;
+    int i;
+    int count;
+    if (out == NULL || n == 0) {
+        return;
+    }
+    out[0] = '\0';
+    if (chat == NULL || chat->nmsgs <= 0) {
+        return;
+    }
+    count = chat->nmsgs;
+    if (count > UI_MSG) {
+        count = UI_MSG;
+    }
+    for (i = 0; i < count; i++) {
+        char piece[48];
+        size_t len;
+        int wrote = snprintf(piece, sizeof piece, "%lld:%s\n", (long long)chat->msgs[i].id, chat->msgs[i].status);
+        if (wrote < 0) {
+            break;
+        }
+        len = strlen(piece);
+        if (used + len + 1 > n) {
+            break;
+        }
+        memcpy(out + used, piece, len + 1);
+        used += len;
+    }
+}
+
 static void refresh_ui(Ui *ui) {
     session_info info;
     store_contact *rows;
@@ -300,6 +335,8 @@ static void refresh_ui(Ui *ui) {
     int ncalls;
     int nev;
     int search_on;
+    int saw_ftp = 0;
+    int saw_mail = 0;
     int i;
     if (ui->main_window == NULL) {
         return;
@@ -344,6 +381,13 @@ static void refresh_ui(Ui *ui) {
     apply_learned(ui, &info);
 
     handle_events(ui, evs, nev);
+    for (i = 0; i < nev; i++) {
+        if (evs[i].kind == EV_FTP) {
+            saw_ftp = 1;
+        } else if (evs[i].kind == EV_MAIL) {
+            saw_mail = 1;
+        }
+    }
     if (ui->quit_posted) {
         g_free(rows);
         g_free(chat_copy);
@@ -374,15 +418,11 @@ static void refresh_ui(Ui *ui) {
         *chat_copy = ui->chats[i];
         g_mutex_unlock(&ui->model_mu);
         if (sim_eq(chat_copy->peer, ui->chat_ui[i].peer)) {
-            const store_message *tail = chat_copy->nmsgs > 0 ? &chat_copy->msgs[chat_copy->nmsgs - 1] : NULL;
-            int64_t tail_id = tail != NULL ? tail->id : 0;
-            const char *tail_status = tail != NULL ? tail->status : "";
-            if (chat_copy->nmsgs != ui->chat_ui[i].shown_n || tail_id != ui->chat_ui[i].shown_tail ||
-                !sim_eq(tail_status, ui->chat_ui[i].shown_status)) {
+            char sig[sizeof ui->chat_ui[i].shown_sig];
+            chat_visible_signature(chat_copy, sig, sizeof sig);
+            if (chat_status_changed(ui->chat_ui[i].shown_sig, sig)) {
                 fill_log(ui, ui->chat_ui[i].log, chat_copy);
-                ui->chat_ui[i].shown_n = chat_copy->nmsgs;
-                ui->chat_ui[i].shown_tail = tail_id;
-                sim_copy(ui->chat_ui[i].shown_status, sizeof ui->chat_ui[i].shown_status, tail_status);
+                sim_copy(ui->chat_ui[i].shown_sig, sizeof ui->chat_ui[i].shown_sig, sig);
             }
         }
     }
@@ -487,10 +527,10 @@ static void refresh_ui(Ui *ui) {
         set_view_text(ui->sock_view, sock_text);
         ui->seen_sock = sock_gen;
     }
-    if (ui->ftp_view != NULL && info.last_tool[0] != '\0') {
+    if (saw_ftp && ui->ftp_view != NULL && info.last_tool[0] != '\0') {
         set_view_text(ui->ftp_view, info.last_tool);
     }
-    if (ui->mail_view != NULL && info.last_tool[0] != '\0') {
+    if (saw_mail && ui->mail_view != NULL && info.last_tool[0] != '\0') {
         set_view_text(ui->mail_view, info.last_tool);
     }
     if (ui->set_airplane != NULL) {

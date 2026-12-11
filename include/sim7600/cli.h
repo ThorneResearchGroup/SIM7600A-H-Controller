@@ -80,5 +80,9 @@ typedef struct {
 
 sim_status cli_parse(int argc, char **argv, unsigned uid, cli_opts *out);
 sim_status cli_request(const cli_opts *opt, sim_request *req);
+int chat_status_changed(const char *previous, const char *current);
+int call_hold_chld(const char *waiting);
+int cli_sms_row_matches(const char *direction, const char *row_peer, const char *row_body, const char *want_peer,
+                        const char *want_body);
 
 #endif

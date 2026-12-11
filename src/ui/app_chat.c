@@ -55,7 +55,11 @@ static void send_chat(ChatUi *chat) {
     req = req_kind(REQ_SEND_SMS);
     sim_copy(req.text, sizeof req.text, text);
     sim_copy(req.extra, sizeof req.extra, chat->peer);
-    push_req(chat->ui, &req);
+    if (push_req(chat->ui, &req) != 1) {
+        show_notice(chat->ui, "Could not send that message");
+        g_free(text);
+        return;
+    }
     gtk_text_buffer_set_text(chat->composer, "", -1);
     g_free(text);
 }
@@ -211,9 +215,7 @@ static void ensure_chat_window(Ui *ui, int slot, const char *number) {
     }
     chat->ui = ui;
     chat->slot = slot;
-    chat->shown_n = -1;
-    chat->shown_tail = 0;
-    chat->shown_status[0] = '\0';
+    chat->shown_sig[0] = '\0';
     sim_copy(chat->peer, sizeof chat->peer, number);
     chat->window = gtk_window_new();
     gtk_window_set_title(GTK_WINDOW(chat->window), number);

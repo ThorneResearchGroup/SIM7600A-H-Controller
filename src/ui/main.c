@@ -148,10 +148,6 @@ static void print_lines(const char *text) {
     }
 }
 
-static int peers_match(const char *stored, const char *typed) {
-    return numbers_same(stored, typed);
-}
-
 static const char *filter_peer(const char *typed, char *buf, size_t n) {
     if (typed == NULL || typed[0] == '\0') {
         return NULL;
@@ -194,10 +190,7 @@ static int sms_terminal(session *sess, const cli_opts *opt, int64_t before, char
         if (rows[i].id <= before) {
             continue;
         }
-        if (!sim_eq(rows[i].direction, "out")) {
-            continue;
-        }
-        if (!peers_match(rows[i].peer, opt->extra) && !sim_eq(rows[i].body, opt->text)) {
+        if (!cli_sms_row_matches(rows[i].direction, rows[i].peer, rows[i].body, opt->extra, opt->text)) {
             continue;
         }
         found = 1;

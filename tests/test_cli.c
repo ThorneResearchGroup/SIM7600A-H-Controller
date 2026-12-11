@@ -121,6 +121,16 @@ static void test_cli(void **state) {
     assert_string_equal(opt.port, "/dev/b");
     assert_int_equal(opt.baud, 115200);
     assert_int_equal(opt.error[0], 0);
+
+    assert_int_equal(chat_status_changed("1:sent", "1:delivered"), 1);
+    assert_int_equal(chat_status_changed("1:sent", "1:sent"), 0);
+    assert_int_equal(chat_status_changed("1:delivered", "1:delivered"), 0);
+    assert_int_equal(call_hold_chld(""), 2);
+    assert_int_equal(call_hold_chld("+15551212"), -1);
+    assert_int_equal(cli_sms_row_matches("out", "+15551212", "hello", "+1 555 1212", "hello"), 1);
+    assert_int_equal(cli_sms_row_matches("out", "+15551212", "hello", "+1 555 1212", "goodbye"), 0);
+    assert_int_equal(cli_sms_row_matches("out", "+15551212", "hello", "+19995550000", "hello"), 0);
+    assert_int_equal(cli_sms_row_matches("in", "+15551212", "hello", "+15551212", "hello"), 0);
 }
 
 static void assert_cmd(int argc, char **argv, int command, int kind, const char *text, const char *extra,

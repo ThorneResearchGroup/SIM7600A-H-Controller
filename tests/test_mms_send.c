@@ -22,6 +22,8 @@
 
 #include "foundation_fake.h"
 
+#pragma message "mmsd send"
+
 void test_mms_send(void **state) {
     static const uint8_t gif[] = {'G', 'I', 'F', '8', '9', 'a'};
     static const uint8_t okconf[] = {0x8C, 0x81, 0x98, 0x31, 0x00, 0x8D, 0x90, 0x92, 0x80};
@@ -36,7 +38,19 @@ void test_mms_send(void **state) {
     char dir[] = "/tmp/sim7600-mms-send-XXXXXX";
     char path[512];
     int64_t id = 0;
+    char service[64];
+    char interface[64];
+    char method[32];
     (void)state;
+    assert_int_equal(mms_send_request("+15551212", "hello", "/tmp/pic.gif", service, sizeof service, interface,
+                                      sizeof interface, method, sizeof method),
+                     SIM_OK);
+    assert_string_equal(service, "org.ofono.mms");
+    assert_string_equal(interface, "org.ofono.mms.Service");
+    assert_string_equal(method, "SendMessage");
+    assert_int_equal(mms_send_request("", "hello", "/tmp/pic.gif", service, sizeof service, interface, sizeof interface,
+                                      method, sizeof method),
+                     SIM_ERR);
     assert_int_equal(mms_build_send("+15551212", "", NULL, 0, MMS_IMG_NONE, pdu, sizeof pdu, &n), SIM_ERR);
     assert_int_equal(mms_build_send("+15551212", "hello", gif, sizeof gif, MMS_IMG_GIF, pdu, sizeof pdu, &n), SIM_OK);
     assert_true(n >= 2);

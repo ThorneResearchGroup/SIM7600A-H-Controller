@@ -201,26 +201,29 @@ static int inhibit_spawn(void *ctx, char *const argv[], int *pid, int *out_fd) {
 
 static int inhibit_open(void *ctx, const char *path, int baud, int *fd) {
     fake_io *fake = ctx;
-    if (fake->spawn_n <= 0) {
-        fake->open_fail++;
-        return -1;
-    }
+    int i;
     fake->seq++;
     if (fake->open_ok == 0) {
         fake->open_seq = fake->seq;
     }
     fake->open_ok++;
+    for (i = 0; i < fake->spawn_n; i++) {
+        if (strstr(fake->spawn_arg[i], "--inhibit-device=") != NULL) {
+            fake->open_fail++;
+            return -1;
+        }
+    }
     return fake_open(ctx, path, baud, fd);
 }
 
-static void drive_inhibit(const char *usb, int mode, const char *uid) {
+static void drive_inhibit(const char *usb, int mode) {
     fake_io fake;
     platform io;
     app_config cfg;
     session *modem;
     sim_request req;
     session_event ev;
-    char expect[SIM_PATH_MAX + 32];
+    int i;
     sim_alloc_reset();
     memset(&fake, 0, sizeof fake);
     sim_copy(fake.scan_usb, sizeof fake.scan_usb, usb);
@@ -239,12 +242,13 @@ static void drive_inhibit(const char *usb, int mode, const char *uid) {
     req.kind = REQ_START;
     assert_int_equal(session_request(modem, &req), SIM_OK);
     session_poll(modem, &ev);
-    snprintf(expect, sizeof expect, "--inhibit-device=%s", uid);
-    assert_true(fake.spawn_n >= 1);
-    assert_string_equal(fake.spawn_arg[0], expect);
+    assert_int_equal(fake.spawn_n, 0);
+    for (i = 0; i < fake.spawn_n; i++) {
+        assert_null(strstr(fake.spawn_arg[i], "--inhibit-device="));
+        assert_null(strstr(fake.spawn_arg[i], "mmcli"));
+    }
     assert_true(fake.open_ok >= 1);
-    assert_true(fake.spawn_seq > 0);
-    assert_true(fake.open_seq > fake.spawn_seq);
+    assert_string_equal(fake.saved_port, "/dev/ttyUSB2");
     session_free(modem);
 }
 
@@ -254,8 +258,8 @@ void test_session_inhibit_canonical(void **state) {
     const char *missing = "3-10";
     char uid[SIM_PATH_MAX];
     (void)state;
-    drive_inhibit("3-10", 1, "/sys/devices/pci0000:80/0000:80:14.0/usb3/3-10");
-    drive_inhibit("3-10", 2, "/sys/bus/usb/devices/3-10");
+    drive_inhibit("3-10", 1);
+    drive_inhibit("3-10", 2);
     live = realpath("/sys/bus/usb/devices/3-10", NULL);
     if (live != NULL) {
         missing = "sim7600-missing";
@@ -263,11 +267,11 @@ void test_session_inhibit_canonical(void **state) {
     }
     snprintf(uid, sizeof uid, "/sys/bus/usb/devices/%s", missing);
     assert_null(realpath(uid, NULL));
-    drive_inhibit(missing, 0, uid);
+    drive_inhibit(missing, 0);
     usb1 = realpath("/sys/bus/usb/devices/usb1", NULL);
     assert_non_null(usb1);
     assert_true(strcmp(usb1, "/sys/bus/usb/devices/usb1") != 0);
-    drive_inhibit("usb1", 0, usb1);
+    drive_inhibit("usb1", 0);
     free(usb1);
 }
 

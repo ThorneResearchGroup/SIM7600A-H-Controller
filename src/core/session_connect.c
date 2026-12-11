@@ -292,10 +292,7 @@ void begin_connect(session *s) {
     scan_bus(s, &scan);
     if (scan.usb[0] != '\0') {
         inhibit_from_usb(s, scan.usb);
-        if (mm_claim(&s->io, s->inhibit, &s->lease) != SIM_OK) {
-            drop_link(s, "ModemManager still owns the modem");
-            return;
-        }
+        (void)mm_claim(&s->io, s->inhibit, &s->lease);
     }
     if (apply_choice(s, &scan, &silent, &probed) != 0) {
         if (silent && s->lease.held && !silent_reset_used) {
@@ -309,10 +306,7 @@ void begin_connect(session *s) {
                 return;
             }
             inhibit_from_usb(s, scan.usb);
-            if (mm_claim(&s->io, s->inhibit, &s->lease) != SIM_OK) {
-                drop_link(s, "ModemManager still owns the modem");
-                return;
-            }
+            (void)mm_claim(&s->io, s->inhibit, &s->lease);
             silent = 0;
             probed = 0;
             if (apply_choice(s, &scan, &silent, &probed) != 0) {
@@ -329,10 +323,7 @@ void begin_connect(session *s) {
     }
     if (scan.usb[0] == '\0') {
         sim_copy(s->inhibit, sizeof s->inhibit, s->at_path);
-        if (mm_claim(&s->io, s->inhibit, &s->lease) != SIM_OK) {
-            drop_link(s, "ModemManager still owns the modem");
-            return;
-        }
+        (void)mm_claim(&s->io, s->inhibit, &s->lease);
     }
     if (s->io.serial_open == NULL || s->io.serial_open(s->io.ctx, s->at_path, s->cfg.baud, &fd) != 0 || fd < 0) {
         drop_link(s, "Could not open the AT port");

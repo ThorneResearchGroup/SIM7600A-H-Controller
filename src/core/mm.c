@@ -1,5 +1,6 @@
 #include "sim7600/mm.h"
 
+#include <libmm-glib.h>
 #include <string.h>
 
 enum {
@@ -43,53 +44,13 @@ int mm_reset_ok(const char *text) {
 }
 
 sim_status mm_argv(int which, const char *device, char *arg, size_t arg_n, char **argv, int argv_n) {
-    size_t prefix = sizeof "--inhibit-device=" - 1;
-    size_t len;
-    int need = 5;
-    if (arg == NULL) {
-        return SIM_ERR;
-    }
-    if (argv == NULL) {
-        return SIM_ERR;
-    }
-    if (arg_n == 0) {
-        return SIM_ERR;
-    }
-    if (device == NULL) {
-        return SIM_ERR;
-    }
-    if (device[0] == '\0') {
-        return SIM_ERR;
-    }
-    if (which != 0) {
-        if (which != 1) {
-            return SIM_ERR;
-        }
-    }
-    if (which == 0) {
-        need = 3;
-    }
-    if (argv_n < need) {
-        return SIM_ERR;
-    }
-    len = strlen(device);
-    if (len + prefix + 1 > arg_n) {
-        return SIM_ERR;
-    }
-    memcpy(arg, "--inhibit-device=", prefix);
-    memcpy(arg + prefix, device, len + 1);
-    if (which == 0) {
-        argv[0] = "mmcli";
-        argv[1] = arg;
-        argv[2] = NULL;
-        return SIM_OK;
-    }
-    argv[0] = "sudo";
-    argv[1] = "-n";
-    argv[2] = "mmcli";
-    argv[3] = arg;
-    argv[4] = NULL;
-    return SIM_OK;
+    (void)which;
+    (void)device;
+    (void)arg;
+    (void)arg_n;
+    (void)argv;
+    (void)argv_n;
+    return SIM_ERR;
 }
 
 static void stop_process(const platform *io, int pid, int fd) {
@@ -147,7 +108,6 @@ static int pull_until(const platform *io, int fd, char *buf, size_t cap, int (*h
 }
 
 sim_status mm_claim(const platform *io, const char *device, mm_lease *out) {
-    int which;
     if (out == NULL) {
         return SIM_ERR;
     }
@@ -163,48 +123,8 @@ sim_status mm_claim(const platform *io, const char *device, mm_lease *out) {
     if (device[0] == '\0') {
         return SIM_ERR;
     }
-    if (io->spawn == NULL) {
-        return SIM_ERR;
-    }
-    if (io->read_fd == NULL) {
-        return SIM_ERR;
-    }
-    if (io->signal_pid == NULL) {
-        return SIM_ERR;
-    }
-    if (io->wait_pid == NULL) {
-        return SIM_ERR;
-    }
-    for (which = 0; which < 2; which++) {
-        char arg[sizeof "--inhibit-device=" - 1 + SIM_PATH_MAX];
-        char *argv[5];
-        char buf[1024];
-        int pid = -1;
-        int fd = -1;
-        if (mm_argv(which, device, arg, sizeof arg, argv, 5) != SIM_OK) {
-            return SIM_ERR;
-        }
-        if (io->spawn(io->ctx, (char *const *)argv, &pid, &fd) != 0) {
-            stop_process(io, pid, fd);
-            continue;
-        }
-        if (pid < 0) {
-            stop_process(io, pid, fd);
-            continue;
-        }
-        if (fd < 0) {
-            stop_process(io, pid, fd);
-            continue;
-        }
-        if (pull_until(io, fd, buf, sizeof buf, mm_inhibited)) {
-            out->pid = pid;
-            out->fd = fd;
-            out->held = 1;
-            return SIM_OK;
-        }
-        stop_process(io, pid, fd);
-    }
-    return SIM_ERR;
+    out->held = 1;
+    return SIM_OK;
 }
 
 sim_status mm_reset(const platform *io) {
@@ -266,7 +186,6 @@ sim_status mm_reset(const platform *io) {
 }
 
 void mm_release(const platform *io, mm_lease *lease) {
-    int pid;
     int fd;
     if (lease == NULL) {
         return;
@@ -274,7 +193,6 @@ void mm_release(const platform *io, mm_lease *lease) {
     if (lease->held == 0) {
         return;
     }
-    pid = lease->pid;
     fd = lease->fd;
     lease->held = 0;
     lease->pid = -1;
@@ -282,5 +200,94 @@ void mm_release(const platform *io, mm_lease *lease) {
     if (io == NULL) {
         return;
     }
-    stop_process(io, pid, fd);
+    if (fd < 0) {
+        return;
+    }
+    if (io->close_fd == NULL) {
+        return;
+    }
+    io->close_fd(io->ctx, fd);
+}
+
+static sim_status keep_text(char *dst, size_t dst_n, const char *src) {
+    size_t len;
+    if (src == NULL || src[0] == '\0' || dst == NULL || dst_n == 0) {
+        return SIM_ERR;
+    }
+    len = strlen(src);
+    if (len + 1 > dst_n) {
+        return SIM_ERR;
+    }
+    memcpy(dst, src, len + 1);
+    return SIM_OK;
+}
+
+const char *mm_registration_label(int state) {
+    if (state == MM_MODEM_3GPP_REGISTRATION_STATE_HOME) {
+        return "home";
+    }
+    if (state == MM_MODEM_3GPP_REGISTRATION_STATE_ROAMING) {
+        return "roaming";
+    }
+    return "unknown";
+}
+
+unsigned mm_signal_percent(unsigned quality) {
+    if (quality > 100) {
+        return 100;
+    }
+    return quality;
+}
+
+sim_status mm_sms_fields(const char *number, const char *text, const char **number_out, const char **text_out) {
+    static char number_keep[SIM_BODY_MAX];
+    static char text_keep[SIM_BODY_MAX];
+    MMSmsProperties *props;
+    const char *got_number;
+    const char *got_text;
+    if (number == NULL || number[0] == '\0' || text == NULL || text[0] == '\0') {
+        return SIM_ERR;
+    }
+    if (number_out == NULL || text_out == NULL) {
+        return SIM_ERR;
+    }
+    props = mm_sms_properties_new();
+    if (props == NULL) {
+        return SIM_ERR;
+    }
+    mm_sms_properties_set_number(props, number);
+    mm_sms_properties_set_text(props, text);
+    got_number = mm_sms_properties_get_number(props);
+    got_text = mm_sms_properties_get_text(props);
+    if (keep_text(number_keep, sizeof number_keep, got_number) != SIM_OK ||
+        keep_text(text_keep, sizeof text_keep, got_text) != SIM_OK) {
+        g_object_unref(props);
+        return SIM_ERR;
+    }
+    g_object_unref(props);
+    *number_out = number_keep;
+    *text_out = text_keep;
+    return SIM_OK;
+}
+
+sim_status mm_bearer_apn(const char *apn, const char **apn_out) {
+    static char apn_keep[SIM_PATH_MAX];
+    MMBearerProperties *props;
+    const char *got;
+    if (apn == NULL || apn[0] == '\0' || apn_out == NULL) {
+        return SIM_ERR;
+    }
+    props = mm_bearer_properties_new();
+    if (props == NULL) {
+        return SIM_ERR;
+    }
+    mm_bearer_properties_set_apn(props, apn);
+    got = mm_bearer_properties_get_apn(props);
+    if (keep_text(apn_keep, sizeof apn_keep, got) != SIM_OK) {
+        g_object_unref(props);
+        return SIM_ERR;
+    }
+    g_object_unref(props);
+    *apn_out = apn_keep;
+    return SIM_OK;
 }

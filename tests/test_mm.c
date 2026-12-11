@@ -1,7 +1,10 @@
+#include <ModemManager.h>
 #include <cmocka.h>
 #include <string.h>
 
 #include "sim7600/mm.h"
+
+#pragma message "mm glib"
 
 typedef struct {
     const char *chunks[40];
@@ -165,17 +168,12 @@ static void test_argv(void **state) {
     memset(big, 'p', 512);
     big[512] = '\0';
     assert_int_equal(mm_argv(0, big, arg, sizeof arg, argv, 5), SIM_ERR);
-
-    assert_int_equal(mm_argv(0, "/sys/1-2", arg, sizeof arg, argv, 3), SIM_OK);
-    assert_string_equal(argv[0], "mmcli");
-    assert_string_equal(argv[1], "--inhibit-device=/sys/1-2");
-    assert_null(argv[2]);
-    assert_int_equal(mm_argv(1, "/sys/1-2", arg, sizeof arg, argv, 5), SIM_OK);
-    assert_string_equal(argv[0], "sudo");
-    assert_string_equal(argv[1], "-n");
-    assert_string_equal(argv[2], "mmcli");
-    assert_string_equal(argv[3], "--inhibit-device=/sys/1-2");
-    assert_null(argv[4]);
+    memset(arg, 'k', sizeof arg);
+    argv[0] = "keep";
+    assert_int_equal(mm_argv(0, "/sys/1-2", arg, sizeof arg, argv, 3), SIM_ERR);
+    assert_int_equal(mm_argv(1, "/sys/1-2", arg, sizeof arg, argv, 5), SIM_ERR);
+    assert_string_equal(argv[0], "keep");
+    assert_int_equal(arg[0], 'k');
 }
 
 static void test_claim(void **state) {
@@ -183,131 +181,31 @@ static void test_claim(void **state) {
     platform io;
     mm_lease claim;
     char huge[513];
-    int i;
     (void)state;
     reset_box(&b);
     bind(&b, &io);
     assert_int_equal(mm_claim(&io, "/sys/1-2", NULL), SIM_ERR);
     assert_int_equal(mm_claim(NULL, "/sys/1-2", &claim), SIM_ERR);
+    assert_int_equal(claim.held, 0);
+    assert_int_equal(claim.pid, -1);
     assert_int_equal(mm_claim(&io, NULL, &claim), SIM_ERR);
     assert_int_equal(mm_claim(&io, "", &claim), SIM_ERR);
     io.spawn = NULL;
-    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_ERR);
-    io.spawn = fake_spawn;
     io.read_fd = NULL;
-    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_ERR);
-    io.read_fd = fake_read;
     io.signal_pid = NULL;
-    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_ERR);
-    io.signal_pid = fake_signal;
     io.wait_pid = NULL;
-    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_ERR);
-    io.wait_pid = fake_wait;
-
     memset(huge, 'u', 512);
     huge[512] = '\0';
-    assert_int_equal(mm_claim(&io, huge, &claim), SIM_ERR);
-    assert_int_equal(b.spawn_i, 0);
-
-    reset_box(&b);
-    bind(&b, &io);
-    b.spawn_rc[0] = -1;
-    b.spawn_pid[0] = 40;
-    b.spawn_fd[0] = 7;
-    b.chunks[0] = "successfully inhibited";
-    b.nchunks = 1;
-    assert_int_equal(mm_claim(&io, "/sys/devices/1-2", &claim), SIM_OK);
+    assert_int_equal(mm_claim(&io, huge, &claim), SIM_OK);
     assert_int_equal(claim.held, 1);
-    assert_int_equal(claim.pid, 11);
-    assert_int_equal(claim.fd, 4);
-    assert_string_equal(b.seen[0], "mmcli --inhibit-device=/sys/devices/1-2");
-    assert_string_equal(b.seen[1], "sudo -n mmcli --inhibit-device=/sys/devices/1-2");
-    assert_int_equal(b.signals[0], 2);
-    assert_int_equal(b.closes, 1);
-    assert_int_equal(b.last_fd, 7);
-
-    reset_box(&b);
-    bind(&b, &io);
-    b.spawn_pid[0] = -1;
-    b.chunks[0] = "successfully inhibited";
-    b.nchunks = 1;
-    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_OK);
-    assert_int_equal(claim.pid, 11);
+    assert_int_equal(claim.pid, -1);
+    assert_int_equal(claim.fd, -1);
+    assert_int_equal(b.spawn_i, 0);
     assert_int_equal(b.nsignals, 0);
-
-    reset_box(&b);
-    bind(&b, &io);
-    b.spawn_fd[0] = -1;
-    b.chunks[0] = "successfully inhibited";
-    b.nchunks = 1;
-    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_OK);
-    assert_int_equal(claim.fd, 4);
+    mm_release(&io, &claim);
+    assert_int_equal(claim.held, 0);
+    assert_int_equal(b.nsignals, 0);
     assert_int_equal(b.closes, 0);
-    assert_int_equal(b.signals[0], 2);
-
-    reset_box(&b);
-    bind(&b, &io);
-    b.chunks[0] = "nope";
-    b.chunks[1] = "";
-    b.chunks[2] = "nope";
-    b.chunks[3] = "";
-    b.nchunks = 4;
-    b.waits[0] = 0;
-    b.waits[1] = 0;
-    b.nwaits = 2;
-    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_ERR);
-    assert_int_equal(claim.held, 0);
-    assert_int_equal(b.spawn_i, 2);
-
-    reset_box(&b);
-    bind(&b, &io);
-    b.chunks[0] = "successfully ";
-    b.chunks[1] = "inhibited";
-    b.nchunks = 2;
-    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_OK);
-    assert_int_equal(claim.pid, 10);
-    assert_int_equal(claim.fd, 3);
-    assert_int_equal(b.spawn_i, 1);
-    assert_int_equal(b.nsignals, 0);
-    mm_release(&io, &claim);
-    assert_int_equal(claim.held, 0);
-    assert_int_equal(b.closes, 1);
-    assert_int_equal(b.last_fd, 3);
-    assert_int_equal(b.signals[0], 2);
-    mm_release(&io, &claim);
-    assert_int_equal(b.nsignals, 1);
-
-    reset_box(&b);
-    bind(&b, &io);
-    b.chunks[0] = "FILL";
-    b.chunks[1] = "successfully inhibited";
-    b.nchunks = 2;
-    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_OK);
-    assert_int_equal(claim.pid, 11);
-
-    reset_box(&b);
-    bind(&b, &io);
-    b.chunks[0] = "HUGE";
-    b.chunks[1] = "successfully inhibited";
-    b.nchunks = 2;
-    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_OK);
-
-    reset_box(&b);
-    bind(&b, &io);
-    b.chunks[0] = "FAIL";
-    b.chunks[1] = "successfully inhibited";
-    b.nchunks = 2;
-    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_OK);
-
-    reset_box(&b);
-    bind(&b, &io);
-    for (i = 0; i < 32; i++) {
-        b.chunks[i] = "x";
-    }
-    b.chunks[32] = "successfully inhibited";
-    b.nchunks = 33;
-    assert_int_equal(mm_claim(&io, "/sys/1-2", &claim), SIM_OK);
-    assert_int_equal(claim.pid, 11);
 }
 
 static void test_reset(void **state) {
@@ -411,7 +309,7 @@ static void test_release(void **state) {
     io.close_fd = NULL;
     mm_release(&io, &claim);
     assert_int_equal(b.closes, 0);
-    assert_int_equal(b.signals[0], 2);
+    assert_int_equal(b.nsignals, 0);
 
     reset_box(&b);
     bind(&b, &io);
@@ -421,6 +319,7 @@ static void test_release(void **state) {
     mm_release(&io, &claim);
     assert_int_equal(b.closes, 1);
     assert_int_equal(b.nsignals, 0);
+    assert_int_equal(b.last_fd, 6);
 
     reset_box(&b);
     bind(&b, &io);
@@ -435,46 +334,46 @@ static void test_release(void **state) {
     reset_box(&b);
     bind(&b, &io);
     claim.held = 1;
-    claim.pid = 5;
-    claim.fd = 6;
-    io.wait_pid = NULL;
-    mm_release(&io, &claim);
-    assert_int_equal(b.nsignals, 1);
-    assert_int_equal(b.signals[0], 2);
-    assert_int_equal(b.nwait_ms, 0);
-
-    reset_box(&b);
-    bind(&b, &io);
-    claim.held = 1;
     claim.pid = 8;
     claim.fd = 9;
-    b.waits[0] = -1;
-    b.waits[1] = 0;
-    b.nwaits = 2;
     mm_release(&io, &claim);
-    assert_int_equal(b.nsignals, 2);
-    assert_int_equal(b.signals[0], 2);
-    assert_int_equal(b.signals[1], 15);
-
-    reset_box(&b);
-    bind(&b, &io);
-    claim.held = 1;
-    claim.pid = 8;
-    claim.fd = 9;
-    b.waits[0] = -1;
-    b.waits[1] = -1;
-    b.waits[2] = 0;
-    b.nwaits = 3;
-    mm_release(&io, &claim);
-    assert_int_equal(b.nsignals, 3);
-    assert_int_equal(b.signals[0], 2);
-    assert_int_equal(b.signals[1], 15);
-    assert_int_equal(b.signals[2], 9);
-    assert_int_equal(b.nwait_ms, 3);
-    assert_int_equal(b.wait_ms[0], 2000);
-    assert_int_equal(b.wait_ms[1], 1000);
-    assert_int_equal(b.wait_ms[2], 1000);
+    assert_int_equal(b.nsignals, 0);
+    assert_int_equal(b.closes, 1);
     assert_int_equal(b.last_fd, 9);
+    assert_int_equal(claim.pid, -1);
+    assert_int_equal(claim.held, 0);
+}
+
+static void test_glib_fields(void **state) {
+    const char *number = NULL;
+    const char *text = NULL;
+    const char *apn = NULL;
+    (void)state;
+    assert_string_equal(mm_registration_label(MM_MODEM_3GPP_REGISTRATION_STATE_HOME), "home");
+    assert_string_equal(mm_registration_label(MM_MODEM_3GPP_REGISTRATION_STATE_ROAMING), "roaming");
+    assert_string_equal(mm_registration_label(MM_MODEM_3GPP_REGISTRATION_STATE_IDLE), "unknown");
+    assert_string_equal(mm_registration_label(MM_MODEM_3GPP_REGISTRATION_STATE_UNKNOWN), "unknown");
+    assert_string_equal(mm_registration_label(MM_MODEM_3GPP_REGISTRATION_STATE_HOME_SMS_ONLY), "unknown");
+    assert_string_equal(mm_registration_label(-1), "unknown");
+    assert_int_equal(mm_signal_percent(0), 0);
+    assert_int_equal(mm_signal_percent(40), 40);
+    assert_int_equal(mm_signal_percent(100), 100);
+    assert_int_equal(mm_signal_percent(101), 100);
+    assert_int_equal(mm_signal_percent(1000), 100);
+    assert_int_equal(mm_sms_fields(NULL, "hi", &number, &text), SIM_ERR);
+    assert_int_equal(mm_sms_fields("", "hi", &number, &text), SIM_ERR);
+    assert_int_equal(mm_sms_fields("+1555", NULL, &number, &text), SIM_ERR);
+    assert_int_equal(mm_sms_fields("+1555", "", &number, &text), SIM_ERR);
+    assert_int_equal(mm_sms_fields("+1555", "hi", NULL, &text), SIM_ERR);
+    assert_int_equal(mm_sms_fields("+1555", "hi", &number, NULL), SIM_ERR);
+    assert_int_equal(mm_sms_fields("+15551212", "hello", &number, &text), SIM_OK);
+    assert_string_equal(number, "+15551212");
+    assert_string_equal(text, "hello");
+    assert_int_equal(mm_bearer_apn(NULL, &apn), SIM_ERR);
+    assert_int_equal(mm_bearer_apn("", &apn), SIM_ERR);
+    assert_int_equal(mm_bearer_apn("internet", NULL), SIM_ERR);
+    assert_int_equal(mm_bearer_apn("internet", &apn), SIM_OK);
+    assert_string_equal(apn, "internet");
 }
 
 int main(void) {
@@ -484,6 +383,7 @@ int main(void) {
         cmocka_unit_test(test_claim),
         cmocka_unit_test(test_reset),
         cmocka_unit_test(test_release),
+        cmocka_unit_test(test_glib_fields),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

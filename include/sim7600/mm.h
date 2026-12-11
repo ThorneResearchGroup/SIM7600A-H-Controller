@@ -16,5 +16,9 @@ sim_status mm_argv(int which, const char *device, char *arg, size_t arg_n, char 
 sim_status mm_claim(const platform *io, const char *device, mm_lease *out);
 sim_status mm_reset(const platform *io);
 void mm_release(const platform *io, mm_lease *lease);
+const char *mm_registration_label(int state);
+unsigned mm_signal_percent(unsigned quality);
+sim_status mm_sms_fields(const char *number, const char *text, const char **number_out, const char **text_out);
+sim_status mm_bearer_apn(const char *apn, const char **apn_out);
 
 #endif

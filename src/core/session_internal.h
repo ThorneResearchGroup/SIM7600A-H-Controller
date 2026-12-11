@@ -110,8 +110,6 @@ struct session {
     int fd;
     int gnss_fd;
     int pcm_fd;
-    int pcm_hz;
-    int pcm_saw_16;
     int pcm_on;
     int gnss_running;
     int pcm_running;
@@ -307,8 +305,6 @@ void mirror_service(session *s);
 void keep_learned(char *dst, size_t n, const char *current, int keep);
 void finish_sms(session *s);
 void note_pcm_reg_ok(session *s);
-int note_pcm_frm_line(session *s, const char *line);
-void note_pcm_query_ok(session *s);
 int pcm_setup_error_advances(session *s);
 void note_call_ok(session *s);
 void handle_at(session *s, const at_event *ev);

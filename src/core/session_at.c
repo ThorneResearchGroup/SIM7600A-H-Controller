@@ -425,9 +425,6 @@ static int handle_netopen_line(session *s, const char *line) {
 
 static void on_line(session *s, const char *line) {
     int tag;
-    if (note_pcm_frm_line(s, line)) {
-        return;
-    }
     if (take_voice(s, line)) {
         return;
     }
@@ -928,7 +925,6 @@ static void on_ok(session *s) {
             return;
         }
     }
-    note_pcm_query_ok(s);
     note_pcm_reg_ok(s);
     note_call_ok(s);
     advance(s);

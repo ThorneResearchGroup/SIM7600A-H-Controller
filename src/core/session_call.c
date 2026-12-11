@@ -14,7 +14,6 @@
 #include "sim7600/text.h"
 #include "sim7600/wav.h"
 
-#include <errno.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -489,87 +488,12 @@ static int pcm_frame_bytes(const session *s) {
     return 320;
 }
 
-static void set_pcm_hz(session *s) {
-    s->pcm_hz = 8000;
-    if (s->vm != NULL) {
-        wav_set_rate(s->vm, 8000);
-    }
-}
-
-static int pcm_frm_line_value(const char *line) {
-    const char *p;
-    char *end = NULL;
-    long value;
-    if (line == NULL) {
-        return -1;
-    }
-    p = strstr(line, "+CPCMFRM:");
-    if (p == NULL) {
-        return -1;
-    }
-    p += 9;
-    while (*p == ' ' || *p == '\t') {
-        p++;
-    }
-    errno = 0;
-    value = strtol(p, &end, 10);
-    if (end == p || errno != 0) {
-        return -1;
-    }
-    if (value != 0 && value != 1) {
-        return -1;
-    }
-    return (int)value;
-}
-
-int note_pcm_frm_line(session *s, const char *line) {
-    int value;
-    const char *cmd;
-    if (s == NULL || s->script_i < 0 || s->script_i >= s->script_n) {
-        return 0;
-    }
-    cmd = s->script[s->script_i].cmd;
-    if (!sim_eq(cmd, "AT+CPCMFRM?")) {
-        return 0;
-    }
-    value = pcm_frm_line_value(line);
-    if (value < 0) {
-        return 0;
-    }
-    /* +CPCMFRM: 1 and 0 both stay at 8000. Bandwidth 0,0 stops the USB read. */
-    (void)value;
-    s->pcm_saw_16 = 0;
-    set_pcm_hz(s);
-    return 1;
-}
-
-void note_pcm_query_ok(session *s) {
-    const char *cmd;
-    if (s == NULL || s->script_i < 0 || s->script_i >= s->script_n) {
-        return;
-    }
-    cmd = s->script[s->script_i].cmd;
-    if (!sim_eq(cmd, "AT+CPCMFRM?")) {
-        return;
-    }
-    s->pcm_saw_16 = 0;
-    set_pcm_hz(s);
-}
-
 int pcm_setup_error_advances(session *s) {
     const char *cmd;
     if (s == NULL || s->act != ACT_CALL || s->script_i < 0 || s->script_i >= s->script_n) {
         return 0;
     }
     cmd = s->script[s->script_i].cmd;
-    if (sim_eq(cmd, "AT+CPCMFRM?")) {
-        s->pcm_saw_16 = 0;
-        set_pcm_hz(s);
-        return 1;
-    }
-    if (sim_eq(cmd, "AT+CPCMBANDWIDTH=1,1") || sim_eq(cmd, pcm_frm_command())) {
-        return 1;
-    }
     /* A failed USB-off still continues to ATD, ATA, or AT+CHUP. */
     if (sim_eq(cmd, pcm_reg_command(0))) {
         s->voice_reg_out = 0;
@@ -585,13 +509,6 @@ void script_pcm_reg(session *s, int on, int timeout_ms) {
     }
     if (s->pcm_path[0] == '\0' && s->cfg.pcm_port[0] == '\0') {
         return;
-    }
-    if (on) {
-        s->pcm_saw_16 = 0;
-        set_pcm_hz(s);
-        script_add(s, "AT+CPCMFRM?", TAG_NONE, timeout_ms);
-        script_add(s, "AT+CPCMBANDWIDTH=1,1", TAG_NONE, timeout_ms);
-        script_add(s, pcm_frm_command(), TAG_NONE, timeout_ms);
     }
     script_add(s, pcm_reg_command(on), TAG_NONE, timeout_ms);
 }

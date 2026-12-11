@@ -146,7 +146,6 @@ static void test_modem_commands(void **state) {
     assert_int_equal(audio_plan(0, 1, 9, &list, other, sizeof other), SIM_DENIED);
     assert_string_equal(pcm_reg_command(1), "AT+CPCMREG=1");
     assert_string_equal(pcm_reg_command(0), "AT+CPCMREG=0");
-    assert_string_equal(pcm_frm_command(), "AT+CPCMFRM=0");
     {
         char level[80];
         unsigned char quiet[2];

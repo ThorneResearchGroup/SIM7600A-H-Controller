@@ -61,6 +61,7 @@ typedef struct {
     int ccfc_error;
     int radio_error;
     int pcm_last_n;
+    int pcm_write_max;
     uint8_t pcm_last[640];
     int pcm_mic_set;
     int pcm_mic_sample;

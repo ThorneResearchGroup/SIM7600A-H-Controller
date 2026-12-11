@@ -1,6 +1,6 @@
 # SIM7600 Messenger
 
-A GTK 4 desktop messenger for the Waveshare SIM7600A-H HAT. It owns the modem AT port, keeps SMS, contacts, and call history in SQLite, and inhibits ModemManager while it runs.
+A GTK 4 desktop messenger for the Waveshare SIM7600A-H HAT. It keeps SMS, contacts, and call history in SQLite, reads registration, signal, and bearer settings with libmm-glib, and still opens the AT port for voice. ModemManager keeps the modem.
 
 This is not an emergency telephone. Keep another way to place an emergency call.
 
@@ -23,7 +23,7 @@ Debian, Ubuntu, or Raspberry Pi OS Bookworm. The code stays on the GTK 4.8 API.
 Packages:
 
 - `build-essential`, `cmake`, `pkg-config`, `gcc`
-- `libgtk-4-dev`, `libsqlite3-dev`, `libasound2-dev`, `libpulse-dev`, `libcmocka-dev`, `libosmocore-dev`, `libgps-dev`, `gpsd`, `libcurl4-openssl-dev`
+- `libgtk-4-dev`, `libsqlite3-dev`, `libasound2-dev`, `libpulse-dev`, `libcmocka-dev`, `libosmocore-dev`, `libgps-dev`, `gpsd`, `libcurl4-openssl-dev`, `libmm-glib-dev`, `modemmanager`
 - `libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev`, `gstreamer1.0-plugins-base`, `gstreamer1.0-plugins-good`
 - `network-manager` (used when a data session should become the Pi's default route)
 - `mmsd-tng` (session-bus service for sending a picture message)
@@ -49,7 +49,7 @@ sim7600-messenger --version
 
 Do not run it as root. A second launch raises the existing window.
 
-If the modem is missing, or ModemManager still owns it, the window stays open and Retry tries again. The app inhibits ModemManager with `mmcli` and, if that fails, `sudo -n mmcli`. It does not share the AT port.
+If the modem is missing, the window stays open and Retry tries again. The app does not run `mmcli --inhibit-device`. ModemManager keeps the modem. Voice calls and the existing AT command path still open the AT port.
 
 `--port` and `--baud` override the saved configuration for one launch. The port string must fit in the saved port field.
 

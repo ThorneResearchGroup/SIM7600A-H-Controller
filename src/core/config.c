@@ -13,6 +13,7 @@ void config_init(app_config *cfg) {
     }
     memset(cfg, 0, sizeof(*cfg));
     cfg->baud = 115200;
+    cfg->pcm_ready = 0;
     cfg->audio_pi = 0;
     cfg->audio_chosen = 0;
     cfg->volume = 4;
@@ -384,6 +385,9 @@ static sim_status set_key(app_config *cfg, const char *key, const char *value) {
     if (sim_eq(key, "pcm_port")) {
         return copy_fit_field(cfg->pcm_port, sizeof cfg->pcm_port, value);
     }
+    if (sim_eq(key, "pcm_ready")) {
+        return parse_int(value, 0, 1, &cfg->pcm_ready);
+    }
     if (sim_eq(key, "audio")) {
         if (sim_eq(value, "hat")) {
             cfg->audio_pi = 0;
@@ -643,6 +647,7 @@ sim_status config_format(const app_config *cfg, char *out, size_t out_n) {
         add_line(out, out_n, &used, "port", cfg->port) != SIM_OK ||
         add_line(out, out_n, &used, "gnss_port", cfg->gnss_port) != SIM_OK ||
         add_line(out, out_n, &used, "pcm_port", cfg->pcm_port) != SIM_OK ||
+        add_int(out, out_n, &used, "pcm_ready", cfg->pcm_ready) != SIM_OK ||
         add_line(out, out_n, &used, "audio", audio) != SIM_OK ||
         add_int(out, out_n, &used, "audio_chosen", cfg->audio_chosen) != SIM_OK ||
         add_line(out, out_n, &used, "playback", cfg->playback) != SIM_OK ||

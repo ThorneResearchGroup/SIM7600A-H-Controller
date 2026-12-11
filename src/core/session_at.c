@@ -830,8 +830,19 @@ static int soft_tag(int tag) {
     return 0;
 }
 
+static int creset_step(const session *s) {
+    if (s->act != ACT_INIT || s->script_i < 0 || s->script_i >= s->script_n) {
+        return 0;
+    }
+    return sim_eq(s->script[s->script_i].cmd, "AT+CRESET");
+}
+
 static void on_ok(session *s) {
     int tag = current_tag(s);
+    if (creset_step(s)) {
+        finish_creset(s);
+        return;
+    }
     if (tag == TAG_PROBE) {
         note_probe_ok(s);
     }
@@ -933,6 +944,10 @@ static void on_ok(session *s) {
 static void on_error(session *s, const at_event *ev) {
     int tag = current_tag(s);
     const char *text = ev->text[0] != '\0' ? ev->text : "Modem command failed";
+    if (creset_step(s)) {
+        finish_creset(s);
+        return;
+    }
     if (sim_has(ev->text, "CONNECT")) {
         on_ok(s);
         return;
@@ -1107,6 +1122,10 @@ void handle_at(session *s, const at_event *ev) {
         return;
     }
     if (ev->kind == AT_TIMEOUT) {
+        if (creset_step(s)) {
+            finish_creset(s);
+            return;
+        }
         if (s->act == ACT_INIT || !s->info.connected) {
             drop_link(s, "Modem timed out");
             return;
@@ -1115,6 +1134,10 @@ void handle_at(session *s, const at_event *ev) {
         return;
     }
     if (ev->kind == AT_IO) {
+        if (creset_step(s)) {
+            finish_creset(s);
+            return;
+        }
         drop_link(s, "Modem link failed");
         return;
     }

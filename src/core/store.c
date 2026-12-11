@@ -15,15 +15,23 @@ struct store {
     int has_image;
 };
 
-static int version_of(sqlite3 *db) {
+static int version_of(sqlite3 *db, int *version) {
     sqlite3_stmt *st = NULL;
-    int version = 0;
-    (void)sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &st, NULL);
-    if (sqlite3_step(st) == SQLITE_ROW) {
-        version = sqlite3_column_int(st, 0);
+    int rc;
+    *version = 0;
+    rc = sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &st, NULL);
+    if (rc != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
     }
+    rc = sqlite3_step(st);
+    if (rc != SQLITE_ROW) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+    *version = sqlite3_column_int(st, 0);
     sqlite3_finalize(st);
-    return version;
+    return 0;
 }
 
 static int has_messages(sqlite3 *db) {
@@ -48,7 +56,7 @@ static sim_status create_schema(sqlite3 *db) {
         " updated TEXT NOT NULL,"
         " unread INTEGER NOT NULL DEFAULT 0);"
         "CREATE TABLE messages ("
-        " id INTEGER PRIMARY KEY,"
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
         " peer TEXT NOT NULL,"
         " direction TEXT NOT NULL,"
         " body TEXT NOT NULL,"
@@ -85,11 +93,13 @@ static int move_aside(const char *path) {
 static int has_column(sqlite3 *db, const char *name) {
     sqlite3_stmt *st = NULL;
     int found = 0;
-    if (sqlite3_prepare_v2(db, "PRAGMA table_info(messages)", -1, &st, NULL) != SQLITE_OK) {
+    int rc;
+    rc = sqlite3_prepare_v2(db, "PRAGMA table_info(messages)", -1, &st, NULL);
+    if (rc != SQLITE_OK) {
         sqlite3_finalize(st);
-        return 0;
+        return -1;
     }
-    while (sqlite3_step(st) == SQLITE_ROW) {
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
         const char *col = (const char *)sqlite3_column_text(st, 1);
         if (col != NULL && sim_eq(col, name)) {
             found = 1;
@@ -97,41 +107,66 @@ static int has_column(sqlite3 *db, const char *name) {
         }
     }
     sqlite3_finalize(st);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        return -1;
+    }
     return found;
 }
 
-static void migrate_v1_audio(sqlite3 *db) {
+static int migrate_v1_audio(sqlite3 *db) {
     char *err = NULL;
-    if (!has_messages(db) || !has_column(db, "body") || has_column(db, "audio")) {
-        return;
+    int body;
+    int audio;
+    if (!has_messages(db)) {
+        return 0;
+    }
+    body = has_column(db, "body");
+    audio = has_column(db, "audio");
+    if (body < 0 || audio < 0) {
+        return -1;
+    }
+    if (body == 0 || audio == 1) {
+        return 0;
     }
     if (sqlite3_exec(db, "ALTER TABLE messages ADD COLUMN audio TEXT NOT NULL DEFAULT ''", NULL, NULL, &err) !=
         SQLITE_OK) {
         sqlite3_free(err);
-        return;
+        return 0;
     }
     sqlite3_free(err);
     err = NULL;
     if (sqlite3_exec(db, "PRAGMA user_version = 2", NULL, NULL, &err) != SQLITE_OK) {
         sqlite3_free(err);
     }
+    return 0;
 }
 
-static void migrate_image(sqlite3 *db) {
+static int migrate_image(sqlite3 *db) {
     char *err = NULL;
-    if (!has_messages(db) || !has_column(db, "body") || has_column(db, "image")) {
-        return;
+    int body;
+    int image;
+    if (!has_messages(db)) {
+        return 0;
+    }
+    body = has_column(db, "body");
+    image = has_column(db, "image");
+    if (body < 0 || image < 0) {
+        return -1;
+    }
+    if (body == 0 || image == 1) {
+        return 0;
     }
     if (sqlite3_exec(db, "ALTER TABLE messages ADD COLUMN image TEXT NOT NULL DEFAULT ''", NULL, NULL, &err) !=
         SQLITE_OK) {
         sqlite3_free(err);
-        return;
+        return 0;
     }
     sqlite3_free(err);
     err = NULL;
     if (sqlite3_exec(db, "PRAGMA user_version = 3", NULL, NULL, &err) != SQLITE_OK) {
         sqlite3_free(err);
     }
+    return 0;
 }
 
 static void set_version_3(sqlite3 *db) {
@@ -155,7 +190,9 @@ static store *wrap(sqlite3 *db, int has_audio, int has_image) {
 
 store *store_open(const char *path) {
     sqlite3 *db = NULL;
-    int version;
+    int version = 0;
+    int audio;
+    int image;
     if (path == NULL || path[0] == '\0' || strlen(path) > 480) {
         return NULL;
     }
@@ -163,24 +200,62 @@ store *store_open(const char *path) {
         sqlite3_close(db);
         return NULL;
     }
-    version = version_of(db);
-    if (version == 3 && has_column(db, "image")) {
-        return wrap(db, has_column(db, "audio"), 1);
+    if (version_of(db, &version) != 0) {
+        sqlite3_close(db);
+        return NULL;
     }
-    if (version == 2 && has_column(db, "audio")) {
-        if (has_column(db, "image")) {
-            set_version_3(db);
-        } else {
-            migrate_image(db);
+    if (version == 3) {
+        image = has_column(db, "image");
+        if (image < 0) {
+            sqlite3_close(db);
+            return NULL;
         }
-        return wrap(db, 1, has_column(db, "image"));
-    }
-    if (version == 1) {
-        migrate_v1_audio(db);
-        migrate_image(db);
-        return wrap(db, has_column(db, "audio"), has_column(db, "image"));
-    }
-    if (version == 0 && !has_messages(db)) {
+        if (image == 1) {
+            audio = has_column(db, "audio");
+            if (audio < 0) {
+                sqlite3_close(db);
+                return NULL;
+            }
+            return wrap(db, audio, 1);
+        }
+    } else if (version == 2) {
+        audio = has_column(db, "audio");
+        if (audio < 0) {
+            sqlite3_close(db);
+            return NULL;
+        }
+        if (audio == 1) {
+            image = has_column(db, "image");
+            if (image < 0) {
+                sqlite3_close(db);
+                return NULL;
+            }
+            if (image == 1) {
+                set_version_3(db);
+            } else if (migrate_image(db) != 0) {
+                sqlite3_close(db);
+                return NULL;
+            }
+            image = has_column(db, "image");
+            if (image < 0) {
+                sqlite3_close(db);
+                return NULL;
+            }
+            return wrap(db, 1, image);
+        }
+    } else if (version == 1) {
+        if (migrate_v1_audio(db) != 0 || migrate_image(db) != 0) {
+            sqlite3_close(db);
+            return NULL;
+        }
+        audio = has_column(db, "audio");
+        image = has_column(db, "image");
+        if (audio < 0 || image < 0) {
+            sqlite3_close(db);
+            return NULL;
+        }
+        return wrap(db, audio, image);
+    } else if (version == 0 && !has_messages(db)) {
         if (create_schema(db) != SIM_OK) {
             sqlite3_close(db);
             return NULL;
@@ -381,6 +456,10 @@ static int best_contact(store *db, const char *peer, char *out, size_t out_n) {
     return found;
 }
 
+static void tx_rollback(sqlite3 *db) {
+    (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+}
+
 static sim_status add_message(store *db, const char *peer, const char *direction, const char *body,
                               const char *created, const char *status, int segments, const char *refs,
                               const char *audio, const char *image, int64_t *id) {
@@ -394,7 +473,7 @@ static sim_status add_message(store *db, const char *peer, const char *direction
         "INSERT INTO messages(peer,direction,body,created,status,segment_count,delivery_refs,audio) "
         "VALUES(?,?,?,?,?,?,?,?)";
     int have;
-    if (bad_text(peer, SIM_NUM_MAX) || bad_text(created, 40) || bad_text(status, 16) || body == NULL) {
+    if (db == NULL || bad_text(peer, SIM_NUM_MAX) || bad_text(created, 40) || bad_text(status, 16) || body == NULL) {
         return SIM_ERR;
     }
     if (strlen(body) >= SIM_BODY_MAX || (segments < 1 || segments > SIM_PARTS_MAX)) {
@@ -406,13 +485,18 @@ static sim_status add_message(store *db, const char *peer, const char *direction
     if (!sim_eq(direction, "in") && !sim_eq(direction, "out")) {
         return SIM_ERR;
     }
+    if (sqlite3_exec(db->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        return SIM_ERR;
+    }
     have = best_contact(db, peer, stored, sizeof stored);
     if (have < 0) {
+        tx_rollback(db->db);
         return SIM_ERR;
     }
     if (have == 1) {
         use_peer = stored;
         if (prep(db, "UPDATE contacts SET updated=? WHERE number=?", &st) != SIM_OK) {
+            tx_rollback(db->db);
             return SIM_ERR;
         }
         sqlite3_bind_text(st, 1, created, -1, SQLITE_TRANSIENT);
@@ -420,6 +504,7 @@ static sim_status add_message(store *db, const char *peer, const char *direction
     } else {
         if (prep(db, "INSERT INTO contacts(number,name,updated,unread) VALUES(?,?,?,0) "
                      "ON CONFLICT(number) DO UPDATE SET updated=excluded.updated", &st) != SIM_OK) {
+            tx_rollback(db->db);
             return SIM_ERR;
         }
         sqlite3_bind_text(st, 1, peer, -1, SQLITE_TRANSIENT);
@@ -428,9 +513,11 @@ static sim_status add_message(store *db, const char *peer, const char *direction
     }
     if (sqlite3_step(st) != SQLITE_DONE) {
         sqlite3_finalize(st);
+        tx_rollback(db->db);
         return SIM_ERR;
     }
     sqlite3_finalize(st);
+    st = NULL;
     if (db->has_audio && db->has_image) {
         insert_sql = "INSERT INTO messages(peer,direction,body,created,status,segment_count,delivery_refs,audio,image) "
                      "VALUES(?,?,?,?,?,?,?,?,?)";
@@ -439,6 +526,7 @@ static sim_status add_message(store *db, const char *peer, const char *direction
                      "VALUES(?,?,?,?,?,?,?,?)";
     }
     if (prep(db, insert_sql, &st) != SIM_OK) {
+        tx_rollback(db->db);
         return SIM_ERR;
     }
     sqlite3_bind_text(st, 1, use_peer, -1, SQLITE_TRANSIENT);
@@ -458,9 +546,14 @@ static sim_status add_message(store *db, const char *peer, const char *direction
     }
     if (sqlite3_step(st) != SQLITE_DONE) {
         sqlite3_finalize(st);
+        tx_rollback(db->db);
         return SIM_ERR;
     }
     sqlite3_finalize(st);
+    if (sqlite3_exec(db->db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        tx_rollback(db->db);
+        return SIM_ERR;
+    }
     if (id != NULL) {
         *id = sqlite3_last_insert_rowid(db->db);
     }
@@ -591,16 +684,21 @@ static void copy_message(sqlite3_stmt *st, store_message *msg, int with_audio, i
     }
 }
 
+static int scan_failed(int rc) {
+    return rc != SQLITE_ROW && rc != SQLITE_DONE;
+}
+
 int store_messages(store *db, const char *peer, store_message *out, int max) {
     sqlite3_stmt *st = NULL;
     int count = 0;
+    int rc = SQLITE_DONE;
     if (db == NULL || out == NULL || max <= 0) {
         return -1;
     }
     if (prep(db, message_select(db, 0, 0), &st) != SIM_OK) {
         return -1;
     }
-    while (sqlite3_step(st) == SQLITE_ROW && count < max) {
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW && count < max) {
         const char *row_peer = (const char *)sqlite3_column_text(st, 1);
         if (peer != NULL && !numbers_same(row_peer, peer)) {
             continue;
@@ -609,12 +707,16 @@ int store_messages(store *db, const char *peer, store_message *out, int max) {
         count++;
     }
     sqlite3_finalize(st);
+    if (scan_failed(rc)) {
+        return -1;
+    }
     return count;
 }
 
 int store_messages_tail(store *db, const char *peer, store_message *out, int max) {
     sqlite3_stmt *st = NULL;
     int count = 0;
+    int rc = SQLITE_DONE;
     int i;
     if (db == NULL || out == NULL || max <= 0) {
         return -1;
@@ -622,7 +724,7 @@ int store_messages_tail(store *db, const char *peer, store_message *out, int max
     if (prep(db, message_select(db, 1, 0), &st) != SIM_OK) {
         return -1;
     }
-    while (sqlite3_step(st) == SQLITE_ROW && count < max) {
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW && count < max) {
         const char *row_peer = (const char *)sqlite3_column_text(st, 1);
         if (peer != NULL && !numbers_same(row_peer, peer)) {
             continue;
@@ -631,6 +733,9 @@ int store_messages_tail(store *db, const char *peer, store_message *out, int max
         count++;
     }
     sqlite3_finalize(st);
+    if (scan_failed(rc)) {
+        return -1;
+    }
     for (i = 0; i < count / 2; i++) {
         store_message tmp = out[i];
         out[i] = out[count - 1 - i];
@@ -642,6 +747,7 @@ int store_messages_tail(store *db, const char *peer, store_message *out, int max
 int store_search(store *db, const char *like, store_message *out, int max) {
     sqlite3_stmt *st = NULL;
     int count = 0;
+    int rc = SQLITE_DONE;
     if (db == NULL || like == NULL || out == NULL || max <= 0) {
         return -1;
     }
@@ -649,11 +755,14 @@ int store_search(store *db, const char *like, store_message *out, int max) {
         return -1;
     }
     sqlite3_bind_text(st, 1, like, -1, SQLITE_TRANSIENT);
-    while (sqlite3_step(st) == SQLITE_ROW && count < max) {
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW && count < max) {
         copy_message(st, &out[count], db->has_audio, db->has_image);
         count++;
     }
     sqlite3_finalize(st);
+    if (scan_failed(rc)) {
+        return -1;
+    }
     return count;
 }
 
@@ -907,6 +1016,7 @@ sim_status store_finish_call(store *db, int64_t id, const char *result, const ch
 int store_calls(store *db, store_call *out, int max) {
     sqlite3_stmt *st = NULL;
     int count = 0;
+    int rc = SQLITE_DONE;
     if (db == NULL || out == NULL || max <= 0) {
         return -1;
     }
@@ -914,7 +1024,7 @@ int store_calls(store *db, store_call *out, int max) {
                  "FROM calls ORDER BY id ASC", &st) != SIM_OK) {
         return -1;
     }
-    while (sqlite3_step(st) == SQLITE_ROW && count < max) {
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW && count < max) {
         memset(&out[count], 0, sizeof(out[count]));
         out[count].id = sqlite3_column_int64(st, 0);
         sim_copy(out[count].peer, sizeof out[count].peer, (const char *)sqlite3_column_text(st, 1));
@@ -925,5 +1035,8 @@ int store_calls(store *db, store_call *out, int max) {
         count++;
     }
     sqlite3_finalize(st);
+    if (scan_failed(rc)) {
+        return -1;
+    }
     return count;
 }

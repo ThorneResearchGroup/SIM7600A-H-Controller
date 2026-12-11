@@ -30,6 +30,8 @@ void test_store(void **state) {
     store_contact contacts[4];
     store_call calls[4];
     int64_t id = 0;
+    int64_t id2 = 0;
+    int64_t id3 = 0;
     int64_t call_id = 0;
     char *made;
     (void)state;
@@ -46,7 +48,19 @@ void test_store(void **state) {
     assert_non_null(db);
     assert_int_equal(store_add_message(db, "+15551212", "in", "hello", "2026-01-01T00:00:00Z", "received", 1, "", &id), SIM_OK);
     assert_true(id > 0);
-    assert_int_equal(store_add_message(db, "+15551212", "out", "yo", "2026-01-01T00:00:01Z", "sent", 1, "7", NULL), SIM_OK);
+    assert_int_equal(store_add_message(db, "+15551212", "out", "yo", "2026-01-01T00:00:01Z", "sent", 1, "7", &id2), SIM_OK);
+    assert_true(id2 > id);
+    {
+        sqlite3 *raw = NULL;
+        char sql[64];
+        assert_int_equal(sqlite3_open(path, &raw), SQLITE_OK);
+        snprintf(sql, sizeof sql, "DELETE FROM messages WHERE id=%lld", (long long)id2);
+        assert_int_equal(sqlite3_exec(raw, sql, NULL, NULL, NULL), SQLITE_OK);
+        sqlite3_close(raw);
+    }
+    assert_int_equal(store_add_message(db, "+15551212", "out", "yo", "2026-01-01T00:00:01Z", "sent", 1, "7", &id3), SIM_OK);
+    assert_true(id3 != id2);
+    assert_true(id3 > id2);
     assert_int_equal(store_messages(db, "+15551212", messages, 4), 2);
     assert_string_equal(messages[0].body, "hello");
     assert_int_equal(store_messages_tail(db, "+15551212", messages, 1), 1);
@@ -79,6 +93,15 @@ void test_store(void **state) {
     assert_int_equal(store_messages(db, NULL, messages, 4) >= 0, 1);
     store_close(NULL);
     store_close(db);
+    {
+        char bak[520];
+        snprintf(bak, sizeof bak, "%s.bak", path);
+        assert_int_not_equal(access(bak, F_OK), 0);
+        db = store_open(path);
+        assert_non_null(db);
+        store_close(db);
+        assert_int_not_equal(access(bak, F_OK), 0);
+    }
     assert_int_equal(chmod(path, 0444), 0);
     remove(path);
     snprintf(path, sizeof path, "%s/fresh.sqlite3", dir);

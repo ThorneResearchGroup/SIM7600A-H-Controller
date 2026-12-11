@@ -635,6 +635,7 @@ void start_one(session *s, const sim_request *req) {
         s->call_ok_active = 0;
         s->call_result_pending[0] = '\0';
         commands_reset(s);
+        script_pcm_reg(s, 0, 15000);
         script_add(s, cmd, TAG_NONE, 120000);
         emit(s, EV_CALL, number, NULL, 0, 3, s->info.call_id);
         begin_filled(s, ACT_CALL);
@@ -656,6 +657,7 @@ void start_one(session *s, const sim_request *req) {
         s->call_ok_active = 1;
         s->call_result_pending[0] = '\0';
         commands_reset(s);
+        script_pcm_reg(s, 0, 15000);
         script_add(s, cmd, TAG_NONE, 30000);
         begin_filled(s, ACT_CALL);
         return;
@@ -671,8 +673,8 @@ void start_one(session *s, const sim_request *req) {
         sim_copy(s->call_result_pending, sizeof s->call_result_pending, result);
         s->call_ok_active = 0;
         commands_reset(s);
-        script_add(s, cmd, TAG_NONE, 15000);
         script_pcm_reg(s, 0, 15000);
+        script_add(s, cmd, TAG_NONE, 15000);
         s->usb_reg = 0;
         s->voice_reg_on = 0;
         s->voice_reg_out = script_has_pcm(s, 0);

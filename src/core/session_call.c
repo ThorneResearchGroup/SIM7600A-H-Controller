@@ -71,7 +71,7 @@ void commit_voicemail(session *s) {
         return;
     }
     if (file != NULL) {
-        wav_set_rate(file, s->pcm_hz == 16000 ? 16000 : 8000);
+        wav_set_rate(file, 8000);
         (void)wav_finish(file);
     }
     if (bytes == 0) {
@@ -127,7 +127,7 @@ void arm_voicemail(session *s) {
         emit(s, EV_ERROR, "Could not save voicemail", NULL, 0, 0, 0);
         return;
     }
-    s->vm = wav_create(path, s->pcm_hz == 16000 ? 16000 : 8000);
+    s->vm = wav_create(path, 8000);
     if (s->vm == NULL) {
         emit(s, EV_ERROR, "Could not save voicemail", NULL, 0, 0, 0);
         return;
@@ -198,8 +198,7 @@ static void open_pcm(session *s) {
     }
     s->pcm_fd = fd;
     if (s->io.pcm_open != NULL &&
-        s->io.pcm_open(s->io.ctx, audio_device_name(s->cfg.playback), audio_device_name(s->cfg.capture),
-                       s->pcm_hz == 16000 ? 16000 : 8000) == 0) {
+        s->io.pcm_open(s->io.ctx, audio_device_name(s->cfg.playback), audio_device_name(s->cfg.capture), 8000) == 0) {
         s->pcm_on = 1;
     }
 }
@@ -486,43 +485,14 @@ void note_call_ok(session *s) {
 }
 
 static int pcm_frame_bytes(const session *s) {
-    return s != NULL && s->pcm_hz == 16000 ? 640 : 320;
+    (void)s;
+    return 320;
 }
 
-static void set_pcm_hz(session *s, int hz) {
-    int rate = hz == 16000 ? 16000 : 8000;
-    s->pcm_hz = rate;
+static void set_pcm_hz(session *s) {
+    s->pcm_hz = 8000;
     if (s->vm != NULL) {
-        wav_set_rate(s->vm, rate);
-    }
-}
-
-static void drop_script_at(session *s, int index) {
-    int j;
-    if (index < 0 || index >= s->script_n) {
-        return;
-    }
-    for (j = index; j + 1 < s->script_n; j++) {
-        s->script[j] = s->script[j + 1];
-    }
-    s->script_n--;
-    memset(&s->script[s->script_n], 0, sizeof s->script[0]);
-}
-
-/* +CPCMFRM: 1 is already 16 kHz. Bandwidth 0 keeps that rate; CPCMFRM=0 cannot. */
-static void follow_16khz_script(session *s) {
-    int i;
-    for (i = s->script_i + 1; i < s->script_n;) {
-        if (sim_eq(s->script[i].cmd, "AT+CPCMBANDWIDTH=1,1")) {
-            sim_copy(s->script[i].cmd, sizeof s->script[i].cmd, "AT+CPCMBANDWIDTH=0,0");
-            i++;
-            continue;
-        }
-        if (sim_eq(s->script[i].cmd, pcm_frm_command())) {
-            drop_script_at(s, i);
-            continue;
-        }
-        i++;
+        wav_set_rate(s->vm, 8000);
     }
 }
 
@@ -566,14 +536,10 @@ int note_pcm_frm_line(session *s, const char *line) {
     if (value < 0) {
         return 0;
     }
-    /* Stay at 8000 until AT+CPCMBANDWIDTH=0,0 returns OK. */
-    set_pcm_hz(s, 8000);
-    if (value == 1) {
-        s->pcm_saw_16 = 1;
-        follow_16khz_script(s);
-        return 1;
-    }
+    /* +CPCMFRM: 1 and 0 both stay at 8000. Bandwidth 0,0 stops the USB read. */
+    (void)value;
     s->pcm_saw_16 = 0;
+    set_pcm_hz(s);
     return 1;
 }
 
@@ -583,19 +549,11 @@ void note_pcm_query_ok(session *s) {
         return;
     }
     cmd = s->script[s->script_i].cmd;
-    if (sim_eq(cmd, "AT+CPCMBANDWIDTH=0,0")) {
-        if (s->pcm_saw_16) {
-            set_pcm_hz(s, 16000);
-        }
-        return;
-    }
     if (!sim_eq(cmd, "AT+CPCMFRM?")) {
         return;
     }
-    /* A 16 kHz answer waits for the bandwidth OK. Anything else stays at 8000. */
-    if (!s->pcm_saw_16) {
-        set_pcm_hz(s, 8000);
-    }
+    s->pcm_saw_16 = 0;
+    set_pcm_hz(s);
 }
 
 int pcm_setup_error_advances(session *s) {
@@ -606,15 +564,16 @@ int pcm_setup_error_advances(session *s) {
     cmd = s->script[s->script_i].cmd;
     if (sim_eq(cmd, "AT+CPCMFRM?")) {
         s->pcm_saw_16 = 0;
-        set_pcm_hz(s, 8000);
-        return 1;
-    }
-    if (sim_eq(cmd, "AT+CPCMBANDWIDTH=0,0")) {
-        s->pcm_saw_16 = 0;
-        set_pcm_hz(s, 8000);
+        set_pcm_hz(s);
         return 1;
     }
     if (sim_eq(cmd, "AT+CPCMBANDWIDTH=1,1") || sim_eq(cmd, pcm_frm_command())) {
+        return 1;
+    }
+    /* A failed USB-off still continues to ATD, ATA, or AT+CHUP. */
+    if (sim_eq(cmd, pcm_reg_command(0))) {
+        s->voice_reg_out = 0;
+        s->pcm_reg_ok = 0;
         return 1;
     }
     return 0;
@@ -629,7 +588,7 @@ void script_pcm_reg(session *s, int on, int timeout_ms) {
     }
     if (on) {
         s->pcm_saw_16 = 0;
-        set_pcm_hz(s, 8000);
+        set_pcm_hz(s);
         script_add(s, "AT+CPCMFRM?", TAG_NONE, timeout_ms);
         script_add(s, "AT+CPCMBANDWIDTH=1,1", TAG_NONE, timeout_ms);
         script_add(s, pcm_frm_command(), TAG_NONE, timeout_ms);

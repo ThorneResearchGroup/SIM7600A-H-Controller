@@ -100,8 +100,14 @@ void session_nmea_ingest(void **state) {
         }
     }
     assert_int_equal(info.call_state, 2);
-    assert_non_null(strstr(fake.sent, "ATA\n"));
-    assert_null(strstr(fake.sent, "AT+CPCMREG"));
+    {
+        const char *off = strstr(fake.sent, "AT+CPCMREG=0\n");
+        const char *ata = strstr(fake.sent, "ATA\n");
+        assert_non_null(off);
+        assert_non_null(ata);
+        assert_true(off < ata);
+        assert_null(strstr(fake.sent, "AT+CPCMREG=1"));
+    }
     assert_int_equal(fake.pcm_starts, 0);
     queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
     for (i = 0; i < 40; i++) {
@@ -131,7 +137,11 @@ void session_nmea_ingest(void **state) {
     session_info_copy(modem, &info);
     assert_int_equal(info.connected, 1);
     assert_int_equal(info.call_state, 2);
-    assert_null(strstr(fake.sent, "AT+CPCMREG=0"));
+    {
+        const char *ata = strstr(fake.sent, "ATA\n");
+        assert_non_null(ata);
+        assert_null(strstr(ata, "AT+CPCMREG=0"));
+    }
     assert_int_equal(fake.pcm_stops, 0);
     for (i = 0; i < 8; i++) {
         session_poll(modem, &ev);
@@ -238,10 +248,10 @@ void session_nmea_ingest(void **state) {
     }
     assert_int_equal(info.call_state, 0);
     {
-        const char *chup = strstr(fake.sent, "AT+CHUP\n");
-        const char *reg = chup != NULL ? strstr(chup, "AT+CPCMREG=0\n") : NULL;
-        assert_non_null(chup);
+        const char *reg = strstr(fake.sent, "AT+CPCMREG=0\n");
+        const char *chup = reg != NULL ? strstr(reg, "AT+CHUP\n") : NULL;
         assert_non_null(reg);
+        assert_non_null(chup);
         assert_null(strstr(fake.sent, "AT+CPCMFRM"));
     }
     assert_int_equal(fake.pcm_starts, 1);
@@ -270,8 +280,14 @@ void session_nmea_ingest(void **state) {
         assert_int_equal(info.call_state, 2);
         assert_int_equal(info.connected, 1);
         assert_int_equal(errors, 0);
-        assert_non_null(strstr(fake.sent, "ATA\n"));
-        assert_null(strstr(fake.sent, "AT+CPCMREG"));
+        {
+            const char *off = strstr(fake.sent, "AT+CPCMREG=0\n");
+            const char *ata = strstr(fake.sent, "ATA\n");
+            assert_non_null(off);
+            assert_non_null(ata);
+            assert_true(off < ata);
+            assert_null(strstr(ata, "AT+CPCMREG=1"));
+        }
         fake.pcm_reg_error = 1;
         queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
         for (i = 0; i < 40; i++) {
@@ -302,12 +318,12 @@ void session_nmea_ingest(void **state) {
         }
         assert_int_equal(info.call_state, 0);
         assert_int_equal(info.connected, 1);
-        assert_int_equal(errors, 1);
+        assert_int_equal(errors, 0);
         {
-            const char *chup = strstr(fake.sent, "AT+CHUP\n");
-            const char *reg = chup != NULL ? strstr(chup, "AT+CPCMREG=0\n") : NULL;
-            assert_non_null(chup);
+            const char *reg = strstr(fake.sent, "AT+CPCMREG=0\n");
+            const char *chup = reg != NULL ? strstr(reg, "AT+CHUP\n") : NULL;
             assert_non_null(reg);
+            assert_non_null(chup);
         }
     }
     fake.pcm_reg_error = 0;
@@ -385,8 +401,14 @@ void session_nmea_ingest(void **state) {
     }
     assert_int_equal(info.call_state, 3);
     assert_int_equal(info.call_answered, 0);
-    assert_non_null(strstr(fake.sent, "ATD+15551212;\n"));
-    assert_null(strstr(fake.sent, "AT+CPCMREG"));
+    {
+        const char *reg = strstr(fake.sent, "AT+CPCMREG=0\n");
+        const char *atd = strstr(fake.sent, "ATD+15551212;\n");
+        assert_non_null(reg);
+        assert_non_null(atd);
+        assert_true(reg < atd);
+        assert_null(strstr(fake.sent, "AT+CPCMREG=1"));
+    }
     memset(&req, 0, sizeof req);
     req.kind = REQ_DIAL;
     sim_copy(req.text, sizeof req.text, "+15559999");

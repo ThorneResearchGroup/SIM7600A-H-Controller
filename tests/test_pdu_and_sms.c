@@ -23,6 +23,7 @@
 #include "foundation_fake.h"
 
 #pragma message "gsm7 libosmocore"
+#pragma message "scts sign nibble"
 
 void test_pdu_and_sms(void **state) {
     uint8_t sept[32];
@@ -259,6 +260,35 @@ void test_pdu_and_sms(void **state) {
         assert_int_equal(pdu_decode(pdu_hex, &msg), SIM_OK);
         assert_string_equal(msg.text, "hello");
         assert_string_equal(msg.service_time, "2024-03-15T14:30:45Z");
+        {
+            char errbuf[1024];
+            FILE *cap;
+            int saved;
+            int decoded;
+            size_t got;
+            frame[16] = 0x0A;
+            assert_int_equal(hex_encode(frame, 18 + packed7_n, pdu_hex, sizeof pdu_hex), SIM_OK);
+            fflush(stderr);
+            saved = dup(fileno(stderr));
+            cap = tmpfile();
+            assert_true(saved >= 0);
+            assert_non_null(cap);
+            assert_int_equal(dup2(fileno(cap), fileno(stderr)), fileno(stderr));
+            decoded = pdu_decode(pdu_hex, &msg);
+            fflush(stderr);
+            dup2(saved, fileno(stderr));
+            close(saved);
+            rewind(cap);
+            got = fread(errbuf, 1, sizeof errbuf - 1, cap);
+            errbuf[got] = '\0';
+            fclose(cap);
+            assert_int_equal(decoded, SIM_OK);
+            assert_null(strstr(errbuf, "too big nibble"));
+            assert_string_equal(msg.service_time, "2024-03-15T14:30:45-05:00");
+            assert_string_equal(msg.text, "hello");
+            assert_string_equal(msg.number, "+15551212");
+            frame[16] = 0x00;
+        }
         frame[9] = 0xd0;
         assert_int_equal(hex_encode(frame, 18 + packed7_n, pdu_hex, sizeof pdu_hex), SIM_OK);
         assert_int_equal(pdu_decode(pdu_hex, &msg), SIM_OK);

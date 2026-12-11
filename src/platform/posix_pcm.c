@@ -22,6 +22,12 @@ static int desktop_read_chunk(posix_state *st, uint8_t *buf) {
         return 0;
     }
     frames = snd_pcm_readi(st->cap, buf, 160);
+    if (frames == -EPIPE) {
+        if (snd_pcm_recover(st->cap, (int)frames, 1) < 0) {
+            return -1;
+        }
+        frames = snd_pcm_readi(st->cap, buf, 160);
+    }
     if (frames < 0) {
         return -1;
     }
@@ -29,7 +35,8 @@ static int desktop_read_chunk(posix_state *st, uint8_t *buf) {
 }
 
 static int desktop_write_frame(posix_state *st, const uint8_t *frame) {
-    snd_pcm_sframes_t frames;
+    const uint8_t *at = frame;
+    snd_pcm_uframes_t left = 160;
     if (st->pa_play != NULL) {
         if (pa_simple_write(st->pa_play, frame, 320, NULL) < 0) {
             return -1;
@@ -39,17 +46,24 @@ static int desktop_write_frame(posix_state *st, const uint8_t *frame) {
     if (st->play == NULL) {
         return 0;
     }
-    frames = snd_pcm_writei(st->play, frame, 160);
-    if (frames < 0) {
-        if (snd_pcm_recover(st->play, (int)frames, 1) < 0) {
-            return -1;
-        }
-        frames = snd_pcm_writei(st->play, frame, 160);
+    while (left > 0) {
+        snd_pcm_sframes_t frames = snd_pcm_writei(st->play, at, left);
         if (frames < 0) {
+            if (snd_pcm_recover(st->play, (int)frames, 1) < 0) {
+                return -1;
+            }
+            frames = snd_pcm_writei(st->play, at, left);
+            if (frames < 0) {
+                return -1;
+            }
+        }
+        if (frames == 0 || (snd_pcm_uframes_t)frames > left) {
             return -1;
         }
+        at += (size_t)frames * 2U;
+        left -= (snd_pcm_uframes_t)frames;
     }
-    return (int)(frames * 2);
+    return 320;
 }
 
 static void *desktop_capture_loop(void *arg) {
@@ -90,8 +104,10 @@ static void desktop_threads_stop(posix_state *st) {
     if (st == NULL) {
         return;
     }
+    atomic_store(&st->desk_stop, 1);
+    close_simple(&st->pa_play);
+    close_simple(&st->pa_cap);
     if (st->desk_on) {
-        atomic_store(&st->desk_stop, 1);
         pthread_join(st->desk_cap, NULL);
         pthread_join(st->desk_play, NULL);
         st->desk_on = 0;
@@ -184,6 +200,11 @@ int open_directed(snd_pcm_t **alsa, pa_simple **pa, const char *device, int capt
     return open_pa_stream(pa, name, capture ? PA_STREAM_RECORD : PA_STREAM_PLAYBACK, stream, NULL);
 }
 
+static int pcm_fail(posix_state *st) {
+    restore_then_shutdown(st);
+    return -1;
+}
+
 int posix_pcm_open(void *ctx, const char *playback, const char *capture) {
     posix_state *st = ctx;
     char resolved[CAP_NAME_MAX];
@@ -207,7 +228,7 @@ int posix_pcm_open(void *ctx, const char *playback, const char *capture) {
     if (have_name) {
         int headset = prepare_headset(st, resolved, route_play, sizeof route_play);
         if (headset < 0) {
-            return -1;
+            return pcm_fail(st);
         }
         if (headset > 0) {
             pa_buffer_attr call_attr;
@@ -225,22 +246,19 @@ int posix_pcm_open(void *ctx, const char *playback, const char *capture) {
                     st->cap = NULL;
                 }
                 if (desktop_threads_start(st) != 0) {
-                    pcm_shutdown(st);
-                    return -1;
+                    return pcm_fail(st);
                 }
                 return 0;
             } else {
                 if (desktop_threads_start(st) != 0) {
-                    pcm_shutdown(st);
-                    return -1;
+                    return pcm_fail(st);
                 }
                 return 0;
             }
         }
     }
     if (open_directed(&st->play, &st->pa_play, playback, 0, "call") != 0) {
-        pcm_shutdown(st);
-        return -1;
+        return pcm_fail(st);
     }
     cap_dev = have_name ? resolved : capture;
     if (open_directed(&st->cap, &st->pa_cap, cap_dev, 1, "call") != 0) {
@@ -250,14 +268,12 @@ int posix_pcm_open(void *ctx, const char *playback, const char *capture) {
         }
         close_simple(&st->pa_cap);
         if (desktop_threads_start(st) != 0) {
-            pcm_shutdown(st);
-            return -1;
+            return pcm_fail(st);
         }
         return 0;
     }
     if (desktop_threads_start(st) != 0) {
-        pcm_shutdown(st);
-        return -1;
+        return pcm_fail(st);
     }
     return 0;
 }

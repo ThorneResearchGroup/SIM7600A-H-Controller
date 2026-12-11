@@ -58,20 +58,35 @@ static int write_all_fd(int fd, const void *data, size_t n) {
 }
 
 int posix_write_file(void *ctx, const char *path, const void *data, size_t n, int mode) {
+    char tmp[SIM_PATH_MAX];
+    size_t len;
     int fd;
     (void)ctx;
     if (path == NULL || (data == NULL && n > 0)) {
         return -1;
     }
-    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    len = strlen(path);
+    /* Keep the previous bytes until the replacement is fully written. */
+    if (len + 8 > sizeof tmp) {
+        return -1;
+    }
+    memcpy(tmp, path, len);
+    memcpy(tmp + len, ".XXXXXX", 8);
+    fd = mkostemp(tmp, O_CLOEXEC);
     if (fd < 0) {
         return -1;
     }
     if (fchmod(fd, (mode_t)mode) != 0 || write_all_fd(fd, data, n) != 0) {
         close(fd);
+        unlink(tmp);
         return -1;
     }
     if (close(fd) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
         return -1;
     }
     return 0;
@@ -91,7 +106,9 @@ int posix_append_file(void *ctx, const char *path, const void *data, size_t n, i
         close(fd);
         return -1;
     }
-    close(fd);
+    if (close(fd) != 0) {
+        return -1;
+    }
     return 0;
 }
 
@@ -178,7 +195,8 @@ int posix_list_dir(void *ctx, const char *path, char names[][64], int max, int *
             continue;
         }
         if (*count >= max) {
-            break;
+            closedir(dir);
+            return -1;
         }
         memcpy(names[*count], ent->d_name, n + 1);
         (*count)++;

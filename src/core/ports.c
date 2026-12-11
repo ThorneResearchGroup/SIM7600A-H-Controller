@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+enum { PORT_SCAN_DEVICES = 128, PORT_SCAN_CHILDREN = 64 };
+
 static int field_is(const char *text, const char *want) {
     size_t n;
     size_t i;
@@ -149,14 +151,18 @@ static int read_text(const platform *io, const char *path, char *buf, size_t n) 
     return 0;
 }
 
-static void take_tty_or_net(const platform *io, port_scan *out, const char *iface_path, int iface, const char *usb) {
-    char names[32][64];
-    char nested[32][64];
+static int listing_truncated(int rc, int count, int max) {
+    return rc != 0 && count >= max;
+}
+
+static int take_tty_or_net(const platform *io, port_scan *out, const char *iface_path, int iface, const char *usb) {
+    char names[PORT_SCAN_CHILDREN][64];
+    char nested[PORT_SCAN_CHILDREN][64];
     char child[SIM_PATH_MAX];
     int count = 0;
     int i;
-    if (io->list_dir(io->ctx, iface_path, names, 32, &count) != 0) {
-        return;
+    if (io->list_dir(io->ctx, iface_path, names, PORT_SCAN_CHILDREN, &count) != 0) {
+        return listing_truncated(1, count, PORT_SCAN_CHILDREN) ? -1 : 0;
     }
     for (i = 0; i < count; i++) {
         int subcount = 0;
@@ -165,7 +171,10 @@ static void take_tty_or_net(const platform *io, port_scan *out, const char *ifac
             if (join_path(child, sizeof child, iface_path, names[i], NULL) != 0) {
                 continue;
             }
-            if (io->list_dir(io->ctx, child, nested, 32, &subcount) != 0) {
+            if (io->list_dir(io->ctx, child, nested, PORT_SCAN_CHILDREN, &subcount) != 0) {
+                if (listing_truncated(1, subcount, PORT_SCAN_CHILDREN)) {
+                    return -1;
+                }
                 continue;
             }
             for (s = 0; s < subcount; s++) {
@@ -181,10 +190,11 @@ static void take_tty_or_net(const platform *io, port_scan *out, const char *ifac
             add_node(out, names[i], iface, usb);
         }
     }
+    return 0;
 }
 
 sim_status ports_scan(const platform *io, const char *sysfs, port_scan *out) {
-    char devices[32][64];
+    char devices[PORT_SCAN_DEVICES][64];
     int count = 0;
     int i;
     if (out == NULL) {
@@ -194,7 +204,7 @@ sim_status ports_scan(const platform *io, const char *sysfs, port_scan *out) {
     if (io == NULL || sysfs == NULL || sysfs[0] == '\0' || io->list_dir == NULL) {
         return SIM_ERR;
     }
-    if (io->list_dir(io->ctx, sysfs, devices, 32, &count) != 0) {
+    if (io->list_dir(io->ctx, sysfs, devices, PORT_SCAN_DEVICES, &count) != 0) {
         return SIM_ERR;
     }
     for (i = 0; i < count; i++) {
@@ -203,7 +213,7 @@ sim_status ports_scan(const platform *io, const char *sysfs, port_scan *out) {
         char dev_path[SIM_PATH_MAX];
         char vendor[32];
         char product[32];
-        char children[32][64];
+        char children[PORT_SCAN_CHILDREN][64];
         int children_n = 0;
         int c;
         if (strchr(devices[i], ':') != NULL) {
@@ -233,7 +243,10 @@ sim_status ports_scan(const platform *io, const char *sysfs, port_scan *out) {
         sim_copy(out->usb, sizeof out->usb, devices[i]);
         dev_path[0] = '\0';
         join_path(dev_path, sizeof dev_path, sysfs, devices[i], NULL);
-        if (io->list_dir(io->ctx, dev_path, children, 32, &children_n) != 0) {
+        if (io->list_dir(io->ctx, dev_path, children, PORT_SCAN_CHILDREN, &children_n) != 0) {
+            if (listing_truncated(1, children_n, PORT_SCAN_CHILDREN)) {
+                return SIM_ERR;
+            }
             continue;
         }
         for (c = 0; c < children_n; c++) {
@@ -251,7 +264,9 @@ sim_status ports_scan(const platform *io, const char *sysfs, port_scan *out) {
                 read_text(io, iface_file, iface_text, sizeof iface_text) == 0) {
                 iface = parse_iface(iface_text);
             }
-            take_tty_or_net(io, out, iface_path, iface, devices[i]);
+            if (take_tty_or_net(io, out, iface_path, iface, devices[i]) != 0) {
+                return SIM_ERR;
+            }
         }
     }
     log_scan_nodes(out->n);

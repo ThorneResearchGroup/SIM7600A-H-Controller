@@ -49,6 +49,7 @@ int posix_serial_open(void *ctx, const char *path, int baud, int *fd_out) {
     cfsetispeed(&tio, speed);
     cfsetospeed(&tio, speed);
     tio.c_cflag |= (tcflag_t)(CLOCAL | CREAD);
+    tio.c_cflag &= ~(tcflag_t)(CRTSCTS | CSTOPB);
     if (tcsetattr(fd, TCSANOW, &tio) != 0) {
         close(fd);
         return -1;
@@ -109,11 +110,17 @@ int posix_serial_read(void *ctx, int fd, void *data, size_t n, int timeout_ms) {
         }
         return -1;
     }
+    if ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+        return -1;
+    }
     got = read(fd, data, n);
     if (got < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             return 0;
         }
+        return -1;
+    }
+    if (got == 0) {
         return -1;
     }
     return (int)got;
@@ -132,5 +139,11 @@ int posix_wait_fd(void *ctx, int fd, int timeout_ms) {
     do {
         rc = poll(&pfd, 1, timeout_ms);
     } while (rc < 0 && errno == EINTR);
-    return rc < 0 ? -1 : rc;
+    if (rc < 0) {
+        return -1;
+    }
+    if (rc > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+        return -1;
+    }
+    return rc;
 }

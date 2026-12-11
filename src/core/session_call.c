@@ -322,7 +322,9 @@ static void on_voice_line(session *s, int kind) {
         }
         s->usb_arm = 1;
         s->usb_hold = 0;
-        if (s->pcm_reg_ok || s->pcm_running || s->pcm_fd >= 0) {
+        /* An open PCM fd is not registration. usb_hold is cleared above; a
+         * duplicate AT+CPCMREG=1 is dropped only after this command succeeded. */
+        if (s->pcm_reg_ok) {
             return;
         }
         if (s->voice_reg_out && s->voice_reg_on) {
@@ -560,6 +562,10 @@ void sync_pcm_thread(session *s) {
         stop_pcm_thread(s);
         return;
     }
+    /* Settings and audio-route updates must not open PCM before AT+CPCMREG=1. */
+    if (!s->pcm_reg_ok || s->usb_hold) {
+        return;
+    }
     open_pcm(s);
     start_pcm_thread(s);
 }
@@ -572,7 +578,7 @@ void maybe_usb_audio(session *s) {
     if (s->req_count > 0) {
         return;
     }
-    if (s->usb_reg == 1 && (s->usb_hold || s->pcm_reg_ok || s->pcm_fd >= 0)) {
+    if (s->usb_reg == 1 && (s->usb_hold || s->pcm_reg_ok)) {
         s->usb_reg = 0;
         return;
     }

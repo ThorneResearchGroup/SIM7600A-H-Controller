@@ -19,6 +19,151 @@
 
 #include "session_fake.h"
 
+#pragma message "pcm reg gate"
+
+static int count_text(const char *hay, const char *needle) {
+    int n = 0;
+    const char *p = hay;
+    size_t len;
+    if (hay == NULL || needle == NULL || needle[0] == '\0') {
+        return 0;
+    }
+    len = strlen(needle);
+    while ((p = strstr(p, needle)) != NULL) {
+        n++;
+        p += len;
+    }
+    return n;
+}
+
+static void exercise_pcm_reg_gate(void) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    session *modem;
+    sim_request req;
+    session_event ev;
+    session_info info;
+    int i;
+    int saw_reg;
+    const char *frm;
+    const char *reg;
+
+    memset(&fake, 0, sizeof fake);
+    arm_platform(&io, &fake);
+    io.start_pcm = fake_start_pcm;
+    io.stop_pcm = fake_stop_pcm;
+    io.pcm_open = fake_pcm_open;
+    io.pcm_write = fake_pcm_write;
+    io.pcm_read = fake_pcm_read_dev;
+    io.pcm_close = fake_pcm_close;
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    sim_copy(cfg.pcm_port, sizeof cfg.pcm_port, "/dev/ttyUSB4");
+    cfg.audio_pi = 1;
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_ANSWER;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.call_state = 0;
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_state == 2) {
+            break;
+        }
+    }
+    assert_int_equal(info.call_state, 2);
+    assert_int_equal(fake.pcm_starts, 0);
+
+    clear_sent(&fake);
+    session_set_config(modem, &cfg);
+    assert_int_equal(fake.pcm_starts, 0);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_AUDIO;
+    req.n1 = 1;
+    sim_copy(req.text, sizeof req.text, "playback.test");
+    sim_copy(req.extra, sizeof req.extra, "capture.test");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        if (strstr(fake.sent, "AT+CLVL=") != NULL) {
+            break;
+        }
+    }
+    assert_non_null(strstr(fake.sent, "AT+CLVL="));
+    assert_null(strstr(fake.sent, "AT+CPCMREG"));
+    assert_int_equal(fake.pcm_starts, 0);
+    assert_int_equal(fake.pcm_stops, 0);
+
+    clear_sent(&fake);
+    queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_AUDIO;
+    req.n1 = 1;
+    sim_copy(req.text, sizeof req.text, "playback.late");
+    sim_copy(req.extra, sizeof req.extra, "capture.late");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    saw_reg = 0;
+    for (i = 0; i < 80; i++) {
+        session_poll(modem, &ev);
+        if (!saw_reg) {
+            assert_int_equal(fake.pcm_starts, 0);
+            if (strstr(fake.sent, "AT+CPCMREG=1\n") != NULL) {
+                session_set_config(modem, &cfg);
+                assert_int_equal(fake.pcm_starts, 0);
+                saw_reg = 1;
+            }
+        } else if (fake.pcm_starts == 1) {
+            break;
+        }
+    }
+    assert_int_equal(saw_reg, 1);
+    assert_int_equal(fake.pcm_starts, 1);
+    frm = strstr(fake.sent, "AT+CPCMFRM=0\n");
+    reg = strstr(fake.sent, "AT+CPCMREG=1\n");
+    assert_non_null(frm);
+    assert_non_null(reg);
+    assert_true(frm < reg);
+    assert_int_equal(count_text(fake.sent, "AT+CPCMREG=1\n"), 1);
+    assert_int_equal(fake.pcm_stops, 0);
+
+    clear_sent(&fake);
+    session_set_config(modem, &cfg);
+    assert_int_equal(fake.pcm_starts, 1);
+    assert_int_equal(fake.pcm_stops, 0);
+    assert_null(strstr(fake.sent, "AT+CPCMREG"));
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_AUDIO;
+    req.n1 = 1;
+    sim_copy(req.text, sizeof req.text, "playback.after");
+    sim_copy(req.extra, sizeof req.extra, "capture.after");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        if (strstr(fake.sent, "AT+CLVL=") != NULL) {
+            break;
+        }
+    }
+    assert_non_null(strstr(fake.sent, "AT+CLVL="));
+    assert_null(strstr(fake.sent, "AT+CPCMREG"));
+    assert_int_equal(fake.pcm_starts, 1);
+    assert_int_equal(fake.pcm_stops, 0);
+
+    clear_sent(&fake);
+    queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
+    for (i = 0; i < 20; i++) {
+        session_poll(modem, &ev);
+    }
+    assert_null(strstr(fake.sent, "AT+CPCMREG"));
+    assert_int_equal(fake.pcm_starts, 1);
+    assert_int_equal(fake.pcm_stops, 0);
+    printf("pcm reg gate\n");
+    session_free(modem);
+}
+
 static void exercise_call_control(int computer) {
     fake_io fake;
     platform io;
@@ -575,6 +720,7 @@ void session_radio(void **state) {
 void session_call_control(void **state) {
     (void)state;
     sim_alloc_reset();
+    exercise_pcm_reg_gate();
     exercise_call_control(1);
     exercise_call_control(0);
 }

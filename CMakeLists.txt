@@ -36,7 +36,25 @@ set(SIM_CORE_SOURCES
     src/core/ports.c
     src/core/mm.c
     src/core/cli.c
-    src/core/modem.c
+    src/core/modem_field.c
+    src/core/modem_caps.c
+    src/core/modem_pin.c
+    src/core/modem_call.c
+    src/core/modem_phonebook.c
+    src/core/modem_notify.c
+    src/core/modem_pcm.c
+    src/core/modem_audio.c
+    src/core/modem_data.c
+    src/core/modem_gps.c
+    src/core/modem_ussd.c
+    src/core/modem_http.c
+    src/core/modem_cmgs.c
+    src/core/modem_ftp.c
+    src/core/modem_mail.c
+    src/core/modem_socket.c
+    src/core/modem_status.c
+    src/core/modem_radio.c
+    src/core/modem_carrier.c
     src/core/session_script.c
     src/core/session_drive.c
     src/core/session_http.c

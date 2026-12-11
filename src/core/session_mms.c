@@ -14,6 +14,7 @@
 #include "sim7600/text.h"
 #include "sim7600/wav.h"
 
+#include <gio/gio.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -435,23 +436,69 @@ static int image_kind_file(const uint8_t *b, size_t n, const char *path) {
     return MMS_IMG_NONE;
 }
 
-static int begin_mms_up(session *s) {
-    cmd_list list;
-    int rc;
-    if (data_up_plan(&s->cfg, s->mms_kind, &list) != SIM_OK) {
-        mms_mark_failed(s, "Could not build the data commands");
-        return -1;
+static const char *image_mime(const char *path) {
+    const char *dot = NULL;
+    if (path != NULL) {
+        dot = strrchr(path, '.');
     }
-    commands_reset(s);
-    s->mms_body_at = -1;
-    s->mms_step = 1;
-    s->mms_fetch = 0;
-    adopt_list(s, &list, 60000);
-    rc = begin_filled(s, ACT_MMS);
-    if (rc != 0 && s->mms_post) {
-        mms_mark_failed(s, "Could not build the data commands");
+    if (dot == NULL) {
+        return "application/octet-stream";
     }
-    return rc == 0 ? 0 : -1;
+    if (sim_eq(dot, ".gif") || sim_eq(dot, ".GIF")) {
+        return "image/gif";
+    }
+    if (sim_eq(dot, ".jpg") || sim_eq(dot, ".jpeg") || sim_eq(dot, ".JPG") || sim_eq(dot, ".JPEG")) {
+        return "image/jpeg";
+    }
+    if (sim_eq(dot, ".png") || sim_eq(dot, ".PNG")) {
+        return "image/png";
+    }
+    return "application/octet-stream";
+}
+
+/* SendMessage fails closed when org.ofono.mms is not on the session bus. */
+static sim_status mms_dbus_send(const char *to, const char *text, const char *image_path) {
+    char service[64];
+    char iface[64];
+    char method[32];
+    GDBusConnection *bus;
+    GError *gerr = NULL;
+    GVariant *reply;
+    GVariantBuilder recipients;
+    GVariantBuilder options;
+    GVariantBuilder attachments;
+    const char *use_text = text != NULL ? text : "";
+    const char *use_path = image_path != NULL ? image_path : "";
+    if (mms_send_request(to, use_text, use_path, service, sizeof service, iface, sizeof iface, method, sizeof method) !=
+        SIM_OK) {
+        return SIM_ERR;
+    }
+    bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &gerr);
+    if (bus == NULL) {
+        g_clear_error(&gerr);
+        return SIM_ERR;
+    }
+    g_variant_builder_init(&recipients, G_VARIANT_TYPE("as"));
+    g_variant_builder_add(&recipients, "s", to);
+    g_variant_builder_init(&options, G_VARIANT_TYPE("a{sv}"));
+    if (use_text[0] != '\0') {
+        g_variant_builder_add(&options, "{sv}", "Subject", g_variant_new_string(use_text));
+    }
+    g_variant_builder_init(&attachments, G_VARIANT_TYPE("a(sss)"));
+    if (use_path[0] != '\0') {
+        g_variant_builder_add(&attachments, "(sss)", "1", image_mime(use_path), use_path);
+    }
+    reply = g_dbus_connection_call_sync(bus, service, "/org/ofono/mms", iface, method,
+                                        g_variant_new("(asva(sss))", &recipients, g_variant_builder_end(&options),
+                                                      &attachments),
+                                        G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 1500, NULL, &gerr);
+    g_object_unref(bus);
+    if (reply == NULL) {
+        g_clear_error(&gerr);
+        return SIM_ERR;
+    }
+    g_variant_unref(reply);
+    return SIM_OK;
 }
 
 void send_outgoing_mms(session *s, const sim_request *req) {
@@ -460,11 +507,8 @@ void send_outgoing_mms(session *s, const sim_request *req) {
     char path[SIM_PATH_MAX];
     uint8_t *img = NULL;
     size_t img_n = 0;
-    uint8_t *pdu = NULL;
-    size_t pdu_n = 0;
     int kind;
     int loaded;
-    sim_status built;
     if (norm_or_error(s, req->extra, number, sizeof number) != 0) {
         return;
     }
@@ -502,23 +546,11 @@ void send_outgoing_mms(session *s, const sim_request *req) {
     sim_copy(s->mms_peer, sizeof s->mms_peer, number);
     s->mms_stored = 1;
     emit(s, EV_REFRESH, NULL, NULL, 0, 0, s->mms_id);
+    sim_free(img);
     if (s->cfg.mmsc[0] == '\0') {
-        sim_free(img);
         mms_mark_failed(s, "Set the MMSC address in Settings");
         return;
     }
-    pdu = sim_alloc(MMS_POST_MAX);
-    built = pdu == NULL ? SIM_ERR : mms_build_send(number, req->text, img, img_n, kind, pdu, MMS_POST_MAX, &pdu_n);
-    sim_free(img);
-    if (built != SIM_OK || pdu_n == 0 || pdu_n > MMS_POST_MAX) {
-        sim_free(pdu);
-        mms_mark_failed(s, "The picture is too large");
-        return;
-    }
-    free_mms_body(s);
-    s->mms_body = pdu;
-    s->mms_body_len = pdu_n;
-    s->mms_body_at = -1;
     if (s->info.data_up && !s->info.data_internal) {
         mms_mark_failed(s, "Start the modem data stack first");
         return;
@@ -527,18 +559,12 @@ void send_outgoing_mms(session *s, const sim_request *req) {
         mms_mark_failed(s, "This modem does not support that tool");
         return;
     }
-    s->mms_on = 1;
-    s->mms_post = 1;
-    s->mms_fetch = 0;
-    s->mms_bring = s->info.data_internal ? 0 : 1;
-    s->mms_kind = s->internal_kind;
-    if (s->mms_bring) {
-        if (begin_mms_up(s) != 0) {
-            s->mms_on = 0;
-        }
+    if (mms_dbus_send(number, req->text, path) != SIM_OK) {
+        mms_mark_failed(s, "MMS service is not available");
         return;
     }
-    if (start_mms_post(s) != 0) {
-        s->mms_on = 0;
+    if (s->db != NULL && s->mms_id > 0) {
+        store_update_message(s->db, s->mms_id, "sent", "");
     }
+    emit(s, EV_REFRESH, NULL, NULL, 0, 0, s->mms_id);
 }

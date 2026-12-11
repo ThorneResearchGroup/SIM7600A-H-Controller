@@ -26,6 +26,7 @@ Packages:
 - `libgtk-4-dev`, `libsqlite3-dev`, `libasound2-dev`, `libpulse-dev`, `libcmocka-dev`, `libosmocore-dev`, `libgps-dev`, `gpsd`, `libcurl4-openssl-dev`
 - `libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev`, `gstreamer1.0-plugins-base`, `gstreamer1.0-plugins-good`
 - `network-manager` (used when a data session should become the Pi's default route)
+- `mmsd-tng` (session-bus service for sending a picture message)
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -68,7 +69,7 @@ Pi internet and the modem's own IP stack are mutually exclusive. Switching asks 
 
 A TCP listener and active FTP use the modem's address. Carrier NAT often blocks inbound connections. Transparent socket mode seizes the AT port until you send `+++`.
 
-HTTP, FTP, and mail use libcurl on this computer. MMS retrieval still uses the modem AT HTTP commands. HTTP responses larger than 1 MiB are not shown in the window. Mail attachments are capped at 5 MiB.
+HTTP, FTP, and mail use libcurl on this computer. MMS retrieval still uses the modem AT HTTP commands. A picture message is sent with mmsd-tng (`org.ofono.mms`) on the session bus. HTTP responses larger than 1 MiB are not shown in the window. Mail attachments are capped at 5 MiB.
 
 ## Tests
 

@@ -386,7 +386,6 @@ void test_session_mms_send(void **state) {
     char err[160];
     int n;
     int i;
-    int saw_sending = 0;
     (void)state;
     sim_alloc_reset();
     assert_non_null(mkdtemp(dir));
@@ -407,32 +406,24 @@ void test_session_mms_send(void **state) {
     sim_copy(req.path, sizeof req.path, gif);
     sim_copy(req.text, sizeof req.text, "hello");
     assert_int_equal(session_request(modem, &req), SIM_OK);
-    session_poll(modem, &ev);
-    n = session_messages(modem, "+15551212", messages, 8);
-    assert_true(n >= 1);
-    assert_string_equal(messages[n - 1].direction, "out");
-    assert_string_equal(messages[n - 1].body, "hello");
-    assert_string_equal(messages[n - 1].status, "sending");
-    assert_true(messages[n - 1].image[0] != '\0');
-    saw_sending = 1;
     err[0] = '\0';
-    for (i = 0; i < 80; i++) {
+    for (i = 0; i < 40; i++) {
         if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR) {
             sim_copy(err, sizeof err, ev.text);
         }
         n = session_messages(modem, "+15551212", messages, 8);
-        if (n >= 1 && strcmp(messages[n - 1].status, "sent") == 0) {
+        if (n >= 1 && strcmp(messages[n - 1].status, "failed") == 0 && err[0] != '\0') {
             break;
         }
     }
-    assert_string_equal(err, "");
-    assert_int_equal(saw_sending, 1);
-    assert_string_equal(messages[n - 1].status, "sent");
+    assert_true(n >= 1);
+    assert_string_equal(messages[n - 1].status, "failed");
     assert_string_equal(messages[n - 1].body, "hello");
     assert_string_equal(messages[n - 1].direction, "out");
     assert_gif(messages[n - 1].image);
-    assert_non_null(strstr(fake.sent, "AT+HTTPINIT\n"));
-    assert_non_null(strstr(fake.sent, "http://mmsc.example"));
+    assert_string_equal(err, "MMS service is not available");
+    assert_null(strstr(fake.sent, "AT+HTTPINIT\n"));
+    assert_null(strstr(fake.sent, "http://mmsc.example"));
     assert_null(strstr(fake.sent, "AT+NETCLOSE\n"));
     session_info_copy(modem, &info);
     assert_int_equal(info.connected, 1);
@@ -502,12 +493,13 @@ void test_session_mms_send(void **state) {
             sim_copy(err, sizeof err, ev.text);
         }
         n = session_messages(modem, "+15551212", messages, 8);
-        if (n >= 1 && strcmp(messages[n - 1].status, "failed") == 0 && strcmp(err, "ERROR") == 0) {
+        if (n >= 1 && strcmp(messages[n - 1].status, "failed") == 0 && err[0] != '\0') {
             break;
         }
     }
     assert_string_equal(messages[n - 1].status, "failed");
-    assert_string_equal(err, "ERROR");
+    assert_string_equal(err, "MMS service is not available");
+    assert_null(strstr(fake.sent, "AT+HTTPINIT\n"));
     assert_null(strstr(fake.sent, "AT+NETCLOSE\n"));
     session_info_copy(modem, &info);
     assert_int_equal(info.connected, 1);

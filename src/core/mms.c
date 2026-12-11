@@ -637,6 +637,41 @@ sim_status mms_build_send(const char *to, const char *text, const uint8_t *image
     return SIM_OK;
 }
 
+static sim_status put_name(char *dst, size_t n, const char *src) {
+    size_t len;
+    if (dst == NULL || src == NULL) {
+        return SIM_ERR;
+    }
+    len = strlen(src);
+    if (n <= len) {
+        return SIM_ERR;
+    }
+    memcpy(dst, src, len + 1);
+    return SIM_OK;
+}
+
+sim_status mms_send_request(const char *to, const char *text, const char *image_path, char *service, size_t service_n,
+                            char *interface, size_t interface_n, char *method, size_t method_n) {
+    if (to == NULL || to[0] == '\0') {
+        return SIM_ERR;
+    }
+    if (text == NULL) {
+        text = "";
+    }
+    if (image_path == NULL) {
+        image_path = "";
+    }
+    (void)text;
+    (void)image_path;
+    if (put_name(service, service_n, "org.ofono.mms") != SIM_OK) {
+        return SIM_ERR;
+    }
+    if (put_name(interface, interface_n, "org.ofono.mms.Service") != SIM_OK) {
+        return SIM_ERR;
+    }
+    return put_name(method, method_n, "SendMessage");
+}
+
 sim_status mms_send_status(const uint8_t *bytes, size_t n) {
     size_t pos = 0;
     int saw_type = 0;

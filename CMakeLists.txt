@@ -19,6 +19,7 @@ pkg_check_modules(CMOCKA REQUIRED IMPORTED_TARGET cmocka)
 pkg_check_modules(OSMOGSM REQUIRED IMPORTED_TARGET libosmogsm)
 pkg_check_modules(LIBGPS REQUIRED IMPORTED_TARGET libgps)
 pkg_check_modules(LIBCURL REQUIRED IMPORTED_TARGET libcurl)
+pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
 
 add_library(sim7600_warnings INTERFACE)
 target_compile_options(sim7600_warnings INTERFACE
@@ -83,7 +84,7 @@ endfunction()
 
 add_library(sim7600_core STATIC ${SIM_CORE_SOURCES})
 target_include_directories(sim7600_core PUBLIC include)
-target_link_libraries(sim7600_core PUBLIC sim7600_warnings PkgConfig::SQLITE3 PkgConfig::OSMOGSM PkgConfig::LIBGPS PkgConfig::LIBCURL m)
+target_link_libraries(sim7600_core PUBLIC sim7600_warnings PkgConfig::SQLITE3 PkgConfig::OSMOGSM PkgConfig::LIBGPS PkgConfig::LIBCURL PkgConfig::GIO m)
 sim7600_instrument(sim7600_core)
 
 add_library(sim7600_platform STATIC

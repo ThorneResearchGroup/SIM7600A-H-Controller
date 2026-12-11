@@ -53,13 +53,13 @@ sim_status carrier_lookup(const char *name, const char *imsi, char *apn, size_t 
         use_apn = "LTEMOBILE.APN";
         use_mmsc = "http://mms.gprs.rogers.com";
         use_proxy = "mmsproxy.rogers.com:80";
-    } else if (name_is(name, "telus") || imsi_has(imsi, "302220")) {
-        use_apn = "sp.telus.com";
-        use_mmsc = "http://aliasredirect.net/proxy/mmsc";
-        use_proxy = "mmscproxy.mobility.ca:8799";
     } else if (name_is(name, "koodo")) {
         use_apn = "sp.koodo.com";
         use_mmsc = "http://aliasredirect.net/proxy/koodo/mmsc";
+        use_proxy = "mmscproxy.mobility.ca:8799";
+    } else if (name_is(name, "telus") || imsi_has(imsi, "302220")) {
+        use_apn = "sp.telus.com";
+        use_mmsc = "http://aliasredirect.net/proxy/mmsc";
         use_proxy = "mmscproxy.mobility.ca:8799";
     } else if (name_is(name, "bell") || name_is(name, "bell mobility") || imsi_has(imsi, "302610") ||
                imsi_has(imsi, "302630") || imsi_has(imsi, "302640")) {

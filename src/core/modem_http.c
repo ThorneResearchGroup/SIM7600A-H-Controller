@@ -2,6 +2,7 @@
 
 #include "modem_field.h"
 #include "sim7600/str.h"
+#include "sim7600/text.h"
 
 #include <string.h>
 
@@ -17,7 +18,7 @@ int http_allowed(const char *command) {
     if (command == NULL) {
         return 0;
     }
-    if (strchr(command, '\r') != NULL || strchr(command, '\n') != NULL) {
+    if (strchr(command, '\r') != NULL || strchr(command, '\n') != NULL || strchr(command, ';') != NULL) {
         return 0;
     }
     p = command;
@@ -45,6 +46,30 @@ int http_allowed(const char *command) {
     return 0;
 }
 
+static sim_status http_add_url(cmd_list *out, const char *url) {
+    char quoted[SIM_CMD_LEN];
+    char line[SIM_CMD_LEN];
+    const char *prefix = "AT+HTTPPARA=\"URL\",";
+    sim_status st;
+    size_t need;
+    st = at_quote(url, quoted, sizeof quoted);
+    if (st == SIM_TRUNCATED) {
+        return SIM_TRUNCATED;
+    }
+    if (st != SIM_OK) {
+        return st == SIM_DENIED ? SIM_DENIED : SIM_ERR;
+    }
+    need = strlen(prefix) + strlen(quoted);
+    if (need >= SIM_CMD_LEN || quoted[strlen(quoted) - 1] != '"') {
+        return SIM_TRUNCATED;
+    }
+    sim_fmt(line, sizeof line, "%s%s", prefix, quoted);
+    if (strlen(line) != need || line[need - 1] != '"') {
+        return SIM_TRUNCATED;
+    }
+    return cmd_add(out, line);
+}
+
 sim_status http_form(const char *method, const char *url, const char *headers, const char *body, cmd_list *out) {
     char q[SIM_CMD_LEN];
     char line[SIM_CMD_LEN];
@@ -65,12 +90,11 @@ sim_status http_form(const char *method, const char *url, const char *headers, c
     if (cmd_add(out, "AT+HTTPINIT") != SIM_OK) {
         return SIM_ERR;
     }
-    if (quoted_copy(url, q, sizeof q) != 0) {
-        return SIM_DENIED;
-    }
-    sim_fmt(line, sizeof line, "AT+HTTPPARA=\"URL\",%s", q);
-    if (cmd_add(out, line) != SIM_OK) {
-        return SIM_ERR;
+    {
+        sim_status st = http_add_url(out, url);
+        if (st != SIM_OK) {
+            return st;
+        }
     }
     if (headers != NULL && headers[0] != '\0') {
         if (quoted_copy(headers, q, sizeof q) != 0) {
@@ -174,12 +198,11 @@ sim_status http_form_body(const char *method, const char *url, const char *conte
     if (cmd_add(out, "AT+HTTPINIT") != SIM_OK) {
         return SIM_ERR;
     }
-    if (quoted_copy(url, q, sizeof q) != 0) {
-        return SIM_DENIED;
-    }
-    sim_fmt(line, sizeof line, "AT+HTTPPARA=\"URL\",%s", q);
-    if (cmd_add(out, line) != SIM_OK) {
-        return SIM_ERR;
+    {
+        sim_status st = http_add_url(out, url);
+        if (st != SIM_OK) {
+            return st;
+        }
     }
     prox = split_proxy(proxy, host, sizeof host, port, sizeof port);
     if (prox < 0) {

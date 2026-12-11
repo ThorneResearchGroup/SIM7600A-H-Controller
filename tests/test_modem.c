@@ -5,6 +5,8 @@
 #include "sim7600/modem.h"
 #include "sim7600/str.h"
 
+int field_int(const char *text, int *out);
+
 static void finish_nmea(char *sentence) {
     unsigned checksum = 0;
     char *cursor;
@@ -224,6 +226,7 @@ static void test_modem_commands(void **state) {
     assert_int_equal(http_allowed("AT+CFUN=1"), 0);
     assert_int_equal(http_allowed("at+HTTPINIT"), 0);
     assert_int_equal(http_allowed("AT+HTTPINIT\r"), 0);
+    assert_int_equal(http_allowed("AT+HTTPPARA=\"URL\",\"http://example.com\";+CFUN=4"), 0);
     assert_int_equal(http_form("GET", "https://example.com", NULL, NULL, &list), SIM_OK);
     assert_string_equal(list.cmd[0], "AT+HTTPINIT");
     assert_int_equal(http_form("POST", "https://example.com", "X-Test: 1", "hi", &list), SIM_OK);
@@ -260,6 +263,23 @@ static void test_modem_commands(void **state) {
     assert_int_equal(list.payload_len, 2);
     assert_true(list.prompt >= 0);
     assert_int_equal(http_form("PUT", "https://example.com", NULL, NULL, &list), SIM_DENIED);
+    {
+        char url[366];
+        int i;
+        int parsed = 42;
+        memset(url, 'a', 365);
+        url[365] = '\0';
+        assert_int_equal(http_form("GET", url, NULL, NULL, &list), SIM_TRUNCATED);
+        for (i = 0; i < list.n; i++) {
+            assert_true(strstr(list.cmd[i], "AT+HTTPPARA=\"URL\"") == NULL);
+        }
+        assert_int_equal(http_form_body("POST", url, "text/plain", "abc", 3, NULL, &list), SIM_TRUNCATED);
+        for (i = 0; i < list.n; i++) {
+            assert_true(strstr(list.cmd[i], "AT+HTTPPARA=\"URL\"") == NULL);
+        }
+        assert_int_equal(field_int("2147483648", &parsed), 0);
+        assert_int_equal(parsed, 42);
+    }
     assert_int_equal(cmgs_tpdu_len("001122"), 2);
     assert_int_equal(cmgs_tpdu_len("00"), -1);
 
@@ -270,6 +290,17 @@ static void test_modem_commands(void **state) {
     cfg.ftp_port = 21;
     assert_int_equal(ftp_plan(&cfg, FTP_LIST, 1, 0, NULL, &list), SIM_OK);
     assert_string_equal(list.cmd[0], "AT+CFTPSSTART");
+    assert_string_equal(list.cmd[1], "AT+CFTPSLOGIN=\"ftp.example.com\",21,\"\",\"\",0");
+    assert_int_equal(ftp_plan(&cfg, FTP_GET, 1, 0, "note.txt", &list), SIM_OK);
+    assert_string_equal(list.cmd[2], "AT+CFTPSGETFILE=\"note.txt\",1");
+    assert_int_equal(ftp_plan(&cfg, FTP_GET, 1, 1, "note.txt", &list), SIM_OK);
+    assert_string_equal(list.cmd[1], "AT+CFTPSLOGIN=\"ftp.example.com\",21,\"\",\"\",0");
+    assert_string_equal(list.cmd[2], "AT+CFTPSGETFILE=\"note.txt\",1");
+    assert_int_equal(ftp_plan(&cfg, FTP_PUT, 0, 0, "note.txt", &list), SIM_OK);
+    assert_string_equal(list.cmd[2], "AT+CFTPSPUTFILE=\"note.txt\",1");
+    assert_int_equal(ftp_plan(&cfg, FTP_PUT, 1, 1, "note.txt", &list), SIM_OK);
+    assert_string_equal(list.cmd[1], "AT+CFTPSLOGIN=\"ftp.example.com\",21,\"\",\"\",0");
+    assert_string_equal(list.cmd[2], "AT+CFTPSPUTFILE=\"note.txt\",1");
 
     assert_int_equal(mail_send_plan(&cfg, "a@b.c", "Hi", "body", NULL, &list), SIM_ERR);
     sim_copy(cfg.mail_smtp, sizeof cfg.mail_smtp, "smtp.example.com");
@@ -294,6 +325,16 @@ static void test_modem_commands(void **state) {
     sock.listen = 1;
     assert_int_equal(sock_open_plan(&sock, &list), SIM_OK);
     assert_non_null(strstr(list.cmd[list.n - 1], "CIPSERVER"));
+    sock.port = 0;
+    assert_int_equal(sock_open_plan(&sock, &list), SIM_DENIED);
+    sock.port = 70000;
+    assert_int_equal(sock_open_plan(&sock, &list), SIM_DENIED);
+    sock.port = 80;
+    sock.tls = 1;
+    assert_int_equal(sock_open_plan(&sock, &list), SIM_DENIED);
+    sock.tls = 0;
+    assert_int_equal(sock_open_plan(&sock, &list), SIM_OK);
+    assert_non_null(strstr(list.cmd[list.n - 1], "AT+CIPSERVER"));
     assert_string_equal(sock_cgnat_note(),
                         "This listens on the modem address. Carrier NAT often blocks inbound connections.");
     assert_int_equal(sock_send_plan(1, 4, &list), SIM_OK);
@@ -345,6 +386,11 @@ static void test_modem_commands(void **state) {
     assert_int_equal(call_list_line("+CLCC: 1,0,1,0,0,\"+15550099\",145", &stat, number, sizeof number), SIM_OK);
     assert_int_equal(stat, 1);
     assert_string_equal(number, "+15550099");
+    stat = -1;
+    sim_copy(number, sizeof number, "x");
+    assert_int_equal(call_list_line("+CLCC: 1,0,0,0,0,\"\",129", &stat, number, sizeof number), SIM_OK);
+    assert_int_equal(stat, 0);
+    assert_string_equal(number, "");
     assert_int_equal(call_error_line("+CEER: \"Normal call clearing\"", name, sizeof name), SIM_OK);
     assert_non_null(strstr(name, "Normal"));
     assert_string_equal(name, "Normal call clearing");
@@ -473,6 +519,12 @@ static void test_modem_commands(void **state) {
         assert_string_equal(apn, "mobile.bm");
         assert_string_equal(mmsc, "http://mms.mobile.bm");
         assert_string_equal(proxy, "mmsproxy.mobile.bm:80");
+        assert_int_equal(carrier_lookup("Koodo", "302220123456789", apn, sizeof apn, mmsc, sizeof mmsc, proxy, sizeof proxy),
+                         SIM_OK);
+        assert_string_equal(apn, "sp.koodo.com");
+        assert_int_equal(carrier_lookup("", "302220123456789", apn, sizeof apn, mmsc, sizeof mmsc, proxy, sizeof proxy),
+                         SIM_OK);
+        assert_string_equal(apn, "sp.telus.com");
         assert_int_equal(carrier_lookup("videotron", "302720123456789", apn, sizeof apn, mmsc, sizeof mmsc, proxy, sizeof proxy),
                          SIM_OK);
         assert_string_equal(apn, "media.ng");

@@ -4,6 +4,8 @@
 #include "sim7600/str.h"
 #include "sim7600/text.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -104,8 +106,12 @@ int field_int(const char *text, int *out) {
     if (text == NULL || text[0] == '\0' || out == NULL) {
         return 0;
     }
+    errno = 0;
     value = strtol(text, &end, 10);
-    if (end == text || *end != '\0') {
+    if (end == text || *end != '\0' || errno == ERANGE) {
+        return 0;
+    }
+    if (value > (long)INT_MAX || value < (long)INT_MIN) {
         return 0;
     }
     *out = (int)value;

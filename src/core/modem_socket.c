@@ -18,6 +18,9 @@ sim_status sock_open_plan(const sock_request *req, cmd_list *out) {
         return SIM_DENIED;
     }
     cmd_list_init(out);
+    if (req->listen && (req->tls || req->port < 1 || req->port > 65535)) {
+        return SIM_DENIED;
+    }
     if (req->tls) {
         sim_fmt(line, sizeof line, "AT+CSSLCFG=\"authmode\",%d,%d", req->link, req->verify ? 2 : 0);
         if (cmd_add(out, line) != SIM_OK) {

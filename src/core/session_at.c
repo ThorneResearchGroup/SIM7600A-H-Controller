@@ -322,6 +322,10 @@ static int take_call_final(session *s, const char *line) {
     if (!call_result(line, result, sizeof result)) {
         return 0;
     }
+    /* No call yet: ignore the line. A final result still ends the command in on_error. */
+    if (s->info.call_state == 0 && s->info.call_id == 0) {
+        return 0;
+    }
     if (!call_final_applies(s)) {
         return 0;
     }

@@ -163,6 +163,9 @@ void session_nmea_ingest(void **state) {
     assert_int_equal(fake.pcm_last[160], 0x11);
     assert_int_equal(fake.pcm_last[319], 0x11);
     fake.pcm_short = 0;
+    fake.pcm_zero_left = 3;
+    assert_int_equal(session_pcm_uplink(modem, NULL), 0);
+    assert_true(fake.pcm_zero_left >= 1);
     fake.pcm_zero_left = 0;
     {
         uint8_t rest[640];
@@ -365,24 +368,48 @@ void session_nmea_ingest(void **state) {
     sim_copy(req.text, sizeof req.text, "+15551212");
     assert_int_equal(session_request(modem, &req), SIM_OK);
     info.call_state = 0;
+    info.call_answered = 1;
     for (i = 0; i < 40; i++) {
         session_poll(modem, &ev);
         session_info_copy(modem, &info);
-        if (info.call_state == 2) {
+        if (strstr(fake.sent, "ATD+15551212;\n") != NULL && info.call_state == 3) {
+            break;
+        }
+    }
+    assert_int_equal(info.call_state, 3);
+    assert_int_equal(info.call_answered, 0);
+    assert_non_null(strstr(fake.sent, "ATD+15551212;\n"));
+    assert_null(strstr(fake.sent, "AT+CPCMREG"));
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DIAL;
+    sim_copy(req.text, sizeof req.text, "+15559999");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    {
+        int saw = 0;
+        for (i = 0; i < 20; i++) {
+            if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR &&
+                strcmp(ev.text, "A call is already in progress") == 0) {
+                saw = 1;
+            }
+        }
+        assert_int_equal(saw, 1);
+    }
+    assert_null(strstr(fake.sent, "ATD+15559999;"));
+    session_info_copy(modem, &info);
+    assert_int_equal(info.call_state, 3);
+    assert_int_equal(info.call_answered, 0);
+    queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_state == 2 && strstr(fake.sent, "AT+CPCMREG=1\n") != NULL) {
             break;
         }
     }
     assert_int_equal(info.call_state, 2);
-    assert_non_null(strstr(fake.sent, "ATD+15551212;\n"));
-    assert_null(strstr(fake.sent, "AT+CPCMREG"));
-    queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
-    for (i = 0; i < 40; i++) {
-        session_poll(modem, &ev);
-        if (strstr(fake.sent, "AT+CPCMREG=1\n") != NULL) {
-            break;
-        }
-    }
+    assert_int_equal(info.call_answered, 1);
     assert_non_null(strstr(fake.sent, "AT+CPCMREG=1\n"));
+    printf("call stays dialing\n");
     memset(&req, 0, sizeof req);
     req.kind = REQ_HANGUP;
     assert_int_equal(session_request(modem, &req), SIM_OK);

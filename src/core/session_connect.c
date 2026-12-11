@@ -597,6 +597,10 @@ void start_one(session *s, const sim_request *req) {
     if (req->kind == REQ_DIAL) {
         char when[40];
         int64_t id = 0;
+        if (s->info.call_state != 0) {
+            emit(s, EV_ERROR, "A call is already in progress", NULL, 0, 0, 0);
+            return;
+        }
         if (norm_or_error(s, req->text, number, sizeof number) != 0) {
             return;
         }
@@ -611,7 +615,8 @@ void start_one(session *s, const sim_request *req) {
         if (s->db != NULL && store_add_call(s->db, number, "out", "dialing", when, &id) == SIM_OK) {
             s->info.call_id = id;
         }
-        s->call_ok_active = 1;
+        /* ATD OK only means the modem accepted the dial. BEGIN marks it answered. */
+        s->call_ok_active = 0;
         s->call_result_pending[0] = '\0';
         commands_reset(s);
         script_add(s, cmd, TAG_NONE, 120000);

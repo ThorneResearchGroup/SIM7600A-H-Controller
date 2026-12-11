@@ -175,6 +175,14 @@ void reply_for(fake_io *fake, const char *cmd) {
         queue_text(fake, "\r\nERROR\r\n");
         return;
     }
+    if (strcmp(cmd, "AT+CNMI=2,2,0,1,0") == 0 && fake->cnmi_fail != 0) {
+        queue_text(fake, "\r\n+CMS ERROR: Operation not supported\r\n");
+        return;
+    }
+    if (strcmp(cmd, "AT+CNMI=2,2,0,2,0") == 0 && fake->cnmi_fail == 2) {
+        queue_text(fake, "\r\n+CMS ERROR: Operation not supported\r\n");
+        return;
+    }
     if (fake->next_no_carrier) {
         fake->next_no_carrier = 0;
         queue_text(fake, "\r\nNO CARRIER\r\n");

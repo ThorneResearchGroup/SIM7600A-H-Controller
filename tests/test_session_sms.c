@@ -19,6 +19,68 @@
 #include "session_fake.h"
 #include "../src/core/session_internal.h"
 
+#pragma message "cnmi fallback"
+
+static void assert_cnmi_boot(int mode, int want_fallback) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    session *modem;
+    store *db;
+    sim_request req;
+    session_event ev;
+    session_info info;
+    char dir[] = "/tmp/sim7600-cnmi-XXXXXX";
+    char db_path[256];
+    int ready = 0;
+    int spins;
+    const char *pref;
+    const char *fall;
+    sim_alloc_reset();
+    memset(&fake, 0, sizeof fake);
+    fake.cnmi_fail = mode;
+    arm_platform(&io, &fake);
+    assert_non_null(mkdtemp(dir));
+    snprintf(db_path, sizeof db_path, "%s/messenger.sqlite3", dir);
+    db = store_open(db_path);
+    assert_non_null(db);
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    modem = session_new(&io, &cfg, db);
+    assert_non_null(modem);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_START;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (spins = 0; spins < 400 && !ready; spins++) {
+        int rc = session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        assert_null(strstr(info.error, "CMS"));
+        assert_null(strstr(info.error, "Operation not supported"));
+        if (rc == 1 && ev.kind == EV_DISCONNECTED) {
+            fail_msg("cnmi disconnected: %s", ev.text);
+        }
+        if (rc == 1 && ev.kind == EV_READY) {
+            ready = 1;
+        }
+    }
+    assert_int_equal(ready, 1);
+    session_info_copy(modem, &info);
+    assert_int_equal(info.connected, 1);
+    assert_string_equal(info.error, "");
+    pref = strstr(fake.sent, "AT+CNMI=2,2,0,1,0\n");
+    fall = strstr(fake.sent, "AT+CNMI=2,2,0,2,0\n");
+    assert_non_null(pref);
+    if (want_fallback) {
+        assert_non_null(fall);
+        assert_true(fall > pref);
+        assert_non_null(strstr(fall, "AT+CLIP=1\n"));
+    } else {
+        assert_null(fall);
+    }
+    session_free(modem);
+    store_close(db);
+}
+
 void test_session_sms(void **state) {
     fake_io fake;
     platform io;
@@ -71,6 +133,8 @@ void test_session_sms(void **state) {
     }
     assert_string_equal(last, "");
     assert_int_equal(ready, 1);
+    assert_non_null(strstr(fake.sent, "AT+CNMI=2,2,0,1,0\n"));
+    assert_null(strstr(fake.sent, "AT+CNMI=2,2,0,2,0\n"));
     memset(&req, 0, sizeof req);
     req.kind = REQ_SEND_SMS;
     sim_copy(req.text, sizeof req.text, "hello");
@@ -208,4 +272,6 @@ void test_session_sms(void **state) {
     assert_int_equal(ev.kind, EV_QUIT);
     session_free(modem);
     store_close(db);
+    assert_cnmi_boot(1, 1);
+    assert_cnmi_boot(2, 1);
 }

@@ -1,0 +1,565 @@
+#define _XOPEN_SOURCE 700
+
+#include <cmocka.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "sim7600/alloc.h"
+#include "sim7600/pdu.h"
+#include "sim7600/session.h"
+#include "sim7600/str.h"
+#include "sim7600/text.h"
+
+#include "session_fake.h"
+
+static void exercise_call_control(int computer) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    session *modem;
+    sim_request req;
+    session_event ev;
+    session_info info;
+    uint8_t frame[320];
+    const char *clip;
+    const char *ccwa;
+    const char *chld;
+    const char *clcc;
+    int i;
+    int saw_call;
+    int saw_notify;
+    int saw_ring;
+    int saw_normal;
+    int dev_before;
+    int from_before;
+    int modem_before;
+    char vm_root[64];
+    vm_root[0] = '\0';
+    memset(&fake, 0, sizeof fake);
+    arm_platform(&io, &fake);
+    if (computer) {
+        io.start_pcm = fake_start_pcm;
+        io.stop_pcm = fake_stop_pcm;
+        io.pcm_open = fake_pcm_open;
+        io.pcm_write = fake_pcm_write;
+        io.pcm_read = fake_pcm_read_dev;
+        io.pcm_close = fake_pcm_close;
+    }
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    if (computer) {
+        sim_copy(cfg.pcm_port, sizeof cfg.pcm_port, "/dev/ttyUSB4");
+        cfg.audio_pi = 1;
+        io.mkdirs = fake_mkdirs;
+        sim_copy(vm_root, sizeof vm_root, "/tmp/sim7600-vm-XXXXXX");
+        assert_non_null(mkdtemp(vm_root));
+        sim_copy(cfg.data_dir, sizeof cfg.data_dir, vm_root);
+    }
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+    clip = strstr(fake.sent, "AT+CLIP=1\n");
+    ccwa = strstr(fake.sent, "AT+CCWA=1\n");
+    assert_non_null(clip);
+    assert_non_null(ccwa);
+    assert_true(clip < ccwa);
+
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_MUTE;
+    req.n1 = 1;
+    expect_now(modem, &req, "The call is not up yet");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_SPEAKER_MUTE;
+    req.n1 = 1;
+    expect_now(modem, &req, "The call is not up yet");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HOLD;
+    req.n1 = 2;
+    expect_now(modem, &req, "The call is not up yet");
+
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_ANSWER;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.call_state = 0;
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_state == 2) {
+            break;
+        }
+    }
+    assert_int_equal(info.call_state, 2);
+    assert_int_equal(info.connected, 1);
+    assert_non_null(strstr(fake.sent, "ATA\n"));
+    assert_null(strstr(fake.sent, "AT+CHLD="));
+    if (computer) {
+        clear_sent(&fake);
+        queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
+        for (i = 0; i < 40; i++) {
+            session_poll(modem, &ev);
+            if (strstr(fake.sent, "AT+CPCMREG=1\n") != NULL && fake.pcm_starts == 1) {
+                break;
+            }
+        }
+        assert_int_equal(fake.pcm_starts, 1);
+        assert_non_null(strstr(fake.sent, "AT+CPCMFRM=0\n"));
+        assert_true(strstr(fake.sent, "AT+CPCMFRM=0\n") < strstr(fake.sent, "AT+CPCMREG=1\n"));
+        assert_non_null(strstr(fake.sent, "AT+CPCMREG=1\n"));
+        memset(frame, 0x22, sizeof frame);
+        fake.pcm_to_dev = 0;
+        fake.pcm_from_dev = 0;
+        fake.pcm_to_modem = 0;
+        fake.pcm_last_n = 0;
+        session_on_pcm(modem, frame, 320);
+        assert_int_equal(fake.pcm_played[0], 0x22);
+        assert_int_equal(fake.pcm_played[319], 0x22);
+        assert_int_equal(fake.pcm_to_dev, 320);
+        assert_int_equal(fake.pcm_from_dev, 0);
+        assert_int_equal(fake.pcm_to_modem, 0);
+        assert_int_equal(session_pcm_uplink(modem, NULL), 320);
+        assert_int_equal(fake.pcm_from_dev, 320);
+        assert_int_equal(fake.pcm_last_n, 320);
+        assert_int_equal(fake.pcm_last[0], 0x11);
+    } else {
+        assert_null(strstr(fake.sent, "AT+CPCMREG"));
+        assert_int_equal(fake.pcm_starts, 0);
+    }
+
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_MUTE;
+    req.n1 = 1;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.call_muted = 0;
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_muted) {
+            break;
+        }
+    }
+    assert_int_equal(info.call_muted, 1);
+    assert_int_equal(info.call_state, 2);
+    assert_int_equal(info.connected, 1);
+    assert_non_null(strstr(fake.sent, "AT+CMUT=1\n"));
+    assert_null(strstr(fake.sent, "AT+CPCMREG"));
+    assert_null(strstr(fake.sent, "AT+CHLD="));
+    if (computer) {
+        from_before = fake.pcm_from_dev;
+        dev_before = fake.pcm_to_dev;
+        modem_before = fake.pcm_to_modem;
+        memset(frame, 0x22, sizeof frame);
+        session_on_pcm(modem, frame, 320);
+        assert_int_equal(fake.pcm_from_dev, from_before);
+        assert_int_equal(fake.pcm_to_dev, dev_before + 320);
+        assert_int_equal(fake.pcm_to_modem, modem_before);
+        assert_int_equal(session_pcm_uplink(modem, NULL), 320);
+        assert_int_equal(fake.pcm_from_dev, from_before);
+        assert_int_equal(fake.pcm_last_n, 320);
+        assert_int_equal(fake.pcm_last[0], 0);
+        assert_int_equal(fake.pcm_last[319], 0);
+        memset(frame, 0x22, sizeof frame);
+        session_on_pcm(modem, frame, 320);
+        assert_int_equal(fake.pcm_played[0], 0x22);
+        assert_int_equal(fake.pcm_played[319], 0x22);
+        assert_int_equal(fake.pcm_stops, 0);
+    }
+
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_SPEAKER_MUTE;
+    req.n1 = 1;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.call_speaker_muted = 0;
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_speaker_muted) {
+            break;
+        }
+    }
+    assert_int_equal(info.call_speaker_muted, 1);
+    assert_int_equal(info.call_muted, 1);
+    assert_non_null(strstr(fake.sent, "AT+VMUTE=1\n"));
+    assert_null(strstr(fake.sent, "AT+CPCMREG"));
+    if (computer) {
+        dev_before = fake.pcm_to_dev;
+        memset(frame, 0x22, sizeof frame);
+        session_on_pcm(modem, frame, 320);
+        assert_int_equal(fake.pcm_to_dev, dev_before);
+        assert_int_equal(fake.pcm_last[0], 0);
+        assert_int_equal(fake.pcm_last[319], 0);
+        assert_int_equal(fake.pcm_stops, 0);
+    }
+
+    clear_sent(&fake);
+    sim_copy(fake.clcc, sizeof fake.clcc, "\r\n+CLCC: 1,0,1,0,0,\"+15550099\",145\r\n");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HOLD;
+    req.n1 = 2;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.call_held = 0;
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_held) {
+            break;
+        }
+    }
+    assert_int_equal(info.call_held, 1);
+    assert_int_equal(info.call_state, 2);
+    assert_int_equal(info.connected, 1);
+    chld = strstr(fake.sent, "AT+CHLD=2\n");
+    clcc = strstr(fake.sent, "AT+CLCC\n");
+    assert_non_null(chld);
+    assert_non_null(clcc);
+    assert_true(chld < clcc);
+    assert_null(strstr(fake.sent, "AT+CHUP"));
+
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DTMF;
+    sim_copy(req.text, sizeof req.text, "5");
+    expect_now(modem, &req, "The call is on hold");
+    assert_null(strstr(fake.sent, "AT+VTS"));
+    session_info_copy(modem, &info);
+    assert_int_equal(info.call_state, 2);
+    assert_int_equal(info.call_held, 1);
+
+    saw_call = 0;
+    saw_notify = 0;
+    saw_ring = 0;
+    queue_text(&fake, "\r\n+CCWA: \"+15551212\",145,1\r\n");
+    for (i = 0; i < 30; i++) {
+        if (session_poll(modem, &ev) == 1) {
+            if (ev.kind == EV_CALL && ev.n1 == 1) {
+                saw_ring = 1;
+            }
+            if (ev.kind == EV_CALL && ev.n1 == 2) {
+                saw_call = 1;
+            }
+            if (ev.kind == EV_NOTIFY && strcmp(ev.extra, "+15551212") == 0) {
+                saw_notify = 1;
+            }
+        }
+        session_info_copy(modem, &info);
+        if (info.call_waiting[0] != '\0' && saw_call && saw_notify) {
+            break;
+        }
+    }
+    assert_int_equal(saw_ring, 0);
+    assert_int_equal(saw_call, 1);
+    assert_int_equal(saw_notify, 1);
+    assert_string_equal(info.call_waiting, "+15551212");
+    assert_int_equal(info.call_state, 2);
+
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HOLD;
+    req.n1 = 0;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        if (strstr(fake.sent, "AT+CHLD=0\n") != NULL && strstr(fake.sent, "AT+CLCC\n") != NULL) {
+            session_info_copy(modem, &info);
+            if (info.call_state == 2 && info.call_waiting[0] == '\0') {
+                break;
+            }
+        }
+    }
+    assert_non_null(strstr(fake.sent, "AT+CHLD=0\n"));
+    assert_non_null(strstr(fake.sent, "AT+CLCC\n"));
+    session_info_copy(modem, &info);
+    assert_int_equal(info.call_state, 2);
+    assert_int_equal(info.connected, 1);
+    assert_int_equal(info.call_waiting[0], 0);
+
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HOLD;
+    req.n1 = 3;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (strstr(fake.sent, "AT+CHLD=3\n") != NULL && strstr(fake.sent, "AT+CLCC\n") != NULL && info.call_state == 2) {
+            break;
+        }
+    }
+    chld = strstr(fake.sent, "AT+CHLD=3\n");
+    clcc = strstr(fake.sent, "AT+CLCC\n");
+    assert_non_null(chld);
+    assert_non_null(clcc);
+    assert_true(chld < clcc);
+    assert_null(strstr(fake.sent, "AT+CHUP"));
+    assert_int_equal(info.call_state, 2);
+    assert_int_equal(info.connected, 1);
+
+    saw_normal = 0;
+    clear_sent(&fake);
+    queue_text(&fake, "\r\nNO CARRIER\r\n");
+    info.call_state = 2;
+    for (i = 0; i < 40; i++) {
+        if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR && strstr(ev.text, "Normal") != NULL) {
+            saw_normal = 1;
+        }
+        session_info_copy(modem, &info);
+        if (saw_normal && info.call_state == 0) {
+            break;
+        }
+    }
+    assert_int_equal(saw_normal, 1);
+    assert_int_equal(info.call_state, 0);
+    assert_int_equal(info.connected, 1);
+    assert_null(strstr(info.error, "Normal"));
+    assert_non_null(strstr(fake.sent, "AT+CEER\n"));
+    assert_int_equal(info.call_muted, 0);
+    assert_int_equal(info.call_speaker_muted, 0);
+    assert_int_equal(info.call_held, 0);
+    if (computer) {
+        uint8_t modem_frame[320];
+        uint8_t disk[368];
+        char path[SIM_PATH_MAX];
+        int fd;
+        int starts;
+        ssize_t got;
+        queue_text(&fake, "\r\nRING\r\n+CLIP: \"+15551212\",145,,,,0\r\n");
+        info.call_state = 2;
+        for (i = 0; i < 40; i++) {
+            session_poll(modem, &ev);
+            session_info_copy(modem, &info);
+            if (info.call_state == 1) {
+                break;
+            }
+        }
+        assert_int_equal(info.call_state, 1);
+        clear_sent(&fake);
+        starts = fake.pcm_starts;
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_VOICEMAIL;
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        for (i = 0; i < 40; i++) {
+            session_poll(modem, &ev);
+            session_info_copy(modem, &info);
+            if (info.call_state == 2) {
+                break;
+            }
+        }
+        assert_int_equal(info.call_state, 2);
+        queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
+        for (i = 0; i < 40; i++) {
+            session_poll(modem, &ev);
+            if (fake.pcm_starts > starts) {
+                break;
+            }
+        }
+        assert_true(fake.pcm_starts > starts);
+        fake.pcm_mic_set = 1;
+        fake.pcm_mic_sample = 20000;
+        assert_int_equal(session_pcm_uplink(modem, NULL), 320);
+        fill_le_frame(modem_frame, sizeof modem_frame, 1000);
+        assert_int_equal(session_on_pcm(modem, modem_frame, 320), 320);
+        assert_int_equal(le_sample_at(fake.pcm_played), 6000);
+        clear_sent(&fake);
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_HANGUP;
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        for (i = 0; i < 40; i++) {
+            session_poll(modem, &ev);
+            session_info_copy(modem, &info);
+            if (info.call_state == 0) {
+                break;
+            }
+        }
+        assert_int_equal(info.call_state, 0);
+        snprintf(path, sizeof path, "%s/voicemail/0-1.wav", vm_root);
+        fd = open(path, O_RDONLY);
+        assert_true(fd >= 0);
+        got = read(fd, disk, sizeof disk);
+        close(fd);
+        assert_int_equal((int)got, 44 + 320);
+        assert_memory_equal(disk + 44, modem_frame, 320);
+        remove(path);
+        snprintf(path, sizeof path, "%s/voicemail", vm_root);
+        rmdir(path);
+        rmdir(vm_root);
+        fake.pcm_mic_set = 0;
+    }
+    session_free(modem);
+}
+
+void session_forward_setup(void **state) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    session *modem;
+    sim_request req;
+    session_event ev;
+    session_info info;
+    int i;
+    int saw = 0;
+    (void)state;
+    sim_alloc_reset();
+    memset(&fake, 0, sizeof fake);
+    arm_platform(&io, &fake);
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+    clear_sent(&fake);
+    sim_copy(fake.inject, sizeof fake.inject, "\r\n+CCFC: 1,1,\"+15551212\"\r\n");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_FORWARD;
+    req.n1 = 0;
+    req.n2 = 3;
+    sim_copy(req.text, sizeof req.text, "+15551212");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.connected = 0;
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (strstr(fake.sent, "AT+CCFC=0,3,\"+15551212\",145\n") != NULL && info.connected) {
+            saw = 1;
+            break;
+        }
+    }
+    assert_int_equal(saw, 1);
+    assert_int_equal(info.connected, 1);
+
+    clear_sent(&fake);
+    fake.ccfc_error = 1;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_FORWARD;
+    req.n1 = 0;
+    req.n2 = 3;
+    sim_copy(req.text, sizeof req.text, "+15551212");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    saw = 0;
+    for (i = 0; i < 40; i++) {
+        if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR && strcmp(ev.text, "ERROR") == 0) {
+            saw = 1;
+        }
+        session_info_copy(modem, &info);
+        if (saw) {
+            break;
+        }
+    }
+    assert_int_equal(saw, 1);
+    assert_int_equal(info.connected, 1);
+    assert_non_null(strstr(fake.sent, "AT+CCFC=0,3,\"+15551212\",145\n"));
+    session_free(modem);
+}
+
+void session_radio(void **state) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    session *modem;
+    sim_request req;
+    session_event ev;
+    session_info info;
+    int i;
+    int saw = 0;
+    (void)state;
+    sim_alloc_reset();
+    memset(&fake, 0, sizeof fake);
+    arm_platform(&io, &fake);
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+    assert_non_null(strstr(fake.sent, "AT+CTZU=1\n"));
+    assert_null(strstr(fake.sent, "AT+CFUN"));
+    assert_null(strstr(fake.sent, "AT+CNMP"));
+
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_AIRPLANE;
+    req.n1 = 1;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (strstr(fake.sent, "AT+CFUN=4\n") != NULL && info.radio_online == 0 && info.connected) {
+            saw = 1;
+            break;
+        }
+    }
+    assert_int_equal(saw, 1);
+    assert_int_equal(info.connected, 1);
+    assert_int_equal(info.radio_online, 0);
+
+    clear_sent(&fake);
+    fake.radio_error = 1;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_AIRPLANE;
+    req.n1 = 0;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    saw = 0;
+    for (i = 0; i < 40; i++) {
+        if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR && strcmp(ev.text, "ERROR") == 0) {
+            saw = 1;
+        }
+        session_info_copy(modem, &info);
+        if (saw && strstr(fake.sent, "AT+CFUN=1\n") != NULL) {
+            break;
+        }
+    }
+    assert_int_equal(saw, 1);
+    assert_int_equal(info.connected, 1);
+    assert_int_equal(info.radio_online, 0);
+    assert_non_null(strstr(fake.sent, "AT+CFUN=1\n"));
+
+    fake.radio_error = 0;
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_IDENTITY;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.imei[0] = '\0';
+    info.iccid[0] = '\0';
+    info.clock[0] = '\0';
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.imei[0] != '\0' && info.iccid[0] != '\0' && info.clock[0] != '\0') {
+            break;
+        }
+    }
+    assert_string_equal(info.imei, "356789012345678");
+    assert_string_equal(info.iccid, "89014103211118510720");
+    assert_string_equal(info.clock, "24/12/05,12:00:00-20");
+    assert_int_equal(info.connected, 1);
+
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HANDSET;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.cell[0] = '\0';
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (strstr(fake.sent, "AT+CFUN?\n") != NULL && strstr(fake.sent, "AT+CNMP?\n") != NULL &&
+            strstr(fake.sent, "AT+CPSI?\n") != NULL && info.cell[0] != '\0' && info.network_mode == 38 &&
+            info.radio_online == 1) {
+            break;
+        }
+    }
+    assert_non_null(strstr(fake.sent, "AT+CFUN?\n"));
+    assert_non_null(strstr(fake.sent, "AT+CNMP?\n"));
+    assert_non_null(strstr(fake.sent, "AT+CPSI?\n"));
+    assert_string_equal(info.cell, "LTE,Online,310-260");
+    assert_int_equal(info.network_mode, 38);
+    assert_int_equal(info.radio_online, 1);
+    assert_int_equal(info.connected, 1);
+    session_free(modem);
+}
+
+void session_call_control(void **state) {
+    (void)state;
+    sim_alloc_reset();
+    exercise_call_control(1);
+    exercise_call_control(0);
+}

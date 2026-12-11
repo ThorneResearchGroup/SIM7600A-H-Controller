@@ -123,7 +123,16 @@ add_executable(test_modem tests/test_modem.c)
 target_link_libraries(test_modem PRIVATE sim7600_core PkgConfig::CMOCKA)
 add_test(NAME test_modem COMMAND test_modem)
 
-add_executable(test_session tests/test_session.c)
+add_executable(test_session
+    tests/test_session.c
+    tests/session_fake.c
+    tests/test_session_sms.c
+    tests/test_session_plan_gaps.c
+    tests/test_session_nmea.c
+    tests/test_session_inhibit.c
+    tests/test_session_mms.c
+    tests/test_session_call.c
+    tests/test_session_fizz.c)
 target_link_libraries(test_session PRIVATE sim7600_core PkgConfig::CMOCKA)
 add_test(NAME test_session COMMAND test_session)
 

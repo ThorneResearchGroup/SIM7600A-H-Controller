@@ -47,6 +47,7 @@ typedef struct {
     int pcm_reg_error;
     int pcm_frm_error;
     int next_error;
+    int cnmi_fail;
     int next_no_carrier;
     int pcm_short;
     int pcm_zero_left;

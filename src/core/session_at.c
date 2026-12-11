@@ -1023,6 +1023,17 @@ static void on_error(session *s, const at_event *ev) {
         return;
     }
     if (s->act == ACT_INIT) {
+        const char *cmd = current_cmd(s);
+        /* ds=1 is rejected on some SIM7600A-H units; ds=2 still runs the rest of init. */
+        if (cmd != NULL && sim_eq(cmd, session_sms_cnmi())) {
+            (void)script_insert_next(s, "AT+CNMI=2,2,0,2,0", TAG_NONE, 5000);
+            advance(s);
+            return;
+        }
+        if (cmd != NULL && sim_eq(cmd, "AT+CNMI=2,2,0,2,0")) {
+            advance(s);
+            return;
+        }
         drop_link(s, text);
         return;
     }

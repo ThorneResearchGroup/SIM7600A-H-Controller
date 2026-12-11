@@ -27,7 +27,9 @@ sim_status ftp_plan(const app_config *cfg, int action, int active, int resume, c
     if (cmd_add(out, "AT+CFTPSSTART") != SIM_OK) {
         return SIM_ERR;
     }
-    sim_fmt(line, sizeof line, "AT+CFTPSLOGIN=%s,%d,%s,%s,%d", host, cfg->ftp_port, user, pass, active ? 1 : 0);
+    /* Fifth argument is FTP server type 0, not active mode. */
+    (void)active;
+    sim_fmt(line, sizeof line, "AT+CFTPSLOGIN=%s,%d,%s,%s,0", host, cfg->ftp_port, user, pass);
     if (cmd_add(out, line) != SIM_OK) {
         return SIM_ERR;
     }
@@ -39,10 +41,12 @@ sim_status ftp_plan(const app_config *cfg, int action, int active, int resume, c
         if (remote == NULL || remote[0] == '\0' || quoted_copy(remote, path, sizeof path) != 0) {
             return SIM_DENIED;
         }
+        /* Directory 1 from the start. resume has no file size, so no byte offset. */
+        (void)resume;
         if (action == FTP_GET) {
-            sim_fmt(line, sizeof line, "AT+CFTPSGETFILE=%s,%d", path, resume ? 1 : 0);
+            sim_fmt(line, sizeof line, "AT+CFTPSGETFILE=%s,1", path);
         } else {
-            sim_fmt(line, sizeof line, "AT+CFTPSPUTFILE=%s,%d", path, resume ? 1 : 0);
+            sim_fmt(line, sizeof line, "AT+CFTPSPUTFILE=%s,1", path);
         }
         if (cmd_add(out, line) != SIM_OK) {
             return SIM_ERR;

@@ -355,6 +355,9 @@ sim_status call_list_line(const char *line, int *stat, char *number, size_t n) {
     if (number == NULL || n == 0) {
         return SIM_OK;
     }
+    if (raw[0] == '\0') {
+        return SIM_OK;
+    }
     return number_normalize(raw, number, n);
 }
 

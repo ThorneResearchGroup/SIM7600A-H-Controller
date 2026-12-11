@@ -14,6 +14,7 @@
 #include "sim7600/text.h"
 #include "sim7600/wav.h"
 
+#include <errno.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -70,6 +71,7 @@ void commit_voicemail(session *s) {
         return;
     }
     if (file != NULL) {
+        wav_set_rate(file, s->pcm_hz == 16000 ? 16000 : 8000);
         (void)wav_finish(file);
     }
     if (bytes == 0) {
@@ -125,7 +127,7 @@ void arm_voicemail(session *s) {
         emit(s, EV_ERROR, "Could not save voicemail", NULL, 0, 0, 0);
         return;
     }
-    s->vm = wav_create(path);
+    s->vm = wav_create(path, s->pcm_hz == 16000 ? 16000 : 8000);
     if (s->vm == NULL) {
         emit(s, EV_ERROR, "Could not save voicemail", NULL, 0, 0, 0);
         return;
@@ -144,7 +146,6 @@ static void close_pcm_port(session *s) {
         s->io.pcm_close(s->io.ctx);
     }
     s->pcm_on = 0;
-    s->pcm_mic_have = 0;
 }
 
 void finish_call(session *s, const char *result) {
@@ -197,7 +198,8 @@ static void open_pcm(session *s) {
     }
     s->pcm_fd = fd;
     if (s->io.pcm_open != NULL &&
-        s->io.pcm_open(s->io.ctx, audio_device_name(s->cfg.playback), audio_device_name(s->cfg.capture)) == 0) {
+        s->io.pcm_open(s->io.ctx, audio_device_name(s->cfg.playback), audio_device_name(s->cfg.capture),
+                       s->pcm_hz == 16000 ? 16000 : 8000) == 0) {
         s->pcm_on = 1;
     }
 }
@@ -483,6 +485,125 @@ void note_call_ok(session *s) {
     }
 }
 
+static int pcm_frame_bytes(const session *s) {
+    return s != NULL && s->pcm_hz == 16000 ? 640 : 320;
+}
+
+static void set_pcm_hz(session *s, int hz) {
+    int rate = hz == 16000 ? 16000 : 8000;
+    s->pcm_hz = rate;
+    if (s->vm != NULL) {
+        wav_set_rate(s->vm, rate);
+    }
+}
+
+static void script_remove_at(session *s, int index) {
+    int n;
+    if (index < 0 || index >= s->script_n) {
+        return;
+    }
+    n = s->script_n - index - 1;
+    if (n > 0) {
+        memmove(&s->script[index], &s->script[index + 1], (size_t)n * sizeof s->script[0]);
+    }
+    s->script_n--;
+    if (s->script_i > index) {
+        s->script_i--;
+    }
+}
+
+static int pcm_frm_line_value(const char *line) {
+    const char *p;
+    char *end = NULL;
+    long value;
+    if (line == NULL) {
+        return -1;
+    }
+    p = strstr(line, "+CPCMFRM:");
+    if (p == NULL) {
+        return -1;
+    }
+    p += 9;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    errno = 0;
+    value = strtol(p, &end, 10);
+    if (end == p || errno != 0) {
+        return -1;
+    }
+    if (value != 0 && value != 1) {
+        return -1;
+    }
+    return (int)value;
+}
+
+int note_pcm_frm_line(session *s, const char *line) {
+    int value;
+    int i;
+    const char *cmd;
+    if (s == NULL || s->script_i < 0 || s->script_i >= s->script_n) {
+        return 0;
+    }
+    cmd = s->script[s->script_i].cmd;
+    if (!sim_eq(cmd, "AT+CPCMFRM?")) {
+        return 0;
+    }
+    value = pcm_frm_line_value(line);
+    if (value < 0) {
+        return 0;
+    }
+    if (value == 1) {
+        for (i = s->script_i + 1; i < s->script_n; i++) {
+            if (sim_eq(s->script[i].cmd, "AT+CPCMBANDWIDTH=1,1")) {
+                sim_copy(s->script[i].cmd, sizeof s->script[i].cmd, "AT+CPCMBANDWIDTH=0,0");
+            }
+        }
+        for (i = s->script_n - 1; i > s->script_i; i--) {
+            if (sim_eq(s->script[i].cmd, pcm_frm_command())) {
+                script_remove_at(s, i);
+            }
+        }
+        s->pcm_saw_16 = 1;
+        set_pcm_hz(s, 16000);
+        return 1;
+    }
+    s->pcm_saw_16 = 0;
+    set_pcm_hz(s, 8000);
+    return 1;
+}
+
+void note_pcm_query_ok(session *s) {
+    const char *cmd;
+    if (s == NULL || s->script_i < 0 || s->script_i >= s->script_n) {
+        return;
+    }
+    cmd = s->script[s->script_i].cmd;
+    if (!sim_eq(cmd, "AT+CPCMFRM?")) {
+        return;
+    }
+    if (!s->pcm_saw_16) {
+        set_pcm_hz(s, 8000);
+    }
+}
+
+int pcm_setup_error_advances(session *s) {
+    const char *cmd;
+    if (s == NULL || s->act != ACT_CALL || s->script_i < 0 || s->script_i >= s->script_n) {
+        return 0;
+    }
+    cmd = s->script[s->script_i].cmd;
+    if (sim_eq(cmd, "AT+CPCMFRM?")) {
+        s->pcm_saw_16 = 0;
+        set_pcm_hz(s, 8000);
+        return 1;
+    }
+    if (sim_eq(cmd, "AT+CPCMBANDWIDTH=0,0") || sim_eq(cmd, "AT+CPCMBANDWIDTH=1,1") || sim_eq(cmd, pcm_frm_command())) {
+        return 1;
+    }
+    return 0;
+}
+
 void script_pcm_reg(session *s, int on, int timeout_ms) {
     if (!s->cfg.audio_pi) {
         return;
@@ -491,6 +612,10 @@ void script_pcm_reg(session *s, int on, int timeout_ms) {
         return;
     }
     if (on) {
+        s->pcm_saw_16 = 0;
+        set_pcm_hz(s, 8000);
+        script_add(s, "AT+CPCMFRM?", TAG_NONE, timeout_ms);
+        script_add(s, "AT+CPCMBANDWIDTH=1,1", TAG_NONE, timeout_ms);
         script_add(s, pcm_frm_command(), TAG_NONE, timeout_ms);
     }
     script_add(s, pcm_reg_command(on), TAG_NONE, timeout_ms);
@@ -614,10 +739,13 @@ void session_on_nmea(session *s, const char *sentence) {
 }
 
 int session_on_pcm(session *s, const void *frame, size_t n) {
-    uint8_t mixed[320];
-    const void *play = frame;
     int played = 0;
-    if (s == NULL || frame == NULL || n != 320 || s->pcm_fd < 0) {
+    int frame_n;
+    if (s == NULL || frame == NULL || s->pcm_fd < 0) {
+        return 0;
+    }
+    frame_n = pcm_frame_bytes(s);
+    if ((int)n != frame_n) {
         return 0;
     }
     if (s->vm_on && s->vm != NULL && s->vm_bytes + n <= VM_MAX_BYTES) {
@@ -626,23 +754,18 @@ int session_on_pcm(session *s, const void *frame, size_t n) {
         }
     }
     if (!s->info.call_speaker_muted && s->io.pcm_write != NULL) {
-        if (s->pcm_mic_have) {
-            pcm_mix_sidetone(frame, s->pcm_mic, mixed);
-            play = mixed;
-        }
-        {
-            int wrote = s->io.pcm_write(s->io.ctx, play, n);
-            if (wrote > 0) {
-                played = wrote;
-            }
+        int wrote = s->io.pcm_write(s->io.ctx, frame, n);
+        if (wrote > 0) {
+            played = wrote;
         }
     }
     return played;
 }
 
 int session_pcm_uplink(session *s, int *peak) {
-    uint8_t cap[320];
+    uint8_t cap[640];
     size_t off = 0;
+    int frame_n;
     int got;
     if (peak != NULL) {
         *peak = 0;
@@ -650,21 +773,20 @@ int session_pcm_uplink(session *s, int *peak) {
     if (s == NULL || s->pcm_fd < 0 || s->io.serial_write == NULL) {
         return 0;
     }
-    memset(cap, 0, sizeof cap);
+    frame_n = pcm_frame_bytes(s);
+    memset(cap, 0, (size_t)frame_n);
     if (!s->info.call_muted && s->io.pcm_read != NULL) {
-        got = s->io.pcm_read(s->io.ctx, cap, sizeof cap);
-        if (got != (int)sizeof cap) {
-            memset(cap, 0, sizeof cap);
+        got = s->io.pcm_read(s->io.ctx, cap, (size_t)frame_n);
+        if (got != frame_n) {
+            memset(cap, 0, (size_t)frame_n);
         }
     }
-    memcpy(s->pcm_mic, cap, sizeof s->pcm_mic);
-    s->pcm_mic_have = 1;
     /* A short write is retried. One empty write is retried; the next empty write returns. */
     {
         int zeros = 0;
-        while (off < sizeof cap) {
-            int wrote = s->io.serial_write(s->io.ctx, s->pcm_fd, cap + off, sizeof cap - off);
-            if (wrote < 0 || (size_t)wrote > sizeof cap - off) {
+        while (off < (size_t)frame_n) {
+            int wrote = s->io.serial_write(s->io.ctx, s->pcm_fd, cap + off, (size_t)frame_n - off);
+            if (wrote < 0 || (size_t)wrote > (size_t)frame_n - off) {
                 if (peak != NULL) {
                     *peak = pcm_sample_peak(cap, off);
                 }

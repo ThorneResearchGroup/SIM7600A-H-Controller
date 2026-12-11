@@ -38,7 +38,7 @@ void test_voicemail_wav(void **state) {
     memset(frame, 0x11, sizeof frame);
     assert_non_null(mkdtemp(dir));
     snprintf(wavpath, sizeof wavpath, "%s/one.wav", dir);
-    wav = wav_create(wavpath);
+    wav = wav_create(wavpath, 8000);
     assert_non_null(wav);
     assert_int_equal(wav_write(wav, frame, sizeof frame), SIM_OK);
     assert_int_equal(wav_finish(wav), SIM_OK);
@@ -49,6 +49,8 @@ void test_voicemail_wav(void **state) {
     rate = (unsigned)hdr[24] | ((unsigned)hdr[25] << 8) | ((unsigned)hdr[26] << 16) | ((unsigned)hdr[27] << 24);
     data_bytes = (unsigned)hdr[40] | ((unsigned)hdr[41] << 8) | ((unsigned)hdr[42] << 16) | ((unsigned)hdr[43] << 24);
     assert_int_equal(rate, 8000);
+    assert_int_equal((unsigned)hdr[28] | ((unsigned)hdr[29] << 8) | ((unsigned)hdr[30] << 16) | ((unsigned)hdr[31] << 24),
+                     16000);
     assert_int_equal(data_bytes, 320);
     snprintf(dbpath, sizeof dbpath, "%s/db.sqlite3", dir);
     db = store_open(dbpath);

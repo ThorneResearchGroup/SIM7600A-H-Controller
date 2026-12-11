@@ -108,15 +108,14 @@ int notify_should(int related_focused);
 const char *pcm_reg_command(int on);
 const char *pcm_frm_command(void);
 int64_t pcm_uplink_deadline(int64_t started_ms, int64_t finished_ms);
-void pcm_mix_sidetone(const void *down, const void *mic, void *out);
 int pcm_collect(uint8_t *rest, size_t *rest_len, size_t rest_cap, const void *in, size_t in_len, size_t *used,
-                uint8_t *frame);
+                uint8_t *frame, size_t frame_n);
 int pcm_sample_peak(const void *data, size_t n);
 int pcm_level_line(char *out, size_t n, int down_bytes, int down_peak, int up_bytes, int up_peak);
 
 typedef struct pcm_desktop pcm_desktop;
 
-pcm_desktop *pcm_desktop_open(void);
+pcm_desktop *pcm_desktop_open(size_t frame_n);
 void pcm_desktop_close(pcm_desktop *desk);
 int pcm_desktop_capture(pcm_desktop *desk, const void *data, size_t n);
 int pcm_desktop_uplink(pcm_desktop *desk, void *out, size_t n);

@@ -2,6 +2,9 @@
 
 #include "posix_internal.h"
 
+/* posix_capture.c opens ALSA and Pulse without a rate argument. */
+static unsigned audio_rate_hz = 8000;
+
 void close_simple(pa_simple **stream) {
     if (stream == NULL || *stream == NULL) {
         return;
@@ -10,23 +13,41 @@ void close_simple(pa_simple **stream) {
     *stream = NULL;
 }
 
+static size_t st_frame(const posix_state *st) {
+    if (st != NULL && st->pcm_frame == 640) {
+        return 640;
+    }
+    return 320;
+}
+
+static void fill_call_attr(pa_buffer_attr *attr, unsigned rate) {
+    unsigned frame = rate / 25u;
+    attr->maxlength = (uint32_t)-1;
+    attr->tlength = frame * 2u;
+    attr->prebuf = 0;
+    attr->minreq = (uint32_t)-1;
+    attr->fragsize = frame;
+}
+
 static int desktop_read_chunk(posix_state *st, uint8_t *buf) {
+    size_t nbytes = st_frame(st);
+    snd_pcm_uframes_t samples = (snd_pcm_uframes_t)(nbytes / 2u);
     snd_pcm_sframes_t frames;
     if (st->pa_cap != NULL) {
-        if (pa_simple_read(st->pa_cap, buf, 320, NULL) < 0) {
+        if (pa_simple_read(st->pa_cap, buf, nbytes, NULL) < 0) {
             return -1;
         }
-        return 320;
+        return (int)nbytes;
     }
     if (st->cap == NULL) {
         return 0;
     }
-    frames = snd_pcm_readi(st->cap, buf, 160);
+    frames = snd_pcm_readi(st->cap, buf, samples);
     if (frames == -EPIPE) {
         if (snd_pcm_recover(st->cap, (int)frames, 1) < 0) {
             return -1;
         }
-        frames = snd_pcm_readi(st->cap, buf, 160);
+        frames = snd_pcm_readi(st->cap, buf, samples);
     }
     if (frames < 0) {
         return -1;
@@ -35,13 +56,14 @@ static int desktop_read_chunk(posix_state *st, uint8_t *buf) {
 }
 
 static int desktop_write_frame(posix_state *st, const uint8_t *frame) {
+    size_t nbytes = st_frame(st);
     const uint8_t *at = frame;
-    snd_pcm_uframes_t left = 160;
+    snd_pcm_uframes_t left = (snd_pcm_uframes_t)(nbytes / 2u);
     if (st->pa_play != NULL) {
-        if (pa_simple_write(st->pa_play, frame, 320, NULL) < 0) {
+        if (pa_simple_write(st->pa_play, frame, nbytes, NULL) < 0) {
             return -1;
         }
-        return 320;
+        return (int)nbytes;
     }
     if (st->play == NULL) {
         return 0;
@@ -63,13 +85,13 @@ static int desktop_write_frame(posix_state *st, const uint8_t *frame) {
         at += (size_t)frames * 2U;
         left -= (snd_pcm_uframes_t)frames;
     }
-    return 320;
+    return (int)nbytes;
 }
 
 static void *desktop_capture_loop(void *arg) {
     posix_state *st = arg;
     while (atomic_load(&st->desk_stop) == 0) {
-        uint8_t buf[320];
+        uint8_t buf[640];
         int n = desktop_read_chunk(st, buf);
         if (n > 0 && st->desk != NULL) {
             pcm_desktop_capture(st->desk, buf, (size_t)n);
@@ -82,14 +104,15 @@ static void *desktop_capture_loop(void *arg) {
 
 static void *desktop_play_loop(void *arg) {
     posix_state *st = arg;
+    size_t nbytes = st_frame(st);
     while (atomic_load(&st->desk_stop) == 0) {
-        uint8_t frame[320];
+        uint8_t frame[640];
         int got;
         if (st->desk == NULL) {
             break;
         }
-        got = pcm_desktop_speaker(st->desk, frame, sizeof frame);
-        if (got != 320) {
+        got = pcm_desktop_speaker(st->desk, frame, nbytes);
+        if (got != (int)nbytes) {
             usleep(5000);
             continue;
         }
@@ -119,12 +142,12 @@ static void desktop_threads_stop(posix_state *st) {
 }
 
 static int desktop_threads_start(posix_state *st) {
-    uint8_t buf[320];
+    uint8_t buf[640];
     int n;
     if (st->desk != NULL || st->desk_on) {
         return -1;
     }
-    st->desk = pcm_desktop_open();
+    st->desk = pcm_desktop_open(st_frame(st));
     if (st->desk == NULL) {
         return -1;
     }
@@ -171,7 +194,7 @@ int open_alsa_stream(snd_pcm_t **out, const char *name, snd_pcm_stream_t stream,
     if (snd_pcm_open(&pcm, name, stream, nonblock ? SND_PCM_NONBLOCK : 0) < 0) {
         return -1;
     }
-    if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, 8000, 1, 20000) < 0) {
+    if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, audio_rate_hz, 1, 20000) < 0) {
         snd_pcm_close(pcm);
         return -1;
     }
@@ -182,15 +205,22 @@ int open_alsa_stream(snd_pcm_t **out, const char *name, snd_pcm_stream_t stream,
 int open_pa_stream(pa_simple **out, const char *device, pa_stream_direction_t dir, const char *stream,
                           const pa_buffer_attr *attr) {
     pa_sample_spec spec;
+    pa_buffer_attr call_attr;
+    const pa_buffer_attr *use = attr;
     spec.format = PA_SAMPLE_S16LE;
-    spec.rate = 8000;
+    spec.rate = audio_rate_hz;
     spec.channels = 1;
-    *out = pa_simple_new(NULL, "sim7600-messenger", dir, device, stream, &spec, NULL, attr, NULL);
+    if (use == NULL && stream != NULL && sim_eq(stream, "call")) {
+        fill_call_attr(&call_attr, audio_rate_hz);
+        use = &call_attr;
+    }
+    *out = pa_simple_new(NULL, "sim7600-messenger", dir, device, stream, &spec, NULL, use, NULL);
     return *out != NULL ? 0 : -1;
 }
 
-int open_directed(snd_pcm_t **alsa, pa_simple **pa, const char *device, int capture, const char *stream) {
+int open_directed(snd_pcm_t **alsa, pa_simple **pa, const char *device, int capture, const char *stream, int rate_hz) {
     const char *name = audio_device_name(device);
+    audio_rate_hz = rate_hz == 16000 ? 16000u : 8000u;
     if (capture && (sim_eq(name, "default") || audio_source_is_monitor(name))) {
         return open_resolved_capture(alsa, pa, device, stream);
     }
@@ -205,7 +235,7 @@ static int pcm_fail(posix_state *st) {
     return -1;
 }
 
-int posix_pcm_open(void *ctx, const char *playback, const char *capture) {
+int posix_pcm_open(void *ctx, const char *playback, const char *capture, int rate_hz) {
     posix_state *st = ctx;
     char resolved[CAP_NAME_MAX];
     char route_play[1024];
@@ -214,6 +244,9 @@ int posix_pcm_open(void *ctx, const char *playback, const char *capture) {
     if (st == NULL) {
         return -1;
     }
+    audio_rate_hz = rate_hz == 16000 ? 16000u : 8000u;
+    st->pcm_rate = (int)audio_rate_hz;
+    st->pcm_frame = audio_rate_hz == 16000u ? 640u : 320u;
     restore_then_shutdown(st);
     resolved[0] = '\0';
     if (capture_is_direct(capture)) {
@@ -232,11 +265,7 @@ int posix_pcm_open(void *ctx, const char *playback, const char *capture) {
         }
         if (headset > 0) {
             pa_buffer_attr call_attr;
-            call_attr.maxlength = (uint32_t)-1;
-            call_attr.tlength = 640;
-            call_attr.prebuf = 0;
-            call_attr.minreq = (uint32_t)-1;
-            call_attr.fragsize = 320;
+            fill_call_attr(&call_attr, audio_rate_hz);
             if (open_pa_stream(&st->pa_play, route_play, PA_STREAM_PLAYBACK, "call", &call_attr) != 0) {
                 close_simple(&st->pa_play);
             } else if (open_pa_stream(&st->pa_cap, resolved, PA_STREAM_RECORD, "call", &call_attr) != 0) {
@@ -257,11 +286,11 @@ int posix_pcm_open(void *ctx, const char *playback, const char *capture) {
             }
         }
     }
-    if (open_directed(&st->play, &st->pa_play, playback, 0, "call") != 0) {
+    if (open_directed(&st->play, &st->pa_play, playback, 0, "call", (int)audio_rate_hz) != 0) {
         return pcm_fail(st);
     }
     cap_dev = have_name ? resolved : capture;
-    if (open_directed(&st->cap, &st->pa_cap, cap_dev, 1, "call") != 0) {
+    if (open_directed(&st->cap, &st->pa_cap, cap_dev, 1, "call", (int)audio_rate_hz) != 0) {
         if (st->cap != NULL) {
             snd_pcm_close(st->cap);
             st->cap = NULL;
@@ -288,13 +317,18 @@ int posix_pcm_write(void *ctx, const void *data, size_t n) {
 
 int posix_pcm_read(void *ctx, void *data, size_t n) {
     posix_state *st = ctx;
+    size_t frame;
     int got;
-    if (st == NULL || data == NULL || n < 320 || st->desk == NULL) {
+    if (st == NULL || data == NULL || st->desk == NULL) {
+        return -1;
+    }
+    frame = st_frame(st);
+    if (n < frame) {
         return -1;
     }
     got = pcm_desktop_uplink(st->desk, data, n);
-    if (got == 320) {
-        return 320;
+    if (got == (int)frame) {
+        return got;
     }
     return 0;
 }

@@ -185,10 +185,11 @@ int unused_wait(void *ctx, int pid, int timeout_ms, int *status) {
     return -1;
 }
 
-int unused_pcm(void *ctx, const char *playback, const char *capture) {
+int unused_pcm(void *ctx, const char *playback, const char *capture, int rate_hz) {
     (void)ctx;
     (void)playback;
     (void)capture;
+    (void)rate_hz;
     return -1;
 }
 

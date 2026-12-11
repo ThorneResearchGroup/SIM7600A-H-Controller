@@ -573,7 +573,7 @@ static void test_pcm_desktop_pace(void **state) {
     for (i = 0; i < SUPPLIES * CHUNK; i++) {
         stream[i] = (uint8_t)((i * 3 + 1) & 0xff);
     }
-    desk = pcm_desktop_open();
+    desk = pcm_desktop_open(320);
     assert_non_null(desk);
     while (supplies < SUPPLIES || uplinks < UPLINKS) {
         int supply_at = supplies < SUPPLIES ? supplies * 32 : 1000000;
@@ -619,7 +619,7 @@ static void test_pcm_desktop_pace(void **state) {
     assert_int_equal(pcm_desktop_uplink(desk, frame, sizeof frame), 0);
     pcm_desktop_close(desk);
 
-    play = pcm_desktop_open();
+    play = pcm_desktop_open(320);
     assert_non_null(play);
     for (i = 0; i < 10; i++) {
         memset(queued, (int)(i + 1), sizeof queued);

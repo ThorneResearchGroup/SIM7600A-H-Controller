@@ -10,11 +10,15 @@ static unsigned le_u16(const unsigned char *p) {
     return (unsigned)p[0] | ((unsigned)p[1] << 8);
 }
 
-static int load_wav_pcm(const char *path, uint8_t **out, size_t *out_n) {
+static int load_wav_pcm(const char *path, uint8_t **out, size_t *out_n, int *rate_hz) {
     FILE *fp;
     unsigned char lead[12];
     int fmt_ok = 0;
+    unsigned rate = 0;
     uint8_t *data = NULL;
+    if (rate_hz != NULL) {
+        *rate_hz = 0;
+    }
     if (path == NULL || path[0] == '\0' || out == NULL || out_n == NULL) {
         return -1;
     }
@@ -47,7 +51,8 @@ static int load_wav_pcm(const char *path, uint8_t **out, size_t *out_n) {
                 fclose(fp);
                 return -1;
             }
-            fmt_ok = le_u16(fmt) == 1 && le_u16(fmt + 2) == 1 && le_u32(fmt + 4) == 8000 && le_u16(fmt + 14) == 16;
+            rate = le_u32(fmt + 4);
+            fmt_ok = le_u16(fmt) == 1 && le_u16(fmt + 2) == 1 && (rate == 8000 || rate == 16000) && le_u16(fmt + 14) == 16;
             if (size > 16 && fseek(fp, (long)(size - 16), SEEK_CUR) != 0) {
                 free(data);
                 fclose(fp);
@@ -86,6 +91,9 @@ static int load_wav_pcm(const char *path, uint8_t **out, size_t *out_n) {
         free(*out);
         *out = NULL;
         return -1;
+    }
+    if (rate_hz != NULL) {
+        *rate_hz = (int)rate;
     }
     return 0;
 }
@@ -149,11 +157,12 @@ int posix_play_wav(void *ctx, const char *path, const char *device) {
     posix_state *st = ctx;
     uint8_t *pcm = NULL;
     size_t n = 0;
-    if (st == NULL || load_wav_pcm(path, &pcm, &n) != 0) {
+    int rate = 8000;
+    if (st == NULL || load_wav_pcm(path, &pcm, &n, &rate) != 0) {
         return -1;
     }
     stop_wav_play(st);
-    if (open_directed(&st->wav_play, &st->wav_pa, device, 0, "voicemail") != 0) {
+    if (open_directed(&st->wav_play, &st->wav_pa, device, 0, "voicemail", rate) != 0) {
         st->wav_play = NULL;
         close_simple(&st->wav_pa);
         free(pcm);
@@ -189,7 +198,7 @@ int posix_chime(void *ctx, const char *device) {
     if (n == 0) {
         return -1;
     }
-    if (open_directed(&alsa, &pa, device, 0, "chime") != 0) {
+    if (open_directed(&alsa, &pa, device, 0, "chime", 8000) != 0) {
         return -1;
     }
     if (pa != NULL) {

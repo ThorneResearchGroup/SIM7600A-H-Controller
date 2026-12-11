@@ -48,6 +48,20 @@ enum {
 };
 
 enum {
+    MAIL_OP_SEND = 0,
+    MAIL_OP_LIST = 1,
+    MAIL_OP_READ = 2,
+    MAIL_OP_DELETE = 3
+};
+
+enum {
+    SOCK_OP_OPEN = 0,
+    SOCK_OP_LISTEN = 1,
+    SOCK_OP_SEND = 2,
+    SOCK_OP_CLOSE = 3
+};
+
+enum {
     SOCK_TCP = 0,
     SOCK_UDP = 1
 };
@@ -143,9 +157,12 @@ int http_allowed(const char *command);
 sim_status http_form(const char *method, const char *url, const char *headers, const char *body, cmd_list *out);
 sim_status http_form_body(const char *method, const char *url, const char *content_type, const void *body, int body_len,
                           const char *proxy, cmd_list *out);
+sim_status http_fetch(const char *method, const char *url, const char *body, uint8_t *out, size_t cap, size_t *out_len);
 int cmgs_tpdu_len(const char *hex);
 
 sim_status ftp_plan(const app_config *cfg, int action, int active, int resume, const char *remote, cmd_list *out);
+sim_status ftp_fetch(const app_config *cfg, int action, int active, const char *remote, const char *local, uint8_t *out,
+                     size_t cap, size_t *out_len);
 const char *ftp_active_note(void);
 
 sim_status mail_send_plan(const app_config *cfg, const char *to, const char *subject, const char *body,
@@ -153,8 +170,12 @@ sim_status mail_send_plan(const app_config *cfg, const char *to, const char *sub
 sim_status mail_list_plan(const app_config *cfg, cmd_list *out);
 sim_status mail_read_plan(const app_config *cfg, int index, cmd_list *out);
 sim_status mail_delete_plan(const app_config *cfg, int index, cmd_list *out);
+sim_status mail_deliver(const app_config *cfg, int op, const char *to, const char *subject, const char *body,
+                        const char *attach, int index, uint8_t *out, size_t cap, size_t *out_len);
 
 sim_status sock_open_plan(const sock_request *req, cmd_list *out);
+sim_status tcp_exchange(int op, const sock_request *req, const void *data, size_t data_len, uint8_t *out, size_t cap,
+                        size_t *out_len);
 sim_status sock_send_plan(int link, int nbytes, cmd_list *out);
 sim_status sock_close_plan(int link, cmd_list *out);
 const char *sock_cgnat_note(void);

@@ -4,6 +4,7 @@
 #include "sim7600/str.h"
 #include "sim7600/text.h"
 
+#include <curl/curl.h>
 #include <string.h>
 
 static const char *http_verbs[] = {
@@ -243,6 +244,111 @@ sim_status http_form_body(const char *method, const char *url, const char *conte
     }
     sim_fmt(line, sizeof line, "AT+HTTPACTION=%d", action);
     if (cmd_add(out, line) != SIM_OK || cmd_add(out, "AT+HTTPREAD") != SIM_OK || cmd_add(out, "AT+HTTPTERM") != SIM_OK) {
+        return SIM_ERR;
+    }
+    return SIM_OK;
+}
+
+struct curl_sink {
+    uint8_t *out;
+    size_t cap;
+    size_t len;
+    int overflow;
+};
+
+static size_t curl_capture(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    struct curl_sink *sink = userdata;
+    size_t n;
+    size_t room;
+    if (size != 0 && nmemb > (size_t)-1 / size) {
+        sink->overflow = 1;
+        return 0;
+    }
+    n = size * nmemb;
+    if (sink->out == NULL || sink->len >= sink->cap) {
+        sink->overflow = 1;
+        return 0;
+    }
+    room = sink->cap - sink->len;
+    if (n > room) {
+        memcpy(sink->out + sink->len, ptr, room);
+        sink->len += room;
+        sink->overflow = 1;
+        return 0;
+    }
+    if (n > 0) {
+        memcpy(sink->out + sink->len, ptr, n);
+        sink->len += n;
+    }
+    return n;
+}
+
+static sim_status curl_ready(void) {
+    static int ready;
+    if (ready) {
+        return SIM_OK;
+    }
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != 0) {
+        return SIM_ERR;
+    }
+    ready = 1;
+    return SIM_OK;
+}
+
+sim_status http_fetch(const char *method, const char *url, const char *body, uint8_t *out, size_t cap, size_t *out_len) {
+    CURL *curl;
+    struct curl_sink sink;
+    CURLcode code;
+    long status = 0;
+    if (out_len == NULL || out == NULL || url == NULL || url[0] == '\0' || method == NULL) {
+        return SIM_ERR;
+    }
+    *out_len = 0;
+    if (!sim_eq(method, "GET") && !sim_eq(method, "POST") && !sim_eq(method, "PUT")) {
+        return SIM_DENIED;
+    }
+    if (curl_ready() != SIM_OK) {
+        return SIM_ERR;
+    }
+    curl = curl_easy_init();
+    if (curl == NULL) {
+        return SIM_ERR;
+    }
+    memset(&sink, 0, sizeof sink);
+    sink.out = out;
+    sink.cap = cap;
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https,file");
+    curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");
+    curl_easy_setopt(curl, CURLOPT_PROXY, "");
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 1000L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 10000L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(curl, CURLOPT_NETRC, CURL_NETRC_IGNORED);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_capture);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
+    if (sim_eq(method, "GET")) {
+        curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    } else if (sim_eq(method, "POST")) {
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body == NULL ? "" : body);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)(body == NULL ? 0 : strlen(body)));
+    } else {
+        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PUT");
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body == NULL ? "" : body);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)(body == NULL ? 0 : strlen(body)));
+    }
+    code = curl_easy_perform(curl);
+    if (code == CURLE_OK) {
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    }
+    curl_easy_cleanup(curl);
+    *out_len = sink.len;
+    if (sink.overflow) {
+        return SIM_TRUNCATED;
+    }
+    if (code != CURLE_OK || status >= 400) {
         return SIM_ERR;
     }
     return SIM_OK;

@@ -179,113 +179,50 @@ void session_plan_gaps(void **state) {
     assert_non_null(strstr(fake.sent, "AT+CGPADDR=1\n"));
 
     clear_sent(&fake);
-    fake.http_mode = 0;
-    memset(&req, 0, sizeof req);
-    req.kind = REQ_HTTP;
-    sim_copy(req.name, sizeof req.name, "GET");
-    sim_copy(req.extra, sizeof req.extra, "https://example.com");
-    assert_int_equal(session_request(modem, &req), SIM_OK);
-    assert_int_equal(pump_some(modem, 80, &ev, EV_HTTP, NULL), 1);
-    assert_non_null(strstr(fake.sent, "AT+HTTPINIT\n"));
-
-    fake.http_mode = 3;
-    assert_int_equal(session_request(modem, &req), SIM_OK);
-    assert_int_equal(pump_some(modem, 80, &ev, EV_ERROR, "HTTP response could not be stored"), 1);
-    assert_string_equal(ev.text, "HTTP response could not be stored");
-    sim_alloc_reset();
-    for (i = 0; i < 40; i++) {
-        session_poll(modem, &ev);
+    {
+        char http_path[256];
+        char url[320];
+        FILE *fp;
+        snprintf(http_path, sizeof http_path, "%s/http.txt", dir);
+        fp = fopen(http_path, "wb");
+        assert_non_null(fp);
+        assert_int_equal(fwrite("hello\nworld", 1, 11, fp), 11);
+        fclose(fp);
+        snprintf(url, sizeof url, "file://%s", http_path);
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_HTTP;
+        sim_copy(req.name, sizeof req.name, "GET");
+        sim_copy(req.extra, sizeof req.extra, url);
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        assert_int_equal(pump_some(modem, 40, &ev, EV_HTTP, NULL), 1);
+        payload = session_payload(modem, &payload_n);
+        assert_non_null(payload);
+        assert_int_equal(payload_n, 11);
+        assert_memory_equal(payload, "hello\nworld", 11);
+        assert_null(strstr(fake.sent, "AT+HTTPINIT\n"));
+        unlink(http_path);
     }
 
-    fake.http_mode = 1;
-    assert_int_equal(session_request(modem, &req), SIM_OK);
-    assert_int_equal(pump_some(modem, 80, &ev, EV_HTTP, NULL), 1);
-    payload = session_payload(modem, &payload_n);
-    assert_non_null(payload);
-    assert_int_equal(payload_n, 11);
-    assert_memory_equal(payload, "hello\nworld", 11);
-
-    fake.http_mode = 2;
-    assert_int_equal(session_request(modem, &req), SIM_OK);
-    assert_int_equal(pump_some(modem, 20000, &ev, EV_HTTP, NULL), 1);
-    assert_non_null(strstr(ev.text, "Choose a file"));
-    payload = session_payload(modem, &payload_n);
-    assert_non_null(payload);
-    assert_true(payload_n > (size_t)SIM_HTTP_SHOW);
-    assert_int_equal(payload[0], 'B');
-    assert_non_null(memchr(payload, '\n', payload_n));
-    fake.http_mode = 0;
-
-    clear_sent(&fake);
-    fake.http_mode = 6;
-    assert_int_equal(session_request(modem, &req), SIM_OK);
-    for (i = 0; i < 80; i++) {
-        session_poll(modem, &ev);
-    }
-    assert_non_null(strstr(fake.sent, "AT+HTTPACTION=0\n"));
-    assert_null(strstr(fake.sent, "AT+HTTPREAD\n"));
-    fake.http_mode = 1;
-    queue_text(&fake, "\r\n+HTTPACTION: 0,200,10\r\n");
-    assert_int_equal(pump_some(modem, 40, &ev, EV_HTTP, NULL), 1);
-    assert_non_null(strstr(fake.sent, "AT+HTTPREAD\n"));
-    payload = session_payload(modem, &payload_n);
-    assert_non_null(payload);
-    assert_memory_equal(payload, "hello\nworld", 11);
-
-    clear_sent(&fake);
-    fake.http_mode = 7;
-    assert_int_equal(session_request(modem, &req), SIM_OK);
-    assert_int_equal(pump_some(modem, 80, &ev, EV_ERROR, "HTTP status 404"), 1);
-    assert_string_equal(ev.text, "HTTP status 404");
-    assert_non_null(strstr(fake.sent, "AT+HTTPACTION=0\n"));
-    assert_null(strstr(fake.sent, "AT+HTTPREAD\n"));
-    fake.http_mode = 0;
-
-    sim_copy(cfg.ftp_host, sizeof cfg.ftp_host, "ftp.example.com");
-    cfg.ftp_port = 21;
-    sim_copy(cfg.mail_smtp, sizeof cfg.mail_smtp, "smtp.example.com");
-    cfg.mail_smtp_port = 465;
+    sim_copy(cfg.ftp_host, sizeof cfg.ftp_host, "127.0.0.1");
+    cfg.ftp_port = 1;
+    sim_copy(cfg.mail_smtp, sizeof cfg.mail_smtp, "127.0.0.1");
+    cfg.mail_smtp_port = 1;
     sim_copy(cfg.mail_from, sizeof cfg.mail_from, "me@example.com");
     cfg.mail_ssl = 2;
     session_set_config(modem, &cfg);
 
     clear_sent(&fake);
-    fake.fsmem_mode = 0;
     memset(&req, 0, sizeof req);
     req.kind = REQ_FTP;
     req.n1 = FTP_PUT;
     sim_copy(req.path, sizeof req.path, small_path);
     sim_copy(req.extra, sizeof req.extra, "note.txt");
     assert_int_equal(session_request(modem, &req), SIM_OK);
-    assert_int_equal(pump_some(modem, 80, &ev, EV_FTP, NULL), 1);
-    fsmem = strstr(fake.sent, "AT+FSMEM\n");
-    tran = strstr(fake.sent, "AT+CFTRANRX=");
-    assert_non_null(fsmem);
-    assert_non_null(tran);
-    assert_true(fsmem < tran);
+    assert_int_equal(pump_some(modem, 40, &ev, EV_ERROR, "FTP transfer failed"), 1);
+    assert_null(strstr(fake.sent, "AT+CFTPSSTART\n"));
+    assert_null(strstr(fake.sent, "AT+FSMEM\n"));
 
     clear_sent(&fake);
-    fake.fsmem_mode = 1;
-    assert_int_equal(session_request(modem, &req), SIM_OK);
-    assert_int_equal(pump_some(modem, 40, &ev, EV_ERROR, "File is larger than the modem free space"), 1);
-    assert_string_equal(ev.text, "File is larger than the modem free space");
-    assert_null(strstr(fake.sent, "AT+CFTRANRX="));
-
-    clear_sent(&fake);
-    fake.fsmem_mode = 2;
-    sim_copy(req.path, sizeof req.path, big_path);
-    assert_int_equal(session_request(modem, &req), SIM_OK);
-    assert_int_equal(pump_some(modem, 40, &ev, EV_ERROR, "File is larger than the modem free space"), 1);
-    assert_null(strstr(fake.sent, "AT+CFTRANRX="));
-
-    clear_sent(&fake);
-    fake.fsmem_mode = 3;
-    assert_int_equal(session_request(modem, &req), SIM_OK);
-    assert_int_equal(pump_some(modem, 40, &ev, EV_ERROR, "File is larger than the 5 MiB staging cap"), 1);
-    assert_string_equal(ev.text, "File is larger than the 5 MiB staging cap");
-
-    clear_sent(&fake);
-    fake.fsmem_mode = 2;
     memset(&req, 0, sizeof req);
     req.kind = REQ_MAIL_SEND;
     sim_copy(req.extra, sizeof req.extra, "a@b.c");
@@ -293,13 +230,9 @@ void session_plan_gaps(void **state) {
     sim_copy(req.text, sizeof req.text, "hi");
     sim_copy(req.path, sizeof req.path, small_path);
     assert_int_equal(session_request(modem, &req), SIM_OK);
-    assert_int_equal(pump_some(modem, 120, &ev, EV_MAIL, NULL), 1);
-    assert_non_null(strstr(fake.sent, "AT+EMAILSSL=2\n"));
-    fsmem = strstr(fake.sent, "AT+FSMEM\n");
-    tran = strstr(fake.sent, "AT+CFTRANRX=");
-    assert_non_null(fsmem);
-    assert_non_null(tran);
-    assert_true(fsmem < tran);
+    assert_int_equal(pump_some(modem, 40, &ev, EV_ERROR, "Mail transfer failed"), 1);
+    assert_null(strstr(fake.sent, "AT+EMAILSSL=2\n"));
+    assert_null(strstr(fake.sent, "AT+FSMEM\n"));
 
     memset(&req, 0, sizeof req);
     req.kind = REQ_SAVE_CONTACT;

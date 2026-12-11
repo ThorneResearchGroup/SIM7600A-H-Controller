@@ -435,6 +435,31 @@ static void start_handset(session *s, const sim_request *req) {
     begin_filled(s, ACT_USER);
 }
 
+static void tool_bytes(session *s, const void *data, size_t n) {
+    char line[1000];
+    if (data == NULL || n == 0) {
+        return;
+    }
+    if (n >= sizeof line) {
+        n = sizeof line - 1;
+    }
+    memcpy(line, data, n);
+    line[n] = '\0';
+    tool_line(s, line);
+}
+
+static void finish_http(session *s) {
+    if (s->http_store_fail) {
+        return;
+    }
+    if (s->http_overflow) {
+        emit(s, EV_HTTP, "Response is larger than 1 MiB. Choose a file. It is not shown here.", NULL, 0, (int)s->http_len,
+             0);
+        return;
+    }
+    emit(s, EV_HTTP, "HTTP response", NULL, 0, (int)s->http_len, 0);
+}
+
 void start_one(session *s, const sim_request *req) {
     char cmd[SIM_CMD_LEN];
     char number[SIM_NUM_MAX];
@@ -834,26 +859,38 @@ void start_one(session *s, const sim_request *req) {
     }
     if (req->kind == REQ_HTTP) {
         sim_status st;
+        uint8_t *buf;
+        size_t cap = (size_t)SIM_HTTP_SHOW + 1;
+        size_t got = 0;
         if (!need_internal_data(s)) {
             return;
         }
         if (!cap_on(s, s->info.caps.http, "AT+HTTPINIT=?")) {
             return;
         }
-        st = http_form(req->name, req->extra, req->path, req->text, &list);
+        buf = sim_alloc(cap);
+        if (buf == NULL) {
+            emit(s, EV_ERROR, "HTTP response could not be stored", NULL, 0, 0, 0);
+            return;
+        }
+        st = http_fetch(req->name, req->extra, req->text, buf, cap, &got);
         if (st == SIM_TRUNCATED) {
+            sim_free(buf);
             emit(s, EV_ERROR, "HTTP body is too long", NULL, 0, 0, 0);
             return;
         }
         if (st != SIM_OK) {
+            sim_free(buf);
             emit(s, EV_ERROR, "HTTP request was rejected", NULL, 0, 0, 0);
             return;
         }
         http_reset(s);
         tool_clear(s);
-        commands_reset(s);
-        adopt_list(s, &list, 60000);
-        begin_filled(s, ACT_HTTP);
+        if (got > 0) {
+            http_append_bytes(s, buf, got);
+        }
+        sim_free(buf);
+        finish_http(s);
         return;
     }
     if (req->kind == REQ_HTTP_CONSOLE) {
@@ -876,16 +913,14 @@ void start_one(session *s, const sim_request *req) {
     }
     if (req->kind == REQ_FTP) {
         sim_status st;
-        int have_file = 0;
+        uint8_t *buf;
+        size_t got = 0;
+        const size_t cap = 65536;
         if (!need_internal_data(s)) {
             return;
         }
         if (!cap_on(s, s->info.caps.ftp, "AT+CFTPSSTART=?")) {
             return;
-        }
-        if (req->n2) {
-            tool_line(s, ftp_active_note());
-            s->listen_note = 1;
         }
         if (req->n1 == FTP_PUT && req->path[0] != '\0') {
             int64_t sz = 0;
@@ -893,37 +928,41 @@ void start_one(session *s, const sim_request *req) {
                 emit(s, EV_ERROR, "Could not read the local file", NULL, 0, 0, 0);
                 return;
             }
-            s->xfer_size = sz;
-            s->xfer_free = 0;
-            s->xfer_saw_c = 0;
-            s->xfer_mail = 0;
-            sim_copy(s->xfer_path, sizeof s->xfer_path, req->path);
-            have_file = 1;
         }
-        st = ftp_plan(&s->cfg, req->n1, req->n2, req->n3, req->extra, &list);
-        if (st != SIM_OK) {
-            emit(s, EV_ERROR, "FTP settings are incomplete", NULL, 0, 0, 0);
-            free_stage(s);
+        buf = sim_alloc(cap);
+        if (buf == NULL) {
+            emit(s, EV_ERROR, "FTP transfer failed", NULL, 0, 0, 0);
             return;
         }
-        commands_reset(s);
-        if (have_file) {
-            script_add(s, "AT+FSMEM", TAG_FSMEM, 10000);
-            sim_fmt(cmd, sizeof cmd, "AT+CFTRANRX=\"C:/sim7600-stage.bin\",%d", (int)s->xfer_size);
-            s->stage_at = s->script_n;
-            script_add(s, cmd, TAG_PROMPT, 60000);
+        st = ftp_fetch(&s->cfg, req->n1, req->n2, req->extra, req->path, buf, cap, &got);
+        if (st == SIM_ERR && s->cfg.ftp_host[0] == '\0') {
+            sim_free(buf);
+            emit(s, EV_ERROR, "FTP settings are incomplete", NULL, 0, 0, 0);
+            return;
         }
-        adopt_list(s, &list, 60000);
-        if (have_file) {
-            script_add(s, "AT+FSDEL=\"C:/sim7600-stage.bin\"", TAG_NONE, 10000);
+        if (st != SIM_OK) {
+            sim_free(buf);
+            emit(s, EV_ERROR, st == SIM_DENIED ? "FTP request was rejected" : "FTP transfer failed", NULL, 0, 0, 0);
+            return;
         }
-        begin_filled(s, ACT_FTP);
+        tool_clear(s);
+        if (req->n2) {
+            tool_line(s, ftp_active_note());
+            s->listen_note = 1;
+        }
+        tool_bytes(s, buf, got);
+        sim_free(buf);
+        emit(s, EV_FTP, s->info.last_tool, s->listen_note ? ftp_active_note() : NULL, 0, 0, 0);
+        s->listen_note = 0;
         return;
     }
     if (req->kind == REQ_MAIL_SEND || req->kind == REQ_MAIL_LIST || req->kind == REQ_MAIL_READ ||
         req->kind == REQ_MAIL_DELETE) {
-        sim_status st = SIM_ERR;
-        int have_file = 0;
+        sim_status st;
+        int op;
+        uint8_t *buf;
+        size_t got = 0;
+        const size_t cap = 65536;
         if (!need_internal_data(s)) {
             return;
         }
@@ -936,45 +975,57 @@ void start_one(session *s, const sim_request *req) {
                 emit(s, EV_ERROR, "Could not read the attachment", NULL, 0, 0, 0);
                 return;
             }
-            s->xfer_size = sz;
-            s->xfer_free = 0;
-            s->xfer_saw_c = 0;
-            s->xfer_mail = 1;
-            sim_copy(s->xfer_path, sizeof s->xfer_path, req->path);
-            have_file = 1;
+            if (sz > SIM_STAGE_MAX) {
+                emit(s, EV_ERROR, "File is larger than the 5 MiB staging cap", NULL, 0, 0, 0);
+                return;
+            }
         }
         if (req->kind == REQ_MAIL_SEND) {
-            st = mail_send_plan(&s->cfg, req->extra, req->name, req->text, have_file ? "sim7600-stage.bin" : NULL, &list);
+            op = MAIL_OP_SEND;
+            if (s->cfg.mail_smtp[0] == '\0' || s->cfg.mail_from[0] == '\0') {
+                emit(s, EV_ERROR, "Mail settings are incomplete", NULL, 0, 0, 0);
+                return;
+            }
         } else if (req->kind == REQ_MAIL_LIST) {
-            st = mail_list_plan(&s->cfg, &list);
+            op = MAIL_OP_LIST;
+            if (s->cfg.mail_pop[0] == '\0') {
+                emit(s, EV_ERROR, "Mail settings are incomplete", NULL, 0, 0, 0);
+                return;
+            }
         } else if (req->kind == REQ_MAIL_READ) {
-            st = mail_read_plan(&s->cfg, req->n1, &list);
+            op = MAIL_OP_READ;
+            if (s->cfg.mail_pop[0] == '\0') {
+                emit(s, EV_ERROR, "Mail settings are incomplete", NULL, 0, 0, 0);
+                return;
+            }
         } else {
-            st = mail_delete_plan(&s->cfg, req->n1, &list);
+            op = MAIL_OP_DELETE;
+            if (s->cfg.mail_pop[0] == '\0') {
+                emit(s, EV_ERROR, "Mail settings are incomplete", NULL, 0, 0, 0);
+                return;
+            }
         }
+        buf = sim_alloc(cap);
+        if (buf == NULL) {
+            emit(s, EV_ERROR, "Mail transfer failed", NULL, 0, 0, 0);
+            return;
+        }
+        st = mail_deliver(&s->cfg, op, req->extra, req->name, req->text, req->path[0] == '\0' ? NULL : req->path, req->n1,
+                          buf, cap, &got);
         if (st == SIM_TRUNCATED) {
+            sim_free(buf);
             emit(s, EV_ERROR, "Message body is too long", NULL, 0, 0, 0);
-            free_stage(s);
             return;
         }
         if (st != SIM_OK) {
-            emit(s, EV_ERROR, "Mail settings are incomplete", NULL, 0, 0, 0);
-            free_stage(s);
+            sim_free(buf);
+            emit(s, EV_ERROR, "Mail transfer failed", NULL, 0, 0, 0);
             return;
         }
         tool_clear(s);
-        commands_reset(s);
-        if (have_file) {
-            script_add(s, "AT+FSMEM", TAG_FSMEM, 10000);
-            sim_fmt(cmd, sizeof cmd, "AT+CFTRANRX=\"C:/sim7600-stage.bin\",%d", (int)s->xfer_size);
-            s->stage_at = s->script_n;
-            script_add(s, cmd, TAG_PROMPT, 60000);
-        }
-        adopt_list(s, &list, 60000);
-        if (have_file) {
-            script_add(s, "AT+FSDEL=\"C:/sim7600-stage.bin\"", TAG_NONE, 10000);
-        }
-        begin_filled(s, ACT_MAIL);
+        tool_bytes(s, buf, got);
+        sim_free(buf);
+        emit(s, EV_MAIL, s->info.last_tool, NULL, 0, 0, 0);
         return;
     }
     if (req->kind == REQ_SOCKET_ESCAPE) {
@@ -992,81 +1043,76 @@ void start_one(session *s, const sim_request *req) {
         req->kind == REQ_SOCKET_CLOSE) {
         sock_request sk;
         sim_status st;
+        uint8_t raw[SIM_BODY_MAX];
+        uint8_t got_buf[1024];
+        const void *send_data = NULL;
+        size_t send_len = 0;
+        size_t got = 0;
+        int op;
         if (!need_internal_data(s)) {
             return;
         }
         memset(&sk, 0, sizeof sk);
+        sk.link = req->n1;
         if (req->kind == REQ_SOCKET_SEND) {
-            uint8_t raw[SIM_BODY_MAX];
-            size_t got = 0;
             if (req->n2) {
-                if (hex_decode(req->text, raw, sizeof raw, &got) != SIM_OK) {
+                if (hex_decode(req->text, raw, sizeof raw, &send_len) != SIM_OK) {
                     emit(s, EV_ERROR, "Hex payload must be even and hexadecimal", NULL, 0, 0, 0);
                     return;
                 }
             } else {
-                got = strlen(req->text);
-                if (got == 0 || got > sizeof raw) {
+                send_len = strlen(req->text);
+                if (send_len == 0 || send_len > sizeof raw) {
                     emit(s, EV_ERROR, "Socket payload was rejected", NULL, 0, 0, 0);
                     return;
                 }
-                memcpy(raw, req->text, got);
+                memcpy(raw, req->text, send_len);
             }
-            st = sock_send_plan(req->n1, (int)got, &list);
-            if (st != SIM_OK) {
-                emit(s, EV_ERROR, "Socket send was rejected", NULL, 0, 0, 0);
-                return;
-            }
-            commands_reset(s);
-            memcpy(s->payload, raw, got);
-            s->payload_len = (int)got;
-            adopt_list(s, &list, 30000);
-            begin_filled(s, ACT_SOCK);
-            return;
-        }
-        if (req->kind == REQ_SOCKET_CLOSE) {
-            st = sock_close_plan(req->n1, &list);
-            if (st != SIM_OK) {
-                emit(s, EV_ERROR, "Socket close was rejected", NULL, 0, 0, 0);
-                return;
-            }
-            commands_reset(s);
-            adopt_list(s, &list, 15000);
-            begin_filled(s, ACT_SOCK);
-            return;
-        }
-        sk.link = req->n1;
-        sk.port = req->n2;
-        sk.udp = (req->n3 & SOCKF_UDP) ? 1 : 0;
-        sk.listen = (req->kind == REQ_SOCKET_LISTEN || (req->n3 & SOCKF_LISTEN)) ? 1 : 0;
-        sk.tls = (req->n3 & SOCKF_TLS) ? 1 : 0;
-        sk.verify = (req->n3 & SOCKF_VERIFY_OFF) ? 0 : 1;
-        sk.transparent = (req->n3 & SOCKF_TRANSPARENT) ? 1 : 0;
-        sim_copy(sk.host, sizeof sk.host, req->extra);
-        if (req->path[0] != '\0') {
-            sim_copy(sk.ca, sizeof sk.ca, req->path);
+            send_data = raw;
+            op = SOCK_OP_SEND;
+        } else if (req->kind == REQ_SOCKET_CLOSE) {
+            op = SOCK_OP_CLOSE;
         } else {
-            sim_copy(sk.ca, sizeof sk.ca, s->cfg.tls_ca);
+            sk.port = req->n2;
+            sk.udp = (req->n3 & SOCKF_UDP) ? 1 : 0;
+            sk.listen = (req->kind == REQ_SOCKET_LISTEN || (req->n3 & SOCKF_LISTEN)) ? 1 : 0;
+            sk.tls = (req->n3 & SOCKF_TLS) ? 1 : 0;
+            sk.verify = (req->n3 & SOCKF_VERIFY_OFF) ? 0 : 1;
+            sk.transparent = (req->n3 & SOCKF_TRANSPARENT) ? 1 : 0;
+            sim_copy(sk.host, sizeof sk.host, req->extra);
+            if (req->path[0] != '\0') {
+                sim_copy(sk.ca, sizeof sk.ca, req->path);
+            } else {
+                sim_copy(sk.ca, sizeof sk.ca, s->cfg.tls_ca);
+            }
+            sim_copy(sk.cert, sizeof sk.cert, s->cfg.tls_cert);
+            sim_copy(sk.key, sizeof sk.key, s->cfg.tls_key);
+            op = req->kind == REQ_SOCKET_LISTEN ? SOCK_OP_LISTEN : SOCK_OP_OPEN;
         }
-        sim_copy(sk.cert, sizeof sk.cert, s->cfg.tls_cert);
-        sim_copy(sk.key, sizeof sk.key, s->cfg.tls_key);
-        st = sock_open_plan(&sk, &list);
+        st = tcp_exchange(op, &sk, send_data, send_len, got_buf, sizeof got_buf, &got);
         if (st != SIM_OK) {
-            emit(s, EV_ERROR, "Socket settings were rejected", NULL, 0, 0, 0);
+            const char *msg = "Socket settings were rejected";
+            if (op == SOCK_OP_SEND) {
+                msg = "Socket send was rejected";
+            } else if (op == SOCK_OP_CLOSE) {
+                msg = "Socket close was rejected";
+            }
+            emit(s, EV_ERROR, msg, NULL, 0, 0, 0);
             return;
         }
-        s->want_transparent = sk.transparent;
-        s->listen_note = sk.listen;
         tool_clear(s);
         if (sk.listen) {
             tool_line(s, sock_cgnat_note());
+            s->listen_note = 1;
         }
         if (sk.tls && !sk.verify) {
             tool_line(s, "TLS certificate checks are off for this connection");
         }
-        commands_reset(s);
-        adopt_list(s, &list, 60000);
-        begin_filled(s, ACT_SOCK);
+        if (got > 0) {
+            transcript_add(s, (const char *)got_buf, got);
+        }
+        emit(s, EV_SOCKET, s->listen_note ? sock_cgnat_note() : s->info.last_tool, NULL, 0, (int)got, 0);
+        s->listen_note = 0;
         return;
     }
     if (req->kind == REQ_AUDIO) {

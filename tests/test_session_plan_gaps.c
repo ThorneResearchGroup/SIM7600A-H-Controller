@@ -1,0 +1,603 @@
+#define _XOPEN_SOURCE 700
+
+#include <cmocka.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "sim7600/alloc.h"
+#include "sim7600/pdu.h"
+#include "sim7600/session.h"
+#include "sim7600/str.h"
+#include "sim7600/text.h"
+
+#include "session_fake.h"
+
+void session_plan_gaps(void **state) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    session *modem;
+    store *db;
+    sim_request req;
+    session_event ev;
+    session_info info;
+    store_message messages[8];
+    store_call calls[8];
+    cmd_list list;
+    char dir[] = "/tmp/sim7600-gaps-XXXXXX";
+    char db_path[256];
+    char small_path[256];
+    char big_path[256];
+    char number[SIM_NUM_MAX];
+    char hex[10][400];
+    pdu_message decoded;
+    const char *payload;
+    size_t payload_n = 0;
+    int count = 0;
+    int saw_data = 0;
+    int notifies = 0;
+    int i;
+    int64_t id = 0;
+    char *fsmem;
+    char *tran;
+    (void)state;
+    sim_alloc_reset();
+    assert_int_equal(at_number("12", number, sizeof number), SIM_DENIED);
+    assert_int_equal(dial_command("12", number, sizeof number), SIM_DENIED);
+    assert_int_equal(pdu_build_submits("12", "hello", 0, hex, &count), SIM_DENIED);
+    assert_int_equal(call_result("NO CARRIER", number, sizeof number), 1);
+    assert_string_equal(number, "ended");
+
+    config_init(&cfg);
+    sim_copy(cfg.apn, sizeof cfg.apn, "internet");
+    assert_int_equal(data_up_plan(&cfg, 0, &list), SIM_OK);
+    assert_non_null(strstr(list.cmd[list.n - 1], "QCRMCALL=1,1"));
+    assert_int_equal(data_up_plan(&cfg, 1, &list), SIM_OK);
+    assert_string_equal(list.cmd[list.n - 1], "AT+CGPADDR=1");
+    assert_int_equal(list_has(&list, "AT+NETOPEN"), 1);
+    assert_int_equal(data_up_plan(&cfg, 2, &list), SIM_OK);
+    assert_string_equal(list.cmd[list.n - 1], "AT+CGPADDR=1");
+    assert_int_equal(list_has(&list, "AT+CGACT=1,1"), 1);
+    assert_int_equal(data_down_plan(1, &list), SIM_OK);
+    assert_string_equal(list.cmd[0], "AT+NETCLOSE");
+    assert_int_equal(data_down_plan(2, &list), SIM_OK);
+    assert_string_equal(list.cmd[0], "AT+CGACT=0,1");
+
+    sim_copy(cfg.mail_smtp, sizeof cfg.mail_smtp, "smtp.example.com");
+    cfg.mail_smtp_port = 465;
+    sim_copy(cfg.mail_from, sizeof cfg.mail_from, "me@example.com");
+    cfg.mail_ssl = 0;
+    assert_int_equal(mail_send_plan(&cfg, "a@b.c", "Hi", "body", NULL, &list), SIM_OK);
+    assert_int_equal(list_has(&list, "AT+EMAILSSL=0"), 1);
+    cfg.mail_ssl = 1;
+    assert_int_equal(mail_send_plan(&cfg, "a@b.c", "Hi", "body", NULL, &list), SIM_OK);
+    assert_int_equal(list_has(&list, "AT+EMAILSSL=1"), 1);
+    cfg.mail_ssl = 2;
+    assert_int_equal(mail_send_plan(&cfg, "a@b.c", "Hi", "body", NULL, &list), SIM_OK);
+    assert_int_equal(list_has(&list, "AT+EMAILSSL=2"), 1);
+
+    assert_non_null(mkdtemp(dir));
+    snprintf(db_path, sizeof db_path, "%s/messenger.sqlite3", dir);
+    snprintf(small_path, sizeof small_path, "%s/note.txt", dir);
+    snprintf(big_path, sizeof big_path, "%s/big.bin", dir);
+    db = store_open(db_path);
+    assert_non_null(db);
+    assert_int_equal(store_add_message(db, "12", "in", "x", "2026-01-01T00:00:00Z", "received", 1, "", &id), SIM_OK);
+    assert_int_equal(pdu_build_submits("+15551212", "hello", 0, hex, &count), SIM_OK);
+    assert_int_equal(pdu_decode(hex[0], &decoded), SIM_OK);
+    assert_string_equal(decoded.number, "+15551212");
+
+    {
+        FILE *out = fopen(small_path, "wb");
+        int big;
+        assert_non_null(out);
+        assert_int_equal(fwrite("abc", 1, 3, out), 3);
+        fclose(out);
+        big = open(big_path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        assert_true(big >= 0);
+        assert_int_equal(ftruncate(big, 5242881), 0);
+        close(big);
+    }
+
+    memset(&fake, 0, sizeof fake);
+    sim_copy(fake.pdu, sizeof fake.pdu, hex[0]);
+    fake.plan = 1;
+    arm_platform(&io, &fake);
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    sim_copy(cfg.apn, sizeof cfg.apn, "internet");
+    modem = boot_modem(&fake, &io, &cfg, db, NULL);
+    session_info_copy(modem, &info);
+    assert_int_equal(info.caps.links, 10);
+    assert_int_equal(info.data_internal, 0);
+
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HTTP;
+    sim_copy(req.name, sizeof req.name, "GET");
+    sim_copy(req.extra, sizeof req.extra, "https://example.com");
+    expect_now(modem, &req, "Start the modem data stack first");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HTTP_CONSOLE;
+    sim_copy(req.text, sizeof req.text, "AT+HTTPINIT");
+    expect_now(modem, &req, "Start the modem data stack first");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_FTP;
+    req.n1 = FTP_LIST;
+    expect_now(modem, &req, "Start the modem data stack first");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_MAIL_SEND;
+    expect_now(modem, &req, "Start the modem data stack first");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_SOCKET_OPEN;
+    req.n2 = 80;
+    sim_copy(req.extra, sizeof req.extra, "example.com");
+    expect_now(modem, &req, "Start the modem data stack first");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_SOCKET_LISTEN;
+    req.n2 = 80;
+    expect_now(modem, &req, "Start the modem data stack first");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_SOCKET_SEND;
+    sim_copy(req.text, sizeof req.text, "hi");
+    expect_now(modem, &req, "Start the modem data stack first");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_SOCKET_CLOSE;
+    expect_now(modem, &req, "Start the modem data stack first");
+
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DATA_UP;
+    req.n1 = 1;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 80; i++) {
+        if (session_poll(modem, &ev) == 1 && strcmp(ev.text, "Disconnect the modem data stack first") == 0) {
+            assert_true(0);
+        }
+        session_info_copy(modem, &info);
+        if (info.data_internal) {
+            break;
+        }
+    }
+    session_info_copy(modem, &info);
+    assert_int_equal(info.data_up, 1);
+    assert_int_equal(info.data_internal, 1);
+    assert_non_null(strstr(fake.sent, "AT+NETOPEN\n"));
+    assert_non_null(strstr(fake.sent, "AT+CGPADDR=1\n"));
+
+    clear_sent(&fake);
+    fake.http_mode = 0;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HTTP;
+    sim_copy(req.name, sizeof req.name, "GET");
+    sim_copy(req.extra, sizeof req.extra, "https://example.com");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    assert_int_equal(pump_some(modem, 80, &ev, EV_HTTP, NULL), 1);
+    assert_non_null(strstr(fake.sent, "AT+HTTPINIT\n"));
+
+    fake.http_mode = 3;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    assert_int_equal(pump_some(modem, 80, &ev, EV_ERROR, "HTTP response could not be stored"), 1);
+    assert_string_equal(ev.text, "HTTP response could not be stored");
+    sim_alloc_reset();
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+    }
+
+    fake.http_mode = 1;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    assert_int_equal(pump_some(modem, 80, &ev, EV_HTTP, NULL), 1);
+    payload = session_payload(modem, &payload_n);
+    assert_non_null(payload);
+    assert_int_equal(payload_n, 10);
+    assert_memory_equal(payload, "helloworld", 10);
+
+    fake.http_mode = 2;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    assert_int_equal(pump_some(modem, 20000, &ev, EV_HTTP, NULL), 1);
+    assert_non_null(strstr(ev.text, "Choose a file"));
+    payload = session_payload(modem, &payload_n);
+    assert_non_null(payload);
+    assert_true(payload_n > (size_t)SIM_HTTP_SHOW);
+    assert_int_equal(payload[0], 'B');
+    assert_null(memchr(payload, '\n', payload_n));
+    fake.http_mode = 0;
+
+    sim_copy(cfg.ftp_host, sizeof cfg.ftp_host, "ftp.example.com");
+    cfg.ftp_port = 21;
+    sim_copy(cfg.mail_smtp, sizeof cfg.mail_smtp, "smtp.example.com");
+    cfg.mail_smtp_port = 465;
+    sim_copy(cfg.mail_from, sizeof cfg.mail_from, "me@example.com");
+    cfg.mail_ssl = 2;
+    session_set_config(modem, &cfg);
+
+    clear_sent(&fake);
+    fake.fsmem_mode = 0;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_FTP;
+    req.n1 = FTP_PUT;
+    sim_copy(req.path, sizeof req.path, small_path);
+    sim_copy(req.extra, sizeof req.extra, "note.txt");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    assert_int_equal(pump_some(modem, 80, &ev, EV_FTP, NULL), 1);
+    fsmem = strstr(fake.sent, "AT+FSMEM\n");
+    tran = strstr(fake.sent, "AT+CFTRANRX=");
+    assert_non_null(fsmem);
+    assert_non_null(tran);
+    assert_true(fsmem < tran);
+
+    clear_sent(&fake);
+    fake.fsmem_mode = 1;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    assert_int_equal(pump_some(modem, 40, &ev, EV_ERROR, "File is larger than the modem free space"), 1);
+    assert_string_equal(ev.text, "File is larger than the modem free space");
+    assert_null(strstr(fake.sent, "AT+CFTRANRX="));
+
+    clear_sent(&fake);
+    fake.fsmem_mode = 2;
+    sim_copy(req.path, sizeof req.path, big_path);
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    assert_int_equal(pump_some(modem, 40, &ev, EV_ERROR, "File is larger than the modem free space"), 1);
+    assert_null(strstr(fake.sent, "AT+CFTRANRX="));
+
+    clear_sent(&fake);
+    fake.fsmem_mode = 3;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    assert_int_equal(pump_some(modem, 40, &ev, EV_ERROR, "File is larger than the 5 MiB staging cap"), 1);
+    assert_string_equal(ev.text, "File is larger than the 5 MiB staging cap");
+
+    clear_sent(&fake);
+    fake.fsmem_mode = 2;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_MAIL_SEND;
+    sim_copy(req.extra, sizeof req.extra, "a@b.c");
+    sim_copy(req.name, sizeof req.name, "Hi");
+    sim_copy(req.text, sizeof req.text, "hi");
+    sim_copy(req.path, sizeof req.path, small_path);
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    assert_int_equal(pump_some(modem, 120, &ev, EV_MAIL, NULL), 1);
+    assert_non_null(strstr(fake.sent, "AT+EMAILSSL=2\n"));
+    fsmem = strstr(fake.sent, "AT+FSMEM\n");
+    tran = strstr(fake.sent, "AT+CFTRANRX=");
+    assert_non_null(fsmem);
+    assert_non_null(tran);
+    assert_true(fsmem < tran);
+
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_SAVE_CONTACT;
+    sim_copy(req.text, sizeof req.text, "+15551212");
+    sim_copy(req.name, sizeof req.name, "Ada");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    pump_some(modem, 10, NULL, 0, NULL);
+
+    notifies = 0;
+    sim_copy(fake.inject, sizeof fake.inject, "\r\nRING\r\n");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_VOLUME;
+    req.n1 = 3;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 30; i++) {
+        if (session_poll(modem, &ev) == 1 && ev.kind == EV_NOTIFY) {
+            notifies++;
+        }
+    }
+    assert_int_equal(notifies, 0);
+
+    notifies = 0;
+    sim_copy(fake.inject, sizeof fake.inject, "\r\n+CLIP: \"+15551212\",145,,,,0\r\n");
+    req.kind = REQ_VOLUME;
+    req.n1 = 3;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    memset(&ev, 0, sizeof ev);
+    for (i = 0; i < 30; i++) {
+        session_event got;
+        if (session_poll(modem, &got) == 1 && got.kind == EV_NOTIFY) {
+            notifies++;
+            ev = got;
+        }
+    }
+    assert_int_equal(notifies, 1);
+    assert_string_equal(ev.text, "Ada");
+    assert_string_equal(ev.extra, "+15551212");
+
+    sim_copy(fake.inject, sizeof fake.inject, "\r\nNO CARRIER\r\n");
+    req.kind = REQ_VOLUME;
+    req.n1 = 3;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 30; i++) {
+        session_poll(modem, &ev);
+    }
+    assert_true(session_calls(modem, calls, 8) >= 1);
+    assert_string_equal(calls[0].result, "missed");
+
+    sim_copy(fake.inject, sizeof fake.inject, "\r\nRING\r\n+CLIP: \"+15551212\",145,,,,0\r\n");
+    req.kind = REQ_VOLUME;
+    req.n1 = 3;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 30; i++) {
+        session_poll(modem, &ev);
+    }
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_ANSWER;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_state == 2) {
+            break;
+        }
+    }
+    session_info_copy(modem, &info);
+    assert_int_equal(info.call_state, 2);
+    assert_non_null(strstr(fake.sent, "ATA\n"));
+    assert_null(strstr(fake.sent, "AT+CPCMREG"));
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HANGUP;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+    }
+    count = session_calls(modem, calls, 8);
+    assert_true(count >= 2);
+    assert_string_equal(calls[count - 1].result, "answered");
+    assert_non_null(strstr(fake.sent, "AT+CHUP\n"));
+    assert_null(strstr(fake.sent, "AT+CPCMREG"));
+
+    sim_copy(fake.inject, sizeof fake.inject, "\r\nRING\r\n+CLIP: \"+15551212\",145,,,,0\r\n");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_VOLUME;
+    req.n1 = 3;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 30; i++) {
+        session_poll(modem, &ev);
+    }
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DECLINE;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+    }
+    count = session_calls(modem, calls, 8);
+    assert_string_equal(calls[count - 1].result, "declined");
+    assert_non_null(strstr(fake.sent, "AT+CHUP\n"));
+    assert_null(strstr(fake.sent, "AT+CPCMREG"));
+    clear_sent(&fake);
+    queue_text(&fake, "\r\nVOICE CALL: BEGIN\r\n");
+    for (i = 0; i < 20; i++) {
+        session_poll(modem, &ev);
+    }
+    assert_null(strstr(fake.sent, "AT+CPCMREG"));
+
+    sim_copy(fake.inject, sizeof fake.inject, "\r\nRING\r\n+CLIP: \"+15551212\",145,,,,0\r\n");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_VOLUME;
+    req.n1 = 3;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 30; i++) {
+        session_poll(modem, &ev);
+    }
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_ANSWER;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_state == 2) {
+            break;
+        }
+    }
+    sim_copy(fake.inject, sizeof fake.inject, "\r\nNO CARRIER\r\n");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_VOLUME;
+    req.n1 = 3;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+    }
+    count = session_calls(modem, calls, 8);
+    assert_string_equal(calls[count - 1].result, "answered");
+
+    notifies = 0;
+    sim_copy(fake.inject, sizeof fake.inject, "\r\n+CLIP: \"+15550001\",145,,,,0\r\n");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_VOLUME;
+    req.n1 = 3;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    memset(&ev, 0, sizeof ev);
+    for (i = 0; i < 30; i++) {
+        session_event got;
+        if (session_poll(modem, &got) == 1 && got.kind == EV_NOTIFY) {
+            notifies++;
+            ev = got;
+        }
+    }
+    assert_int_equal(notifies, 1);
+    assert_string_equal(ev.text, "+15550001");
+    assert_string_equal(ev.extra, "+15550001");
+
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_SEEN;
+    sim_copy(req.text, sizeof req.text, "+15551212");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    pump_some(modem, 10, NULL, 0, NULL);
+    notifies = 0;
+    snprintf(fake.inject, sizeof fake.inject, "\r\n+CMT: ,%d\r\n%s\r\n", (int)(strlen(fake.pdu) / 2), fake.pdu);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_VOLUME;
+    req.n1 = 3;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        if (session_poll(modem, &ev) == 1 && ev.kind == EV_NOTIFY) {
+            notifies++;
+        }
+    }
+    assert_int_equal(notifies, 0);
+
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_SEEN;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    pump_some(modem, 10, NULL, 0, NULL);
+    notifies = 0;
+    snprintf(fake.inject, sizeof fake.inject, "\r\n+CMT: ,%d\r\n%s\r\n", (int)(strlen(fake.pdu) / 2), fake.pdu);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_VOLUME;
+    req.n1 = 3;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    memset(&ev, 0, sizeof ev);
+    for (i = 0; i < 40; i++) {
+        session_event got;
+        if (session_poll(modem, &got) == 1 && got.kind == EV_NOTIFY) {
+            notifies++;
+            ev = got;
+        }
+    }
+    assert_int_equal(notifies, 1);
+    assert_string_equal(ev.text, "Ada");
+    assert_string_equal(ev.extra, "+15551212");
+
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_SYNC_SMS;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    assert_int_equal(pump_some(modem, 200, &ev, EV_REFRESH, "SMS sync finished"), 1);
+    assert_non_null(strstr(fake.sent, "AT+CMGD=4\n"));
+    assert_null(strstr(fake.sent, "AT+CMGD=9\n"));
+    assert_int_equal(session_messages(modem, "+15551212", messages, 8) > 0, 1);
+
+    clear_sent(&fake);
+    snprintf(fake.inject, sizeof fake.inject, "\r\n+CMTI: \"ME\",2\r\n");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_VOLUME;
+    req.n1 = 3;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 80 && strstr(fake.sent, "AT+CMGD=2\n") == NULL; i++) {
+        session_poll(modem, &ev);
+    }
+    assert_non_null(strstr(fake.sent, "AT+CMGD=2\n"));
+
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DATA_UP;
+    req.n1 = 0;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 100; i++) {
+        if (session_poll(modem, &ev) == 1 && strstr(ev.text, "Disconnect") != NULL) {
+            assert_string_equal(ev.text, "");
+        }
+        session_info_copy(modem, &info);
+        if (info.data_up && !info.data_internal && strstr(fake.sent, "AT$QCRMCALL=1,1\n") != NULL) {
+            break;
+        }
+    }
+    assert_non_null(strstr(fake.sent, "AT+NETCLOSE\n"));
+    fsmem = strstr(fake.sent, "AT+NETCLOSE\n");
+    tran = strstr(fake.sent, "AT$QCRMCALL=1,1\n");
+    assert_non_null(tran);
+    assert_true(fsmem < tran);
+    session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    fake.plan = 1;
+    fake.cip_mode = 1;
+    arm_platform(&io, &fake);
+    modem = boot_modem(&fake, &io, &cfg, db, NULL);
+    session_info_copy(modem, &info);
+    assert_int_equal(info.caps.links, 5);
+    session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    fake.plan = 1;
+    fake.cip_mode = 2;
+    fake.cipmux_range = 1;
+    arm_platform(&io, &fake);
+    modem = boot_modem(&fake, &io, &cfg, db, NULL);
+    session_info_copy(modem, &info);
+    assert_int_equal(info.caps.links, 10);
+    assert_non_null(strstr(fake.sent, "AT+CIPMUX?"));
+    session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    fake.plan = 1;
+    fake.stat_mode = 1;
+    arm_platform(&io, &fake);
+    saw_data = 0;
+    modem = boot_modem(&fake, &io, &cfg, db, &saw_data);
+    session_info_copy(modem, &info);
+    assert_int_equal(saw_data, 1);
+    assert_int_equal(info.data_up, 1);
+    assert_int_equal(info.data_internal, 0);
+    session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    fake.plan = 1;
+    fake.stat_mode = 2;
+    arm_platform(&io, &fake);
+    saw_data = 0;
+    modem = boot_modem(&fake, &io, &cfg, db, &saw_data);
+    session_info_copy(modem, &info);
+    assert_int_equal(saw_data, 1);
+    assert_int_equal(info.data_up, 1);
+    assert_int_equal(info.data_internal, 1);
+    assert_non_null(strstr(fake.sent, "AT+NETOPEN?\n"));
+    session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    fake.plan = 1;
+    fake.net_mode = 1;
+    fake.stat_mode = 3;
+    arm_platform(&io, &fake);
+    saw_data = 0;
+    modem = boot_modem(&fake, &io, &cfg, db, &saw_data);
+    session_info_copy(modem, &info);
+    assert_int_equal(info.data_internal, 1);
+    assert_non_null(strstr(fake.sent, "AT+CGACT?\n"));
+    assert_null(strstr(fake.sent, "AT+NETOPEN?\n"));
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DATA_UP;
+    req.n1 = 1;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 80; i++) {
+        session_poll(modem, &ev);
+    }
+    assert_non_null(strstr(fake.sent, "AT+CGACT=1,1\n"));
+    assert_non_null(strstr(fake.sent, "AT+CGPADDR=1\n"));
+    assert_null(strstr(fake.sent, "AT+NETOPEN\n"));
+    session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    fake.plan = 1;
+    fake.net_mode = 2;
+    arm_platform(&io, &fake);
+    modem = boot_modem(&fake, &io, &cfg, db, NULL);
+    assert_non_null(strstr(fake.sent, "AT$QCRMCALL?\n"));
+    assert_null(strstr(fake.sent, "AT+NETOPEN?\n"));
+    assert_null(strstr(fake.sent, "AT+CGACT?\n"));
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DATA_UP;
+    req.n1 = 1;
+    expect_now(modem, &req, "This modem does not support that tool");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DATA_UP;
+    req.n1 = 0;
+    clear_sent(&fake);
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+    }
+    assert_non_null(strstr(fake.sent, "AT$QCRMCALL=1,1\n"));
+    session_free(modem);
+    store_close(db);
+    unlink(small_path);
+    unlink(big_path);
+    unlink(db_path);
+    rmdir(dir);
+}

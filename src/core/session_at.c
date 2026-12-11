@@ -1050,6 +1050,17 @@ static void on_error(session *s, const at_event *ev) {
             go_ready(s);
             return;
         }
+        /* ERROR, CME/CMS, and timeout are not call finals. Close a pending or unanswered call. */
+        if (s->call_result_pending[0] != '\0') {
+            finish_call(s, s->call_result_pending);
+            go_ready(s);
+            return;
+        }
+        if (!s->info.call_answered && (s->info.call_state == 1 || s->info.call_state == 3)) {
+            finish_call(s, "failed");
+            go_ready(s);
+            return;
+        }
     }
     emit(s, EV_ERROR, text, NULL, ev->code, 0, 0);
     free_stage(s);

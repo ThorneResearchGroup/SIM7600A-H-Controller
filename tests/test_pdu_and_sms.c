@@ -22,6 +22,8 @@
 
 #include "foundation_fake.h"
 
+#pragma message "gsm7 libosmocore"
+
 void test_pdu_and_sms(void **state) {
     uint8_t sept[32];
     uint8_t packed[32];

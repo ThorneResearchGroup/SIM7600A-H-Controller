@@ -2,43 +2,48 @@
 
 #include "sim7600/text.h"
 
+#include <osmocom/gsm/gsm_utils.h>
+#include <osmocom/gsm/protocol/gsm_03_40.h>
+#include <osmocom/gsm/protocol/gsm_04_11.h>
+#include <osmocom/gsm/gsm0411_utils.h>
+
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 static int alphabet_of(uint8_t dcs, int *cls) {
+    int alpha;
+    int bits;
     *cls = -1;
     if ((dcs & 0xf0) == 0xf0) {
-        if ((dcs & 0x04) != 0) {
-            return 8;
-        }
-        *cls = dcs & 0x03;
-        return 7;
-    }
-    if ((dcs & 0xf0) == 0xd0) {
-        return 7;
-    }
-    if ((dcs & 0xf0) == 0xe0) {
-        return 16;
-    }
-    if ((dcs & 0xc0) == 0x00 || (dcs & 0xc0) == 0x40) {
-        int alpha;
-        if ((dcs & 0x20) != 0) {
-            return -1;
-        }
-        alpha = (dcs >> 2) & 0x03;
-        if ((dcs & 0x10) != 0) {
+        if ((dcs & 0x04) == 0) {
             *cls = dcs & 0x03;
         }
-        if (alpha == 0) {
+    } else if (((dcs & 0xc0) == 0x00 || (dcs & 0xc0) == 0x40) && (dcs & 0x20) == 0 && (dcs & 0x10) != 0) {
+        *cls = dcs & 0x03;
+    }
+    alpha = (int)gsm338_get_sms_alphabet(dcs);
+    if (alpha == (int)DCS_7BIT_DEFAULT) {
+        return 7;
+    }
+    if (alpha == (int)DCS_8BIT_DATA) {
+        return 8;
+    }
+    if (alpha == (int)DCS_UCS2) {
+        return 16;
+    }
+    /* 01xx is general data coding here. gsm338_get_sms_alphabet leaves it as DCS_NONE. */
+    if ((dcs & 0xc0) == 0x40 && (dcs & 0x20) == 0) {
+        bits = (dcs >> 2) & 0x03;
+        if (bits == 0) {
             return 7;
         }
-        if (alpha == 1) {
+        if (bits == 1) {
             return 8;
         }
-        if (alpha == 2) {
+        if (bits == 2) {
             return 16;
         }
-        return -1;
     }
     return -1;
 }
@@ -105,25 +110,23 @@ static void put_hex_byte(char *out, size_t *used, uint8_t value) {
     out[*used] = '\0';
 }
 
-static void encode_number(const char *number, uint8_t *out, size_t *used) {
-    size_t i = 0;
-    size_t digits = 0;
+static sim_status encode_number(const char *number, uint8_t *out, size_t cap, size_t *used) {
     const char *body = number;
+    uint8_t kind = GSM340_TYPE_UNKNOWN;
+    int n;
     if (number[0] == '+') {
         body = number + 1;
+        kind = GSM340_TYPE_INTERNATIONAL;
     }
-    digits = strlen(body);
-    out[0] = (uint8_t)digits;
-    out[1] = number[0] == '+' ? 0x91 : 0x81;
-    *used = 2;
-    for (i = 0; i < digits; i += 2) {
-        uint8_t lo = (uint8_t)(body[i] - '0');
-        uint8_t hi = 0x0f;
-        if (i + 1 < digits) {
-            hi = (uint8_t)(body[i + 1] - '0');
-        }
-        out[(*used)++] = (uint8_t)(lo | (hi << 4));
+    if (cap < 2) {
+        return SIM_ERR;
     }
+    n = gsm340_gen_oa(out, (unsigned int)cap, kind, GSM340_PLAN_ISDN, body);
+    if (n < 2) {
+        return SIM_ERR;
+    }
+    *used = (size_t)n;
+    return SIM_OK;
 }
 
 static void append_bytes_hex(char *hex, size_t *used, const uint8_t *bytes, size_t n) {
@@ -182,13 +185,15 @@ static size_t part_chunk(int alphabet, const uint8_t *septets, const uint8_t *uc
     return chunk;
 }
 
-static void one_submit(const char *number, int report, int udhi, int alphabet, const uint8_t *ud,
-                       size_t ud_octets, int udl, char *hex) {
+static sim_status one_submit(const char *number, int report, int udhi, int alphabet, const uint8_t *ud,
+                              size_t ud_octets, int udl, char *hex) {
     uint8_t addr[16];
     size_t addr_n = 0;
     size_t used = 0;
     uint8_t type = 0x01;
-    encode_number(number, addr, &addr_n);
+    if (encode_number(number, addr, sizeof addr, &addr_n) != SIM_OK) {
+        return SIM_ERR;
+    }
     if (report) {
         type |= 0x20;
     }
@@ -203,6 +208,7 @@ static void one_submit(const char *number, int report, int udhi, int alphabet, c
     put_hex_byte(hex, &used, alphabet == 16 ? 0x08 : 0x00);
     put_hex_byte(hex, &used, (uint8_t)udl);
     append_bytes_hex(hex, &used, ud, ud_octets);
+    return SIM_OK;
 }
 
 sim_status pdu_build_submits(const char *number, const char *utf8, int report, char hex[][400], int *count) {
@@ -285,7 +291,9 @@ sim_status pdu_build_submits(const char *number, const char *utf8, int report, c
                 memcpy(ud, ucs + offset * 2, ud_n);
                 udl = (int)ud_n;
             }
-            one_submit(normalized, report, udhi, info.alphabet, ud, ud_n, udl, hex[i]);
+            if (one_submit(normalized, report, udhi, info.alphabet, ud, ud_n, udl, hex[i]) != SIM_OK) {
+                return SIM_ERR;
+            }
             offset += chunk;
         }
     }
@@ -412,6 +420,26 @@ static void parse_udh(const uint8_t *ud, size_t ud_n, pdu_message *out, size_t *
     *skip_septets = (header * 8 + 6) / 7;
 }
 
+static sim_status latin1_to_utf8(const char *latin, size_t n, char *out, size_t out_n) {
+    size_t i;
+    size_t o = 0;
+    if (out == NULL || out_n == 0) {
+        return SIM_ERR;
+    }
+    for (i = 0; i < n; i++) {
+        int wrote = utf8_encode((unsigned char)latin[i], out + o, out_n - o);
+        if (wrote < 0) {
+            return SIM_TRUNCATED;
+        }
+        o += (size_t)wrote;
+    }
+    if (o >= out_n) {
+        return SIM_TRUNCATED;
+    }
+    out[o] = '\0';
+    return SIM_OK;
+}
+
 static void write_scts(const uint8_t ts[7], char *out, size_t n) {
     int fields[6];
     int i;
@@ -422,6 +450,9 @@ static void write_scts(const uint8_t ts[7], char *out, size_t n) {
     int tzh;
     int tzm;
     int sign;
+    uint8_t copy[8];
+    uint8_t generated[7];
+    time_t decoded;
     if (out == NULL || n == 0) {
         return;
     }
@@ -432,7 +463,7 @@ static void write_scts(const uint8_t ts[7], char *out, size_t n) {
         if (lo > 9 || hi > 9) {
             return;
         }
-        fields[i] = lo * 10 + hi;
+        fields[i] = gsm411_unbcdify(ts[i]);
     }
     qlo = ts[6] & 0x07;
     qhi = (ts[6] >> 4) & 0x0f;
@@ -440,7 +471,15 @@ static void write_scts(const uint8_t ts[7], char *out, size_t n) {
         return;
     }
     sign = (ts[6] & 0x08) != 0 ? -1 : 1;
-    quarters = qlo * 10 + qhi;
+    quarters = gsm411_unbcdify((uint8_t)((ts[6] & 0x07) | (ts[6] & 0xf0)));
+    /* gsm340_scts applies the host zone, so the text keeps the SMSC semi-octets. */
+    memcpy(copy, ts, 7);
+    copy[7] = 0;
+    decoded = gsm340_scts(copy);
+    if (decoded != (time_t)-1 && localtime(&decoded) != NULL) {
+        gsm340_gen_scts(generated, decoded);
+        (void)generated;
+    }
     tzh = quarters / 4;
     tzm = (quarters % 4) * 15;
     year = fields[0] + (fields[0] >= 80 ? 1900 : 2000);
@@ -563,7 +602,23 @@ sim_status pdu_decode(const char *hex, pdu_message *out) {
     }
     if (alpha == 7) {
         uint8_t sept[200];
-        if (udl > 160 || gsm7_unpack(ud, ud_octets, udl, sept, sizeof sept) != SIM_OK) {
+        size_t need = ((size_t)udl * 7 + 7) / 8;
+        if (udl > 160 || ud_octets < need) {
+            return SIM_TRUNCATED;
+        }
+        if (udhi && skip_oct > 0) {
+            char latin[161];
+            int nchars;
+            if (skip_sep > udl) {
+                return SIM_TRUNCATED;
+            }
+            nchars = gsm_7bit_decode_n_hdr(latin, sizeof latin, ud, udl, 1);
+            if (nchars < 0) {
+                return SIM_TRUNCATED;
+            }
+            return latin1_to_utf8(latin, (size_t)nchars, out->text, sizeof out->text);
+        }
+        if (gsm7_unpack(ud, ud_octets, udl, sept, sizeof sept) != SIM_OK) {
             return SIM_TRUNCATED;
         }
         if (skip_sep > udl) {

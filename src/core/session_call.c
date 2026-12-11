@@ -497,6 +497,35 @@ static void set_pcm_hz(session *s, int hz) {
     }
 }
 
+static void drop_script_at(session *s, int index) {
+    int j;
+    if (index < 0 || index >= s->script_n) {
+        return;
+    }
+    for (j = index; j + 1 < s->script_n; j++) {
+        s->script[j] = s->script[j + 1];
+    }
+    s->script_n--;
+    memset(&s->script[s->script_n], 0, sizeof s->script[0]);
+}
+
+/* +CPCMFRM: 1 is already 16 kHz. Bandwidth 0 keeps that rate; CPCMFRM=0 cannot. */
+static void follow_16khz_script(session *s) {
+    int i;
+    for (i = s->script_i + 1; i < s->script_n;) {
+        if (sim_eq(s->script[i].cmd, "AT+CPCMBANDWIDTH=1,1")) {
+            sim_copy(s->script[i].cmd, sizeof s->script[i].cmd, "AT+CPCMBANDWIDTH=0,0");
+            i++;
+            continue;
+        }
+        if (sim_eq(s->script[i].cmd, pcm_frm_command())) {
+            drop_script_at(s, i);
+            continue;
+        }
+        i++;
+    }
+}
+
 static int pcm_frm_line_value(const char *line) {
     const char *p;
     char *end = NULL;
@@ -537,9 +566,14 @@ int note_pcm_frm_line(session *s, const char *line) {
     if (value < 0) {
         return 0;
     }
-    /* +CPCMFRM: 1 is 16 kHz and is not kept. The call stays on the 8 kHz script. */
-    s->pcm_saw_16 = 0;
+    /* Stay at 8000 until AT+CPCMBANDWIDTH=0,0 returns OK. */
     set_pcm_hz(s, 8000);
+    if (value == 1) {
+        s->pcm_saw_16 = 1;
+        follow_16khz_script(s);
+        return 1;
+    }
+    s->pcm_saw_16 = 0;
     return 1;
 }
 
@@ -549,9 +583,16 @@ void note_pcm_query_ok(session *s) {
         return;
     }
     cmd = s->script[s->script_i].cmd;
+    if (sim_eq(cmd, "AT+CPCMBANDWIDTH=0,0")) {
+        if (s->pcm_saw_16) {
+            set_pcm_hz(s, 16000);
+        }
+        return;
+    }
     if (!sim_eq(cmd, "AT+CPCMFRM?")) {
         return;
     }
+    /* A 16 kHz answer waits for the bandwidth OK. Anything else stays at 8000. */
     if (!s->pcm_saw_16) {
         set_pcm_hz(s, 8000);
     }
@@ -568,7 +609,12 @@ int pcm_setup_error_advances(session *s) {
         set_pcm_hz(s, 8000);
         return 1;
     }
-    if (sim_eq(cmd, "AT+CPCMBANDWIDTH=0,0") || sim_eq(cmd, "AT+CPCMBANDWIDTH=1,1") || sim_eq(cmd, pcm_frm_command())) {
+    if (sim_eq(cmd, "AT+CPCMBANDWIDTH=0,0")) {
+        s->pcm_saw_16 = 0;
+        set_pcm_hz(s, 8000);
+        return 1;
+    }
+    if (sim_eq(cmd, "AT+CPCMBANDWIDTH=1,1") || sim_eq(cmd, pcm_frm_command())) {
         return 1;
     }
     return 0;
@@ -761,12 +807,17 @@ int session_pcm_uplink(session *s, int *peak) {
             memset(cap, 0, (size_t)frame_n);
         }
     }
-    /* A short write is retried. One empty write is retried; the next empty write returns. */
+    /* Each modem write is at most 320 bytes. A short write is retried. One empty write is retried; the next empty write returns. */
     {
         int zeros = 0;
         while (off < (size_t)frame_n) {
-            int wrote = s->io.serial_write(s->io.ctx, s->pcm_fd, cap + off, (size_t)frame_n - off);
-            if (wrote < 0 || (size_t)wrote > (size_t)frame_n - off) {
+            size_t ask = (size_t)frame_n - off;
+            int wrote;
+            if (ask > 320u) {
+                ask = 320u;
+            }
+            wrote = s->io.serial_write(s->io.ctx, s->pcm_fd, cap + off, ask);
+            if (wrote < 0 || (size_t)wrote > ask) {
                 if (peak != NULL) {
                     *peak = pcm_sample_peak(cap, off);
                 }

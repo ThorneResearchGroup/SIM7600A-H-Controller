@@ -375,6 +375,9 @@ int fake_write(void *ctx, int fd, const void *data, size_t n) {
                 }
             }
             fake->pcm_to_modem += (int)take;
+            if ((int)take > fake->pcm_write_max) {
+                fake->pcm_write_max = (int)take;
+            }
             if (fake->pcm_acc_n == frame_n) {
                 memcpy(fake->pcm_last, fake->pcm_acc, (size_t)frame_n);
                 fake->pcm_last_n = frame_n;

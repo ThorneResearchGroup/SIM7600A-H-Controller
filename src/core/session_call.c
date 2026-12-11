@@ -287,7 +287,10 @@ static void begin_ceer(session *s, const char *stored) {
 
 void apply_unsolicited_call(session *s, const char *result) {
     const char *stored = result;
-    if (sim_eq(result, "ended") && (s->info.call_answered || s->info.call_state == 2)) {
+    /* Decline and hangup store the result before CHUP. Do not replace it. */
+    if (s->call_result_pending[0] != '\0') {
+        stored = s->call_result_pending;
+    } else if (sim_eq(result, "ended") && (s->info.call_answered || s->info.call_state == 2)) {
         stored = "answered";
     } else if (sim_eq(result, "ended") && s->info.call_state == 1 && !s->info.call_answered) {
         stored = "missed";

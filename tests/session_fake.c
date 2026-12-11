@@ -170,6 +170,16 @@ static int inject_held(const fake_io *fake) {
 }
 
 void reply_for(fake_io *fake, const char *cmd) {
+    if (fake->next_error) {
+        fake->next_error = 0;
+        queue_text(fake, "\r\nERROR\r\n");
+        return;
+    }
+    if (fake->next_no_carrier) {
+        fake->next_no_carrier = 0;
+        queue_text(fake, "\r\nNO CARRIER\r\n");
+        return;
+    }
     if (strncmp(cmd, "AT+HTTPACTION=", 14) == 0) {
         int action = atoi(cmd + 14);
         char buf[96];

@@ -579,6 +579,73 @@ void session_plan_gaps(void **state) {
     }
     assert_int_equal(info.call_state, 0);
 
+    clear_sent(&fake);
+    fake.next_error = 1;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DIAL;
+    sim_copy(req.text, sizeof req.text, "+15550115");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_state == 0 && strstr(fake.sent, "ATD+15550115;\n") != NULL) {
+            break;
+        }
+    }
+    session_info_copy(modem, &info);
+    assert_int_equal(info.call_state, 0);
+    count = session_calls(modem, calls, 16);
+    assert_string_equal(calls[count - 1].result, "failed");
+    clear_sent(&fake);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DIAL;
+    sim_copy(req.text, sizeof req.text, "+15550116");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        if (strstr(fake.sent, "ATD+15550116;\n") != NULL) {
+            break;
+        }
+    }
+    assert_non_null(strstr(fake.sent, "ATD+15550116;\n"));
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HANGUP;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_state == 0 && strstr(fake.sent, "AT+CHUP\n") != NULL) {
+            break;
+        }
+    }
+    assert_int_equal(info.call_state, 0);
+
+    sim_copy(fake.inject, sizeof fake.inject, "\r\nRING\r\n+CLIP: \"+15551212\",145,,,,0\r\n");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_VOLUME;
+    req.n1 = 3;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 30; i++) {
+        session_poll(modem, &ev);
+    }
+    clear_sent(&fake);
+    fake.next_no_carrier = 1;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DECLINE;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 40; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.call_state == 0 && strstr(fake.sent, "AT+CHUP\n") != NULL) {
+            break;
+        }
+    }
+    session_info_copy(modem, &info);
+    assert_int_equal(info.call_state, 0);
+    count = session_calls(modem, calls, 16);
+    assert_string_equal(calls[count - 1].result, "declined");
+    printf("call failure clears\n");
+
     memset(&req, 0, sizeof req);
     req.kind = REQ_SEEN;
     sim_copy(req.text, sizeof req.text, "+15551212");

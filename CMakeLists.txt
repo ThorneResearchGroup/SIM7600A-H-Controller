@@ -138,12 +138,29 @@ target_link_options(test_platform PRIVATE
     -Wl,--wrap=pa_context_connect)
 add_test(NAME test_platform COMMAND test_platform)
 
-add_executable(sim7600-messenger src/ui/main.c src/ui/app.c)
+add_executable(sim7600-messenger
+    src/ui/main.c
+    src/ui/app_widgets.c
+    src/ui/app_request.c
+    src/ui/app_chat.c
+    src/ui/app_photo.c
+    src/ui/app_call.c
+    src/ui/app_contacts.c
+    src/ui/app_forward.c
+    src/ui/app_data.c
+    src/ui/app_gps.c
+    src/ui/app_ussd.c
+    src/ui/app_socket.c
+    src/ui/app_http.c
+    src/ui/app_ftp.c
+    src/ui/app_mail.c
+    src/ui/app_settings.c
+    src/ui/app_shell.c)
 target_link_libraries(sim7600-messenger PRIVATE sim7600_platform PkgConfig::GTK4)
 target_compile_options(sim7600-messenger PRIVATE -Wno-cast-function-type)
 sim7600_instrument(sim7600-messenger)
 
-add_executable(test_photo_row tests/test_photo_row.c src/ui/app.c)
+add_executable(test_photo_row tests/test_photo_row.c src/ui/app_photo.c)
 target_include_directories(test_photo_row PRIVATE src/ui)
 target_link_libraries(test_photo_row PRIVATE sim7600_platform PkgConfig::GTK4)
 target_compile_options(test_photo_row PRIVATE -Wno-cast-function-type)

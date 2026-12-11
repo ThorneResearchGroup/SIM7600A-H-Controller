@@ -1,5 +1,7 @@
 #include "sim7600/mm.h"
 
+#include "sim7600/str.h"
+
 #include <libmm-glib.h>
 #include <string.h>
 
@@ -44,13 +46,98 @@ int mm_reset_ok(const char *text) {
 }
 
 sim_status mm_argv(int which, const char *device, char *arg, size_t arg_n, char **argv, int argv_n) {
-    (void)which;
-    (void)device;
-    (void)arg;
-    (void)arg_n;
-    (void)argv;
-    (void)argv_n;
-    return SIM_ERR;
+    size_t prefix = sizeof "--inhibit-device=" - 1;
+    size_t len;
+    int need = 5;
+    if (arg == NULL) {
+        return SIM_ERR;
+    }
+    if (argv == NULL) {
+        return SIM_ERR;
+    }
+    if (arg_n == 0) {
+        return SIM_ERR;
+    }
+    if (device == NULL) {
+        return SIM_ERR;
+    }
+    if (device[0] == '\0') {
+        return SIM_ERR;
+    }
+    if (which != 0) {
+        if (which != 1) {
+            return SIM_ERR;
+        }
+    }
+    if (which == 0) {
+        need = 3;
+    }
+    if (argv_n < need) {
+        return SIM_ERR;
+    }
+    len = strlen(device);
+    if (len + prefix + 1 > arg_n) {
+        return SIM_ERR;
+    }
+    memcpy(arg, "--inhibit-device=", prefix);
+    memcpy(arg + prefix, device, len + 1);
+    if (which == 0) {
+        argv[0] = "mmcli";
+        argv[1] = arg;
+        argv[2] = NULL;
+        return SIM_OK;
+    }
+    argv[0] = "sudo";
+    argv[1] = "-n";
+    argv[2] = "mmcli";
+    argv[3] = arg;
+    argv[4] = NULL;
+    return SIM_OK;
+}
+
+static const char *signal_name(int sig) {
+    if (sig == MM_SIGTERM) {
+        return "TERM";
+    }
+    if (sig == MM_SIGKILL) {
+        return "KILL";
+    }
+    return "INT";
+}
+
+static void sudo_signal(const platform *io, int pid, int sig) {
+    char text[32];
+    char *argv[7];
+    int hpid = -1;
+    int hfd = -1;
+    int status = 0;
+    if (io->spawn == NULL) {
+        return;
+    }
+    sim_fmt(text, sizeof text, "%d", pid);
+    argv[0] = "sudo";
+    argv[1] = "-n";
+    argv[2] = "kill";
+    argv[3] = "-s";
+    argv[4] = (char *)signal_name(sig);
+    argv[5] = text;
+    argv[6] = NULL;
+    if (io->spawn(io->ctx, (char *const *)argv, &hpid, &hfd) != 0) {
+        return;
+    }
+    if (hfd >= 0 && io->close_fd != NULL) {
+        io->close_fd(io->ctx, hfd);
+    }
+    if (hpid >= 0 && io->wait_pid != NULL) {
+        io->wait_pid(io->ctx, hpid, 1000, &status);
+    }
+}
+
+static void signal_inhibit(const platform *io, int pid, int sig) {
+    int rc = io->signal_pid(io->ctx, pid, sig);
+    if (rc == -1) {
+        sudo_signal(io, pid, sig);
+    }
 }
 
 static void stop_process(const platform *io, int pid, int fd) {
@@ -66,18 +153,18 @@ static void stop_process(const platform *io, int pid, int fd) {
     if (io->signal_pid == NULL) {
         return;
     }
-    io->signal_pid(io->ctx, pid, MM_SIGINT);
+    signal_inhibit(io, pid, MM_SIGINT);
     if (io->wait_pid == NULL) {
         return;
     }
     if (io->wait_pid(io->ctx, pid, 2000, &status) == 0) {
         return;
     }
-    io->signal_pid(io->ctx, pid, MM_SIGTERM);
+    signal_inhibit(io, pid, MM_SIGTERM);
     if (io->wait_pid(io->ctx, pid, 1000, &status) == 0) {
         return;
     }
-    io->signal_pid(io->ctx, pid, MM_SIGKILL);
+    signal_inhibit(io, pid, MM_SIGKILL);
     io->wait_pid(io->ctx, pid, 1000, &status);
 }
 
@@ -107,7 +194,51 @@ static int pull_until(const platform *io, int fd, char *buf, size_t cap, int (*h
     return 0;
 }
 
+static int attempt_inhibit(const platform *io, int which, const char *device, mm_lease *out) {
+    char arg[sizeof "--inhibit-device=" - 1 + SIM_PATH_MAX];
+    char *argv[5];
+    char buf[1024];
+    int pid = -1;
+    int fd = -1;
+    if (mm_argv(which, device, arg, sizeof arg, argv, 5) != SIM_OK) {
+        return -1;
+    }
+    if (io->spawn(io->ctx, (char *const *)argv, &pid, &fd) != 0 || pid < 0 || fd < 0) {
+        stop_process(io, pid, fd);
+        return 0;
+    }
+    if (pull_until(io, fd, buf, sizeof buf, mm_inhibited)) {
+        out->pid = pid;
+        out->fd = fd;
+        out->held = 1;
+        return 1;
+    }
+    stop_process(io, pid, fd);
+    return 0;
+}
+
+static void clear_stale(const platform *io, const char *device) {
+    char arg[sizeof "--inhibit-device=" - 1 + SIM_PATH_MAX];
+    char *argv[6];
+    int pid = -1;
+    int fd = -1;
+    if (mm_argv(1, device, arg, sizeof arg, argv, 5) != SIM_OK) {
+        return;
+    }
+    argv[2] = "pkill";
+    argv[3] = "-f";
+    argv[4] = arg;
+    argv[5] = NULL;
+    if (io->spawn(io->ctx, (char *const *)argv, &pid, &fd) != 0) {
+        stop_process(io, pid, fd);
+        return;
+    }
+    stop_process(io, pid, fd);
+}
+
 sim_status mm_claim(const platform *io, const char *device, mm_lease *out) {
+    int which;
+    int got;
     if (out == NULL) {
         return SIM_ERR;
     }
@@ -123,8 +254,24 @@ sim_status mm_claim(const platform *io, const char *device, mm_lease *out) {
     if (device[0] == '\0') {
         return SIM_ERR;
     }
-    out->held = 1;
-    return SIM_OK;
+    if (io->spawn == NULL || io->read_fd == NULL || io->signal_pid == NULL || io->wait_pid == NULL) {
+        return SIM_ERR;
+    }
+    for (which = 0; which < 2; which++) {
+        got = attempt_inhibit(io, which, device, out);
+        if (got < 0) {
+            return SIM_ERR;
+        }
+        if (got == 1) {
+            return SIM_OK;
+        }
+    }
+    clear_stale(io, device);
+    got = attempt_inhibit(io, 1, device, out);
+    if (got == 1) {
+        return SIM_OK;
+    }
+    return SIM_ERR;
 }
 
 sim_status mm_reset(const platform *io) {
@@ -186,6 +333,7 @@ sim_status mm_reset(const platform *io) {
 }
 
 void mm_release(const platform *io, mm_lease *lease) {
+    int pid;
     int fd;
     if (lease == NULL) {
         return;
@@ -193,6 +341,7 @@ void mm_release(const platform *io, mm_lease *lease) {
     if (lease->held == 0) {
         return;
     }
+    pid = lease->pid;
     fd = lease->fd;
     lease->held = 0;
     lease->pid = -1;
@@ -200,13 +349,7 @@ void mm_release(const platform *io, mm_lease *lease) {
     if (io == NULL) {
         return;
     }
-    if (fd < 0) {
-        return;
-    }
-    if (io->close_fd == NULL) {
-        return;
-    }
-    io->close_fd(io->ctx, fd);
+    stop_process(io, pid, fd);
 }
 
 static sim_status keep_text(char *dst, size_t dst_n, const char *src) {

@@ -22,6 +22,8 @@
 
 #include "foundation_fake.h"
 
+static int corrupt_pages_after_first(const char *path);
+
 int exec_sql(const char *path, const char *sql) {
     sqlite3 *raw = NULL;
     char *err = NULL;
@@ -63,6 +65,7 @@ void foundation_store_edges(void **state) {
     store_close(db);
     remove(path);
     snprintf(path, sizeof path, "%s/mig.sqlite3.bak", dir);
+    assert_int_equal(access(path, F_OK), 0);
     remove(path);
 
     snprintf(path, sizeof path, "%s/old.sqlite3", dir);
@@ -72,6 +75,7 @@ void foundation_store_edges(void **state) {
     store_close(db);
     remove(path);
     snprintf(path, sizeof path, "%s/old.sqlite3.bak", dir);
+    assert_int_equal(access(path, F_OK), 0);
     remove(path);
 
     snprintf(path, sizeof path, "%s/ro.sqlite3", dir);
@@ -100,12 +104,13 @@ void foundation_store_edges(void **state) {
         assert_int_equal(fwrite("not-a-sqlite-database", 1, 21, gf), 21);
         fclose(gf);
     }
-    db = store_open(path);
-    if (db != NULL) {
-        store_close(db);
+    assert_null(store_open(path));
+    assert_int_equal(access(path, F_OK), 0);
+    {
+        char bak[520];
+        snprintf(bak, sizeof bak, "%s.bak", path);
+        assert_int_not_equal(access(bak, F_OK), 0);
     }
-    remove(path);
-    snprintf(path, sizeof path, "%s/garbage.sqlite3.bak", dir);
     remove(path);
 
     snprintf(path, sizeof path, "%s/empty.sqlite3", dir);
@@ -136,7 +141,14 @@ void foundation_store_edges(void **state) {
         "CREATE TRIGGER abort_msg BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'no'); END;"), 0);
     db = store_open(path);
     assert_non_null(db);
-    assert_int_equal(store_add_message(db, "+15551212", "in", "x", "2026-01-01T00:00:00Z", "received", 1, "", &id), SIM_ERR);
+    assert_int_equal(store_save_contact(db, "+15551212", "Ada", "2026-01-01T00:00:00Z"), SIM_OK);
+    assert_int_equal(store_add_message(db, "+15551212", "in", "x", "2026-01-02T00:00:00Z", "received", 1, "", &id), SIM_ERR);
+    assert_int_equal(store_contacts(db, contacts, 2), 1);
+    assert_string_equal(contacts[0].name, "Ada");
+    assert_string_equal(contacts[0].updated, "2026-01-01T00:00:00Z");
+    assert_int_equal(store_add_message(db, "+15559999", "in", "x", "2026-01-02T00:00:00Z", "received", 1, "", &id), SIM_ERR);
+    assert_int_equal(store_contacts(db, contacts, 2), 1);
+    assert_string_equal(contacts[0].number, "+15551212");
     store_close(db);
     remove(path);
 
@@ -216,7 +228,136 @@ void foundation_store_edges(void **state) {
     assert_int_equal(store_set_query_only(db, 0), SIM_OK);
     store_close(db);
     remove(path);
+
+    snprintf(path, sizeof path, "%s/v3.sqlite3", dir);
+    assert_int_equal(exec_sql(path,
+        "PRAGMA user_version=3;"
+        "CREATE TABLE messages(id INTEGER PRIMARY KEY, peer TEXT, image TEXT NOT NULL DEFAULT '');"), 0);
+    db = store_open(path);
+    assert_non_null(db);
+    store_close(db);
+    assert_int_not_equal(access(path, F_OK), -1);
+    {
+        char bak[520];
+        snprintf(bak, sizeof bak, "%s.bak", path);
+        assert_int_not_equal(access(bak, F_OK), 0);
+    }
+    remove(path);
+
+    snprintf(path, sizeof path, "%s/v4.sqlite3", dir);
+    assert_int_equal(exec_sql(path, "PRAGMA user_version=4; CREATE TABLE messages(id INTEGER, image TEXT);"), 0);
+    db = store_open(path);
+    assert_non_null(db);
+    store_close(db);
+    {
+        char bak[520];
+        snprintf(bak, sizeof bak, "%s.bak", path);
+        assert_int_equal(access(bak, F_OK), 0);
+        remove(bak);
+    }
+    remove(path);
+
+    snprintf(path, sizeof path, "%s/locked.sqlite3", dir);
+    assert_int_equal(exec_sql(path, "CREATE TABLE t(id INTEGER);"), 0);
+    {
+        sqlite3 *raw = NULL;
+        char bak[520];
+        assert_int_equal(sqlite3_open(path, &raw), SQLITE_OK);
+        assert_int_equal(sqlite3_exec(raw, "BEGIN EXCLUSIVE", NULL, NULL, NULL), SQLITE_OK);
+        assert_null(store_open(path));
+        assert_int_equal(access(path, F_OK), 0);
+        snprintf(bak, sizeof bak, "%s.bak", path);
+        assert_int_not_equal(access(bak, F_OK), 0);
+        sqlite3_exec(raw, "ROLLBACK", NULL, NULL, NULL);
+        sqlite3_close(raw);
+    }
+    remove(path);
+
+    snprintf(path, sizeof path, "%s/badinfo.sqlite3", dir);
+    assert_int_equal(exec_sql(path,
+        "PRAGMA user_version=3;"
+        "CREATE TABLE messages(id INTEGER PRIMARY KEY, image TEXT);"
+        "PRAGMA writable_schema=ON;"
+        "UPDATE sqlite_master SET sql='CREATE TABLE messages(id INTEGER' WHERE name='messages';"), 0);
+    {
+        char bak[520];
+        assert_null(store_open(path));
+        assert_int_equal(access(path, F_OK), 0);
+        snprintf(bak, sizeof bak, "%s.bak", path);
+        assert_int_not_equal(access(bak, F_OK), 0);
+    }
+    remove(path);
+
+    snprintf(path, sizeof path, "%s/step.sqlite3", dir);
+    assert_int_equal(exec_sql(path,
+        "PRAGMA journal_mode=DELETE;"
+        "CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, peer TEXT NOT NULL, direction TEXT NOT NULL,"
+        " body TEXT NOT NULL, created TEXT NOT NULL, status TEXT NOT NULL, segment_count INTEGER NOT NULL,"
+        " delivery_refs TEXT NOT NULL, audio TEXT NOT NULL DEFAULT '', image TEXT NOT NULL DEFAULT '');"
+        "INSERT INTO messages(peer,direction,body,created,status,segment_count,delivery_refs)"
+        " VALUES('1555','in','hi','2026-01-01T00:00:00Z','received',1,'');"
+        "CREATE TABLE calls(id INTEGER PRIMARY KEY, peer TEXT, direction TEXT NOT NULL, result TEXT NOT NULL,"
+        " started TEXT NOT NULL, ended TEXT);"
+        "INSERT INTO calls(peer,direction,result,started) VALUES('1555','in','missed','2026-01-01T00:00:00Z');"
+        "PRAGMA user_version=3;"), 0);
+    db = store_open(path);
+    assert_non_null(db);
+    assert_int_equal(corrupt_pages_after_first(path), 0);
+    assert_int_equal(store_messages(db, NULL, messages, 4), -1);
+    assert_int_equal(store_messages_tail(db, NULL, messages, 4), -1);
+    assert_int_equal(store_search(db, "%", messages, 4), -1);
+    assert_int_equal(store_calls(db, calls, 4), -1);
+    store_close(db);
+    remove(path);
+
     rmdir(dir);
+}
+
+static int corrupt_pages_after_first(const char *path) {
+    FILE *fp;
+    unsigned char hdr[2];
+    unsigned char *zero;
+    long size;
+    long page_size;
+    long off;
+    fp = fopen(path, "r+b");
+    if (fp == NULL) {
+        return -1;
+    }
+    if (fseek(fp, 16, SEEK_SET) != 0 || fread(hdr, 1, 2, fp) != 2) {
+        fclose(fp);
+        return -1;
+    }
+    page_size = ((long)hdr[0] << 8) | (long)hdr[1];
+    if (page_size == 1) {
+        page_size = 65536;
+    }
+    if (page_size < 512) {
+        fclose(fp);
+        return -1;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    size = ftell(fp);
+    zero = calloc(1, (size_t)page_size);
+    if (zero == NULL) {
+        fclose(fp);
+        return -1;
+    }
+    for (off = page_size; off + page_size <= size; off += page_size) {
+        if (fseek(fp, off, SEEK_SET) != 0 || fwrite(zero, 1, (size_t)page_size, fp) != (size_t)page_size) {
+            free(zero);
+            fclose(fp);
+            return -1;
+        }
+    }
+    free(zero);
+    if (fclose(fp) != 0) {
+        return -1;
+    }
+    return 0;
 }
 
 int pragma_user_version(const char *path) {

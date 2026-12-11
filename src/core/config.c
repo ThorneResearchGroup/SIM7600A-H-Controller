@@ -376,16 +376,13 @@ static sim_status set_key(app_config *cfg, const char *key, const char *value) {
         return parse_int(value, 300, 4000000, &cfg->baud);
     }
     if (sim_eq(key, "port")) {
-        sim_copy(cfg->port, sizeof cfg->port, value);
-        return SIM_OK;
+        return copy_fit_field(cfg->port, sizeof cfg->port, value);
     }
     if (sim_eq(key, "gnss_port")) {
-        sim_copy(cfg->gnss_port, sizeof cfg->gnss_port, value);
-        return SIM_OK;
+        return copy_fit_field(cfg->gnss_port, sizeof cfg->gnss_port, value);
     }
     if (sim_eq(key, "pcm_port")) {
-        sim_copy(cfg->pcm_port, sizeof cfg->pcm_port, value);
-        return SIM_OK;
+        return copy_fit_field(cfg->pcm_port, sizeof cfg->pcm_port, value);
     }
     if (sim_eq(key, "audio")) {
         if (sim_eq(value, "hat")) {
@@ -567,10 +564,12 @@ static sim_status set_key(app_config *cfg, const char *key, const char *value) {
 
 sim_status config_parse(app_config *cfg, const char *text) {
     char line[SIM_PATH_MAX];
+    app_config next;
     size_t i = 0;
     if (cfg == NULL || text == NULL) {
         return SIM_ERR;
     }
+    next = *cfg;
     while (text[i] != '\0') {
         size_t n = 0;
         char *eq;
@@ -595,10 +594,11 @@ sim_status config_parse(app_config *cfg, const char *text) {
         *eq = '\0';
         trim(line);
         trim(eq + 1);
-        if (set_key(cfg, line, eq + 1) != SIM_OK) {
+        if (set_key(&next, line, eq + 1) != SIM_OK) {
             return SIM_ERR;
         }
     }
+    *cfg = next;
     return SIM_OK;
 }
 

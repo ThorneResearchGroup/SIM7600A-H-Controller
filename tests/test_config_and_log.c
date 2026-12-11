@@ -100,6 +100,60 @@ void test_config_and_log(void **state) {
     assert_int_equal(config_save(&cfg, &p), SIM_OK);
     assert_int_equal(io.mkdir_mode, 0700);
     assert_int_equal(io.write_mode, 0600);
+    {
+        app_config fit;
+        char sixty3[64];
+        char sixty4[65];
+        char key_line[96];
+        const char *names[] = {"port", "gnss_port", "pcm_port"};
+        int ki;
+        memset(sixty3, 'a', 63);
+        sixty3[63] = '\0';
+        memset(sixty4, 'b', 64);
+        sixty4[64] = '\0';
+        for (ki = 0; ki < 3; ki++) {
+            char *field;
+            config_init(&fit);
+            sim_copy(fit.port, sizeof fit.port, "old-port");
+            sim_copy(fit.gnss_port, sizeof fit.gnss_port, "old-gnss");
+            sim_copy(fit.pcm_port, sizeof fit.pcm_port, "old-pcm");
+            field = fit.port;
+            if (ki == 1) {
+                field = fit.gnss_port;
+            }
+            if (ki == 2) {
+                field = fit.pcm_port;
+            }
+            assert_int_equal(snprintf(key_line, sizeof key_line, "%s=%s\n", names[ki], sixty3) > 0, 1);
+            assert_int_equal(config_parse(&fit, key_line), SIM_OK);
+            assert_string_equal(field, sixty3);
+            assert_int_equal((int)strlen(field), 63);
+            assert_int_equal(snprintf(key_line, sizeof key_line, "%s=%s\n", names[ki], sixty4) > 0, 1);
+            assert_int_equal(config_parse(&fit, key_line), SIM_ERR);
+            assert_string_equal(field, sixty3);
+            if (ki != 0) {
+                assert_string_equal(fit.port, "old-port");
+            }
+            if (ki != 1) {
+                assert_string_equal(fit.gnss_port, "old-gnss");
+            }
+            if (ki != 2) {
+                assert_string_equal(fit.pcm_port, "old-pcm");
+            }
+        }
+        config_init(&fit);
+        fit.baud = 115200;
+        assert_int_equal(config_parse(&fit, "baud=9600\nvolume=9\n"), SIM_ERR);
+        assert_int_equal(fit.baud, 115200);
+        assert_int_equal(fit.volume, 4);
+        assert_int_equal(config_parse(&fit, "baud=9600\nvolume=3\nport=/dev/ttyUSB2\ngnss_port=/dev/gnss\npcm_port=hw:1\n"),
+                         SIM_OK);
+        assert_int_equal(fit.baud, 9600);
+        assert_int_equal(fit.volume, 3);
+        assert_string_equal(fit.port, "/dev/ttyUSB2");
+        assert_string_equal(fit.gnss_port, "/dev/gnss");
+        assert_string_equal(fit.pcm_port, "hw:1");
+    }
     log_redact(NULL, NULL, 0);
     log_redact(NULL, red, sizeof red);
     log_redact("password=secret tail", red, sizeof red);

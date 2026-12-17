@@ -185,7 +185,7 @@ int posix_list_dir(void *ctx, const char *path, char names[][64], int max, int *
     if (dir == NULL) {
         return -1;
     }
-    while ((ent = readdir(dir)) != NULL) {
+    while ((ent = readdir(dir)) != NULL) { // NOLINT(concurrency-mt-unsafe): keeps one DIR for the calling thread
         size_t n;
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
             continue;

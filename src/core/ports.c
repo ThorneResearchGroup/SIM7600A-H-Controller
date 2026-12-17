@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200112L
+
 #include "sim7600/ports.h"
 
 #include "sim7600/log.h"
@@ -110,10 +112,14 @@ static void log_scan_nodes(int count) {
 
 static void log_tty_open(const char *path, int iface, int ok, int err) {
     char line[SIM_PATH_MAX + 160];
+    char errbuf[128];
     if (ok) {
         sim_fmt(line, sizeof line, "tty %s iface=%d open=ok", path, iface);
     } else {
-        sim_fmt(line, sizeof line, "tty %s iface=%d open=fail errno=%s", path, iface, strerror(err));
+        if (strerror_r(err, errbuf, sizeof errbuf) != 0) {
+            sim_copy(errbuf, sizeof errbuf, "unknown");
+        }
+        sim_fmt(line, sizeof line, "tty %s iface=%d open=fail errno=%s", path, iface, errbuf);
     }
     log_debug(line);
 }
@@ -393,13 +399,10 @@ static int grant_tty_path(const char *path) {
     if (path == NULL) {
         return 0;
     }
-    if (strncmp(path, "/dev/ttyUSB", 11) == 0) {
-        rest = path + 11;
-    } else if (strncmp(path, "/dev/ttyACM", 11) == 0) {
-        rest = path + 11;
-    } else {
+    if (strncmp(path, "/dev/ttyUSB", 11) != 0 && strncmp(path, "/dev/ttyACM", 11) != 0) {
         return 0;
     }
+    rest = path + 11;
     digits = 0;
     while (rest[digits] >= '0' && rest[digits] <= '9') {
         digits++;

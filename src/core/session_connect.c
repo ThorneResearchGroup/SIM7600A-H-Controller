@@ -930,9 +930,9 @@ void start_one(session *s, const sim_request *req) {
             return;
         }
         commands_reset(s);
-        script_add_auto(s, req->text[0] == 'A' ? req->text : req->text, 30000);
-        if (req->text[0] != 'A') {
-            s->script_n = 0;
+        if (req->text[0] == 'A') {
+            script_add_auto(s, req->text, 30000);
+        } else {
             sim_fmt(cmd, sizeof cmd, "AT+%s", req->text[0] == '+' ? req->text + 1 : req->text);
             script_add_auto(s, cmd, 30000);
         }

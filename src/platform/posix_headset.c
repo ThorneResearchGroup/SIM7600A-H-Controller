@@ -25,7 +25,7 @@ static void card_probe_clear(card_probe *q) {
     for (i = 0; i < q->count; i++) {
         free(q->names[i]);
     }
-    free(q->names);
+    free((void *)q->names);
     q->names = NULL;
     q->count = 0;
     q->cap = 0;
@@ -48,7 +48,7 @@ static int card_probe_add(card_probe *q, const char *name) {
         if (ncap < q->cap) {
             return -1;
         }
-        grown = realloc(q->names, (size_t)ncap * sizeof *grown);
+        grown = realloc((void *)q->names, (size_t)ncap * sizeof *grown);
         if (grown == NULL) {
             return -1;
         }

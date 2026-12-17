@@ -364,7 +364,7 @@ static sim_status mail_send(const app_config *cfg, const char *to, const char *s
             return SIM_TRUNCATED;
         }
         memcpy(message + wrote, file, file_len);
-        memcpy(message + wrote + file_len, "\r\n--sim7600--\r\n", 15);
+        memcpy(message + wrote + file_len, "\r\n--sim7600--\r\n", 15); // NOLINT(bugprone-not-null-terminated): the suffix is counted
         src.len = (size_t)wrote + file_len + 15;
     } else {
         wrote = snprintf(message, need, "From: %s\r\nTo: %s\r\nSubject: %s\r\n\r\n%s", cfg->mail_from, to,

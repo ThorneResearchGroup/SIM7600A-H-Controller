@@ -274,22 +274,29 @@ void test_session_mms(void **state) {
     req.n1 = 0;
     assert_int_equal(session_request(modem, &req), SIM_OK);
     info.data_up = 0;
-    for (i = 0; i < 100; i++) {
-        session_poll(modem, &ev);
-        session_info_copy(modem, &info);
-        if (info.data_up && !info.data_internal && strstr(fake.sent, "AT$QCRMCALL=1,1\n") != NULL) {
-            break;
+    {
+        int saw = 0;
+        for (i = 0; i < 100; i++) {
+            if (session_poll(modem, &ev) == 1 && strcmp(ev.text, "No network interface for the modem") == 0) {
+                saw = 1;
+            }
+            if (saw && strstr(fake.sent, "AT$QCRMCALL=1,1\n") != NULL) {
+                break;
+            }
         }
+        assert_int_equal(saw, 1);
     }
-    assert_int_equal(info.data_up, 1);
+    session_info_copy(modem, &info);
+    assert_int_equal(info.data_up, 0);
     assert_int_equal(info.data_internal, 0);
+    assert_non_null(strstr(fake.sent, "AT$QCRMCALL=1,1\n"));
     clear_sent(&fake);
     queue_cmt(&fake, hex);
     n = pump_new(modem, "Picture message", messages, 16, extra, sizeof extra, err, sizeof err, 40);
     assert_true(n > 0);
     assert_string_equal(messages[n - 1].body, "Picture message");
-    assert_string_equal(err, "Start the modem data stack first");
-    assert_null(strstr(fake.sent, "AT+HTTPINIT\n"));
+    assert_string_equal(err, "Could not read the picture message");
+    assert_non_null(strstr(fake.sent, "AT+HTTPINIT\n"));
     session_info_copy(modem, &info);
     assert_int_equal(info.connected, 1);
     session_free(modem);
@@ -468,15 +475,22 @@ void test_session_mms_send(void **state) {
     req.n1 = 0;
     assert_int_equal(session_request(modem, &req), SIM_OK);
     info.data_up = 0;
-    for (i = 0; i < 100; i++) {
-        session_poll(modem, &ev);
-        session_info_copy(modem, &info);
-        if (info.data_up && !info.data_internal && strstr(fake.sent, "AT$QCRMCALL=1,1\n") != NULL) {
-            break;
+    {
+        int saw = 0;
+        for (i = 0; i < 100; i++) {
+            if (session_poll(modem, &ev) == 1 && strcmp(ev.text, "No network interface for the modem") == 0) {
+                saw = 1;
+            }
+            if (saw && strstr(fake.sent, "AT$QCRMCALL=1,1\n") != NULL) {
+                break;
+            }
         }
+        assert_int_equal(saw, 1);
     }
-    assert_int_equal(info.data_up, 1);
+    session_info_copy(modem, &info);
+    assert_int_equal(info.data_up, 0);
     assert_int_equal(info.data_internal, 0);
+    assert_non_null(strstr(fake.sent, "AT$QCRMCALL=1,1\n"));
     clear_sent(&fake);
     fake.http_mode = 5;
     memset(&req, 0, sizeof req);
@@ -497,11 +511,11 @@ void test_session_mms_send(void **state) {
     }
     assert_string_equal(messages[n - 1].status, "failed");
     assert_string_equal(messages[n - 1].direction, "out");
-    assert_string_equal(err, "Start the modem data stack first");
+    assert_string_equal(err, "MMS service is not available");
     assert_null(strstr(fake.sent, "AT+HTTPINIT\n"));
     session_info_copy(modem, &info);
     assert_int_equal(info.connected, 1);
-    assert_int_equal(info.data_up, 1);
+    assert_int_equal(info.data_up, 0);
     assert_int_equal(info.data_internal, 0);
     session_free(modem);
 

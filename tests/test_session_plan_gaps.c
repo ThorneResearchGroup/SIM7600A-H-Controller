@@ -896,6 +896,79 @@ void session_plan_gaps(void **state) {
         session_free(probe);
     }
 
+    memset(&fake, 0, sizeof fake);
+    fake.plan = 1;
+    arm_platform(&io, &fake);
+    modem = boot_modem(&fake, &io, &cfg, db, NULL);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DATA_UP;
+    req.n1 = 0;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    {
+        int saw_none = 0;
+        int saw_up = 0;
+        for (i = 0; i < 120; i++) {
+            if (session_poll(modem, &ev) != 1) {
+                continue;
+            }
+            if (strcmp(ev.text, "No network interface for the modem") == 0) {
+                saw_none++;
+            }
+            if (strcmp(ev.text, "Pi internet is up") == 0) {
+                saw_up++;
+            }
+        }
+        assert_int_equal(saw_none, 1);
+        assert_int_equal(saw_up, 0);
+    }
+    session_info_copy(modem, &info);
+    assert_int_equal(info.data_up, 0);
+    assert_int_equal(info.data_internal, 0);
+    session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    fake.plan = 1;
+    arm_platform(&io, &fake);
+    modem = boot_modem(&fake, &io, &cfg, db, NULL);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DATA_UP;
+    req.n1 = 1;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 80; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.data_internal) {
+            break;
+        }
+    }
+    assert_int_equal(info.data_internal, 1);
+    assert_int_equal(info.connected, 1);
+    fake.next_error = 1;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HTTP_CONSOLE;
+    sim_copy(req.text, sizeof req.text, "AT+HTTPREAD");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    {
+        int saw_err = 0;
+        int saw_http = 0;
+        for (i = 0; i < 40; i++) {
+            if (session_poll(modem, &ev) != 1) {
+                continue;
+            }
+            if (ev.kind == EV_ERROR) {
+                saw_err++;
+            }
+            if (ev.kind == EV_HTTP) {
+                saw_http++;
+            }
+        }
+        assert_true(saw_err >= 1);
+        assert_int_equal(saw_http, 0);
+    }
+    session_info_copy(modem, &info);
+    assert_int_equal(info.connected, 1);
+    session_free(modem);
+
     store_close(db);
     unlink(small_path);
     unlink(big_path);

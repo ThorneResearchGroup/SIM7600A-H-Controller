@@ -114,9 +114,11 @@ void test_text(void **state) {
     assert_int_equal(utf8_from_utf16be(u16, 0, utf, 1), SIM_OK);
     search_like(NULL, NULL, 0);
     search_like(NULL, out, sizeof out);
+    assert_string_equal(out, "");
     search_like("a%b_c\\d", out, sizeof out);
     assert_string_equal(out, "%a\\%b\\_c\\\\d%");
     search_like("hello", out, 3);
+    assert_string_equal(out, "%%");
     assert_int_equal(contact_visible("Ada", "+1", ""), 1);
     assert_int_equal(contact_visible("Ada", "+1", NULL), 1);
     assert_int_equal(contact_visible("Ada", "+1555", "ada"), 1);

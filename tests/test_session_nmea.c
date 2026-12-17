@@ -36,6 +36,7 @@ void session_nmea_ingest(void **state) {
     config_init(&cfg);
     modem = session_new(&io, &cfg, NULL);
     assert_non_null(modem);
+    assert_int_equal(session_contacts(modem, NULL, 1), -1);
     session_on_nmea(modem, gga);
     assert_int_equal(session_poll(modem, &ev), 1);
     assert_int_equal(ev.kind, EV_GPS);

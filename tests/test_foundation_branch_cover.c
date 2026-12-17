@@ -144,7 +144,9 @@ void foundation_branch_cover(void **state) {
     search_like("a", NULL, 4);
     search_like("a", buf, 0);
     search_like("a", buf, 1);
+    assert_string_equal(buf, "");
     search_like("abcd", buf, 2);
+    assert_string_equal(buf, "%");
     assert_int_equal(contact_visible("Ada", NULL, "nope"), 0);
 
     assert_int_equal(gsm7_from_utf8("A", sept, 4, NULL), SIM_ERR);
@@ -181,18 +183,24 @@ void foundation_branch_cover(void **state) {
     p = make_platform(&io);
     log_redact("password=secret", small, 0);
     log_redact("password=secret", small, 4);
+    assert_string_equal(small, "pas");
     log_redact("password= secret", buf, sizeof buf);
+    assert_string_equal(buf, "password= ***");
     log_redact("password= secret", buf, 10);
     log_redact("passwordX tail", buf, sizeof buf);
     assert_non_null(strstr(buf, "passwordX"));
     log_redact("5pin=99", buf, sizeof buf);
+    assert_string_equal(buf, "5pin=99");
     log_redact("{pin=99", buf, sizeof buf);
+    assert_string_equal(buf, "{pin=***");
     log_redact(" pin=99", buf, sizeof buf);
     assert_non_null(strstr(buf, "pin=***"));
     log_redact("puk=1", buf, sizeof buf);
+    assert_string_equal(buf, "puk=***");
     log_sms_line(NULL, 3, line, sizeof line);
     assert_string_equal(line, "SMS peer= len=3");
     log_sms_line("+1", 1, line, 0);
+    assert_string_equal(line, "SMS peer= len=3");
     broken = p;
     broken.append_file = NULL;
     assert_int_equal(log_append(&broken, "p", "INFO", "m"), SIM_ERR);

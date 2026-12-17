@@ -987,7 +987,7 @@ static void on_error(session *s, const at_event *ev) {
         advance(s);
         return;
     }
-    if (soft_tag(tag)) {
+    if (soft_tag(tag) && !(tag == TAG_HTTPREAD && s->act == ACT_HTTP)) {
         advance(s);
         return;
     }
@@ -1211,6 +1211,7 @@ void script_finished(session *s) {
             {
                 host_plan plan;
                 int brought = -2;
+                int dhcp_ok = 0;
                 int i;
                 if (s->netdev[0] == '\0' || data_host_plan(s->netdev, s->cfg.route, &plan) != SIM_OK) {
                     emit(s, EV_ERROR, "No network interface for the modem", NULL, 0, 0, 0);
@@ -1287,13 +1288,19 @@ void script_finished(session *s) {
                         }
                     }
                     if (ok) {
+                        dhcp_ok = 1;
                         emit(s, EV_DATA, data_ipv6_note(), NULL, 0, 0, 0);
                     } else if (brought == -1) {
                         emit(s, EV_ERROR, "NetworkManager is unavailable", NULL, 0, 0, 0);
                     }
                 }
-                s->info.data_up = 1;
-                s->info.data_internal = 0;
+                if (brought > 0 || dhcp_ok) {
+                    s->info.data_up = 1;
+                    s->info.data_internal = 0;
+                } else {
+                    s->info.data_up = 0;
+                    s->info.data_internal = 0;
+                }
                 if (brought > 0) {
                     emit(s, EV_DATA, "Pi internet is up", NULL, 0, 0, 0);
                 }

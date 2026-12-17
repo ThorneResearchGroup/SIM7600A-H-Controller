@@ -8,9 +8,11 @@ static int executable(const char *path) {
 
 static int find_exec(const char *name, char *out, size_t n) {
     const char *path;
+    size_t name_len;
     if (name == NULL || name[0] == '\0' || out == NULL) {
         return -1;
     }
+    name_len = strlen(name);
     if (strchr(name, '/') != NULL) {
         if (!executable(name)) {
             return -1;
@@ -27,14 +29,17 @@ static int find_exec(const char *name, char *out, size_t n) {
         size_t len = colon != NULL ? (size_t)(colon - path) : strlen(path);
         const char *dir = path;
         size_t dir_len = len;
+        size_t sum;
         if (len == 0) {
             dir = ".";
             dir_len = 1;
         }
-        if (dir_len + 1 + strlen(name) + 1 < n) {
+        /* dir + '/' + name + NUL must fit. A huge component can wrap the sum. */
+        sum = dir_len + name_len;
+        if (dir_len < n && name_len < n && sum >= dir_len && sum + 2 >= sum && sum + 2 < n) {
             memcpy(out, dir, dir_len);
             out[dir_len] = '/';
-            memcpy(out + dir_len + 1, name, strlen(name) + 1);
+            memcpy(out + dir_len + 1, name, name_len + 1);
             if (executable(out)) {
                 return 0;
             }

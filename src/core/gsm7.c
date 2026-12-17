@@ -287,6 +287,9 @@ sim_status gsm7_pack(const uint8_t *septets, size_t count, uint8_t *out, size_t 
     if (wrote < 0 || (size_t)wrote != need) {
         return SIM_ERR;
     }
+    if (out == NULL || wrote < 1) {
+        return SIM_ERR;
+    }
     if ((count % 8) == 7) {
         out[wrote - 1] = (uint8_t)(out[wrote - 1] | (uint8_t)(0x0d << 1));
     }

@@ -34,6 +34,8 @@ void test_same_number(void **state) {
     assert_int_equal(numbers_same("12", "12"), 1);
     assert_int_equal(numbers_same("+14164537757", "4164537757"), 1);
     assert_int_equal(numbers_same("4164537757", "+14164537757"), 1);
+    assert_int_equal(numbers_same("2025550199", "+12025550199"), 1);
+    assert_int_equal(numbers_same("+12025550199", "2025550199"), 1);
     assert_int_equal(numbers_same("+15551212", "15551212"), 1);
     assert_int_equal(numbers_same("+447911123456", "7911123456"), 0);
     assert_int_equal(numbers_same("+17911123456", "7911123456"), 0);

@@ -973,7 +973,9 @@ static void on_error(session *s, const at_event *ev) {
             s->info.caps.links = MODEM_LINKS_DEFAULT;
         }
         maybe_queue_status(s);
-        remember_unsupported(s, s->script[s->script_i].cmd);
+        if (s->script_i >= 0 && s->script_i < s->script_n) {
+            remember_unsupported(s, s->script[s->script_i].cmd);
+        }
         advance(s);
         return;
     }

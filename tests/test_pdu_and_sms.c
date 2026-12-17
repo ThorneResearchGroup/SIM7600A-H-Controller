@@ -207,6 +207,8 @@ void test_pdu_and_sms(void **state) {
 
         memset(sept7, 0x41, 7);
         assert_int_equal(gsm7_pack(sept7, 7, packed7, sizeof packed7, &packed7_n), SIM_OK);
+        assert_true(packed7_n > 0);
+        assert_int_equal(packed7[packed7_n - 1] & (uint8_t)(0x0d << 1), (uint8_t)(0x0d << 1));
         assert_int_equal(gsm7_unpack(packed7, packed7_n, 8, extra, sizeof extra), SIM_OK);
         assert_int_equal(extra[7], 0x0d);
         assert_int_equal(pdu_build_submits("+15551212", "AAAAAAA", 0, hex, &count), SIM_OK);

@@ -105,6 +105,8 @@ static void test_modem_commands(void **state) {
     printf("voice begin\n");
     assert_int_equal(call_clip("+CLIP: \"+15551212\",145,,,,0", number, sizeof number), SIM_OK);
     assert_string_equal(number, "+15551212");
+    assert_int_equal(call_clip("+CLIP:", number, sizeof number), SIM_ERR);
+    assert_int_equal(call_clip("+CLIP:0", number, sizeof number), SIM_DENIED);
     assert_int_equal(call_result("BUSY", name, sizeof name), 1);
     assert_string_equal(name, "busy");
     assert_int_equal(call_result("NO ANSWER", name, sizeof name), 1);
@@ -126,6 +128,7 @@ static void test_modem_commands(void **state) {
     assert_string_equal(cmd, "AT+CPBW=4");
     assert_int_equal(pb_parse("+CPBR: 3,\"+15551212\",145,\"Ada\"", &index, number, sizeof number, name, sizeof name),
                      SIM_OK);
+    assert_int_equal(pb_parse("", &index, number, sizeof number, name, sizeof name), SIM_ERR);
     assert_int_equal(index, 3);
     assert_string_equal(number, "+15551212");
     assert_string_equal(name, "Ada");
@@ -172,6 +175,9 @@ static void test_modem_commands(void **state) {
     assert_non_null(strstr(list.cmd[list.n - 1], "QCRMCALL=1,1"));
     assert_int_equal(data_up_plan(&cfg, 1, &list), SIM_OK);
     assert_string_equal(list.cmd[list.n - 1], "AT+CGPADDR=1");
+    sim_copy(cfg.apn, sizeof cfg.apn, "\n");
+    assert_int_equal(data_up_plan(&cfg, 0, &list), SIM_DENIED);
+    sim_copy(cfg.apn, sizeof cfg.apn, "internet");
     assert_int_equal(data_down_plan(1, &list), SIM_OK);
     assert_string_equal(list.cmd[0], "AT+NETCLOSE");
     assert_int_equal(data_host_plan("wwan0", 1, &host), SIM_OK);
@@ -182,10 +188,12 @@ static void test_modem_commands(void **state) {
     assert_int_equal(host.metric, 700);
     assert_int_equal(data_host_plan("wwan0", 2, &host), SIM_OK);
     assert_int_equal(host.never_default, 1);
+    assert_int_equal(data_host_plan("wwan0", 3, &host), SIM_DENIED);
     assert_int_equal(data_dhcp_plan("wwan0", 0, &dhcp), SIM_OK);
     assert_string_equal(dhcp.arg[0], "dhcpcd");
     assert_int_equal(data_dhcp_plan("wwan0", 1, &dhcp), SIM_OK);
     assert_string_equal(dhcp.arg[0], "udhcpc");
+    assert_int_equal(data_dhcp_plan("wwan0", 2, &dhcp), SIM_DENIED);
     assert_int_equal(data_registered(1), 1);
     assert_int_equal(data_registered(5), 1);
     assert_int_equal(data_registered(2), 0);
@@ -197,6 +205,7 @@ static void test_modem_commands(void **state) {
     assert_int_equal(gps_parse_info("+CGPSINFO: ,,,,,,,,", &fix), SIM_OK);
     assert_int_equal(fix.valid, 0);
     assert_int_equal(gps_parse_info("+CGPSINFO: 5321.6802,N,00630.3372,W,250311,072809.0,61.7,0.0,0", &fix), SIM_OK);
+    assert_int_equal(gps_parse_info("", &fix), SIM_ERR);
     assert_int_equal(fix.valid, 1);
     assert_true(fix.lat > 53.3 && fix.lat < 53.4);
     assert_true(fix.lon < -6.5 && fix.lon > -6.51);
@@ -229,9 +238,11 @@ static void test_modem_commands(void **state) {
 
     assert_int_equal(ussd_command("*100#", cmd, sizeof cmd), SIM_OK);
     assert_non_null(strstr(cmd, "AT+CUSD=1,"));
+    assert_int_equal(ussd_command("\n", cmd, sizeof cmd), SIM_DENIED);
     assert_int_equal(ussd_cancel_command(cmd, sizeof cmd), SIM_OK);
     assert_string_equal(cmd, "AT+CUSD=2");
     assert_int_equal(ussd_parse("+CUSD: 1,\"Hello\",15", name, sizeof name, &left), SIM_OK);
+    assert_int_equal(ussd_parse("", name, sizeof name, &left), SIM_ERR);
     assert_string_equal(name, "Hello");
     assert_int_equal(left, 1);
     assert_int_equal(ussd_parse("+CUSD: 0,\"0041\",72", name, sizeof name, &left), SIM_OK);
@@ -305,6 +316,7 @@ static void test_modem_commands(void **state) {
     assert_int_equal(ftp_plan(&cfg, FTP_LIST, 0, 0, NULL, &list), SIM_ERR);
     sim_copy(cfg.ftp_host, sizeof cfg.ftp_host, "ftp.example.com");
     cfg.ftp_port = 21;
+    assert_int_equal(ftp_plan(&cfg, 3, 0, 0, NULL, &list), SIM_DENIED);
     assert_int_equal(ftp_plan(&cfg, FTP_LIST, 1, 0, NULL, &list), SIM_OK);
     assert_string_equal(list.cmd[0], "AT+CFTPSSTART");
     assert_string_equal(list.cmd[1], "AT+CFTPSLOGIN=\"ftp.example.com\",21,\"\",\"\",0");
@@ -325,11 +337,14 @@ static void test_modem_commands(void **state) {
     sim_copy(cfg.mail_from, sizeof cfg.mail_from, "me@example.com");
     assert_int_equal(mail_send_plan(&cfg, "a@b.c", "Hi", "body", NULL, &list), SIM_OK);
     assert_non_null(strstr(list.cmd[list.n - 1], "SMTPSEND"));
+    assert_int_equal(mail_send_plan(&cfg, "\n", "Hi", "body", NULL, &list), SIM_DENIED);
     sim_copy(cfg.mail_pop, sizeof cfg.mail_pop, "pop.example.com");
     cfg.mail_pop_port = 995;
     assert_int_equal(mail_list_plan(&cfg, &list), SIM_OK);
     assert_int_equal(mail_read_plan(&cfg, 2, &list), SIM_OK);
     assert_int_equal(mail_delete_plan(&cfg, 2, &list), SIM_OK);
+    assert_int_equal(mail_read_plan(&cfg, 0, &list), SIM_ERR);
+    assert_int_equal(mail_delete_plan(&cfg, 0, &list), SIM_ERR);
 
     memset(&sock, 0, sizeof sock);
     sock.link = 10;
@@ -387,6 +402,8 @@ static void test_modem_commands(void **state) {
         closed.port = 1;
         sim_copy(closed.host, sizeof closed.host, "127.0.0.1");
         assert_int_equal(tcp_exchange(SOCK_OP_OPEN, &closed, NULL, 0, NULL, 0, NULL), SIM_ERR);
+        closed.link = 10;
+        assert_int_equal(tcp_exchange(SOCK_OP_OPEN, &closed, NULL, 0, NULL, 0, NULL), SIM_DENIED);
     }
 
     assert_int_equal(parse_csq("+CSQ: 18,0", &rssi), SIM_OK);
@@ -398,12 +415,15 @@ static void test_modem_commands(void **state) {
     assert_int_equal(stat, 1);
     assert_int_equal(parse_reg("+CREG: 5", &stat), SIM_OK);
     assert_int_equal(stat, 5);
+    assert_int_equal(parse_reg("", &stat), SIM_ERR);
     assert_int_equal(parse_cnum("+CNUM: \"\",\"+15551212\",145", number, sizeof number), SIM_OK);
     assert_string_equal(number, "+15551212");
+    assert_int_equal(parse_cnum("", number, sizeof number), SIM_ERR);
     assert_int_equal(parse_cgpaddr("+CGPADDR: 1,\"10.0.0.2\"", name, sizeof name), SIM_OK);
     assert_string_equal(name, "10.0.0.2");
     assert_int_equal(parse_cgpaddr("+IPADDR: 10.1.1.1", name, sizeof name), SIM_OK);
     assert_string_equal(name, "10.1.1.1");
+    assert_int_equal(parse_cgpaddr("", name, sizeof name), SIM_ERR);
 
     assert_int_equal(mute_command(1, cmd, sizeof cmd), SIM_OK);
     assert_string_equal(cmd, "AT+CMUT=1");
@@ -430,6 +450,8 @@ static void test_modem_commands(void **state) {
     assert_int_equal(hold_command(-1, cmd, sizeof cmd), SIM_DENIED);
     assert_int_equal(call_waiting_line("+CCWA: \"+15551212\",145,1", number, sizeof number), SIM_OK);
     assert_string_equal(number, "+15551212");
+    assert_int_equal(call_waiting_line("+CCWA:", number, sizeof number), SIM_ERR);
+    assert_int_equal(call_waiting_line("+CCWA:0", number, sizeof number), SIM_DENIED);
     stat = -1;
     assert_int_equal(call_list_line("+CLCC: 1,0,1,0,0,\"+15550099\",145", &stat, number, sizeof number), SIM_OK);
     assert_int_equal(stat, 1);
@@ -437,9 +459,11 @@ static void test_modem_commands(void **state) {
     stat = -1;
     sim_copy(number, sizeof number, "x");
     assert_int_equal(call_list_line("+CLCC: 1,0,0,0,0,\"\",129", &stat, number, sizeof number), SIM_OK);
+    assert_int_equal(call_list_line("", &stat, number, sizeof number), SIM_ERR);
     assert_int_equal(stat, 0);
     assert_string_equal(number, "");
     assert_int_equal(call_error_line("+CEER: \"Normal call clearing\"", name, sizeof name), SIM_OK);
+    assert_int_equal(call_error_line("", name, sizeof name), SIM_ERR);
     assert_non_null(strstr(name, "Normal"));
     assert_string_equal(name, "Normal call clearing");
     printf("call mute hold\n");
@@ -459,6 +483,7 @@ static void test_modem_commands(void **state) {
     stat = -1;
     number[0] = '\0';
     assert_int_equal(ccfc_line("+CCFC: 1,1,\"+15551212\"", &stat, number, sizeof number), SIM_OK);
+    assert_int_equal(ccfc_line("", &stat, number, sizeof number), SIM_ERR);
     assert_int_equal(stat, 1);
     assert_string_equal(number, "+15551212");
     assert_int_equal(clck_command("AO", 1, "1234", cmd, sizeof cmd), SIM_OK);
@@ -469,6 +494,7 @@ static void test_modem_commands(void **state) {
     assert_int_equal(clck_command("AO", 1, "12", cmd, sizeof cmd), SIM_DENIED);
     assert_int_equal(clck_command("OI", 0, "123456789", cmd, sizeof cmd), SIM_DENIED);
     assert_int_equal(clck_line("+CLCK: 0", &stat), SIM_OK);
+    assert_int_equal(clck_line("", &stat), SIM_ERR);
     assert_int_equal(stat, 0);
     assert_int_equal(clir_command(1, cmd, sizeof cmd), SIM_OK);
     assert_string_equal(cmd, "AT+CLIR=1");
@@ -478,6 +504,7 @@ static void test_modem_commands(void **state) {
     assert_string_equal(cmd, "AT+CLIR=2");
     assert_int_equal(clir_command(3, cmd, sizeof cmd), SIM_DENIED);
     assert_int_equal(clir_line("+CLIR: 1,4", &stat), SIM_OK);
+    assert_int_equal(clir_line("", &stat), SIM_ERR);
     assert_int_equal(stat, 1);
     assert_int_equal(ccwa_service_command(1, cmd, sizeof cmd), SIM_OK);
     assert_string_equal(cmd, "AT+CCWA=1,1,1");

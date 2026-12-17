@@ -510,6 +510,7 @@ sim_status pdu_decode(const char *hex, pdu_message *out) {
     if (hex_len == 0 || (hex_len % 2) != 0 || hex_len / 2 > sizeof raw) {
         return SIM_DENIED;
     }
+    memset(raw, 0, sizeof raw);
     if (take(hex, &pos, raw, hex_len / 2) != SIM_OK) {
         return SIM_DENIED;
     }

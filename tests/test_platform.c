@@ -477,6 +477,39 @@ static void test_platform_sysfs_attr(void **state) {
     posix_state_free(ps);
 }
 
+static void test_platform_spawn_long_path(void **state) {
+    posix_state *ps;
+    platform io;
+    char *saved;
+    char *long_path;
+    const char *old;
+    char *argv[] = {"true", NULL};
+    int pid = 0;
+    int fd = -1;
+    (void)state;
+
+    old = getenv("PATH");
+    saved = old != NULL ? strdup(old) : NULL;
+    long_path = malloc(514);
+    assert_non_null(long_path);
+    memset(long_path, 'p', 513);
+    long_path[513] = '\0';
+    assert_true(strlen(long_path) > 512);
+    assert_int_equal(setenv("PATH", long_path, 1), 0);
+    ps = posix_state_new();
+    assert_non_null(ps);
+    platform_posix_init(&io, ps);
+    assert_int_equal(io.spawn(io.ctx, argv, &pid, &fd), -1);
+    if (saved != NULL) {
+        assert_int_equal(setenv("PATH", saved, 1), 0);
+    } else {
+        unsetenv("PATH");
+    }
+    free(saved);
+    free(long_path);
+    posix_state_free(ps);
+}
+
 static void test_platform_spawn_stderr(void **state) {
     posix_state *ps;
     platform io;
@@ -665,6 +698,7 @@ int main(void) {
         cmocka_unit_test(test_gst_call_resample),
         cmocka_unit_test(test_files_and_process),
         cmocka_unit_test(test_platform_sysfs_attr),
+        cmocka_unit_test(test_platform_spawn_long_path),
         cmocka_unit_test(test_platform_spawn_stderr),
         cmocka_unit_test(test_platform_faults),
     };

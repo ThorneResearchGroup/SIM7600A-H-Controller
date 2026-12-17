@@ -368,7 +368,6 @@ static void refresh_ui(Ui *ui) {
     }
     ui->nev = 0;
     sim_copy(notice, sizeof notice, ui->notice);
-    search_on = ui->search_on;
     http_gen = ui->http_gen;
     sock_gen = ui->sock_gen;
     if (http_gen != ui->seen_http) {

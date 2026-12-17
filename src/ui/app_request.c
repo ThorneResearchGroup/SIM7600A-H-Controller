@@ -52,8 +52,8 @@ void confirm_box(Ui *ui, GtkWindow *parent, const char *text, const sim_request 
     confirm->req = *req;
     confirm->resume_choice = resume;
     G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-    dialog = gtk_message_dialog_new(parent, GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_QUESTION,
-                                    GTK_BUTTONS_NONE, "%s", text);
+    dialog = gtk_message_dialog_new(parent, (GtkDialogFlags)(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT),
+                                    GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE, "%s", text);
     if (resume) {
         gtk_dialog_add_button(GTK_DIALOG(dialog), "_Resume", 1);
         gtk_dialog_add_button(GTK_DIALOG(dialog), "_Overwrite", 2);

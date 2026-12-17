@@ -358,7 +358,14 @@ static int pure_digits(const char *number, char *out, size_t n) {
 }
 
 static int nanp_national_digits(const char *digits) {
-    return strlen(digits) == 10 && digits[0] >= '2' && digits[0] <= '9' && digits[3] >= '2' && digits[3] <= '9';
+    size_t len = strlen(digits);
+    if (len < 4) {
+        return 0;
+    }
+    if (len != 10 || digits[0] < '2' || digits[0] > '9' || digits[3] < '2' || digits[3] > '9') {
+        return 0;
+    }
+    return 1;
 }
 
 static const char *shorter_national(const char *a, const char *b) {

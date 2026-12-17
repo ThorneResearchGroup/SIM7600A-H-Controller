@@ -856,6 +856,46 @@ void session_plan_gaps(void **state) {
         assert_int_equal(saw_notify, 0);
     }
     session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    fake.plan = 1;
+    arm_platform(&io, &fake);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    {
+        session *probe;
+        int armed = 0;
+        int ready = 0;
+        char err[160];
+        err[0] = '\0';
+        probe = session_new(&io, &cfg, db);
+        assert_non_null(probe);
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_START;
+        assert_int_equal(session_request(probe, &req), SIM_OK);
+        for (i = 0; i < 500 && !ready; i++) {
+            if (strstr(fake.sent, "AT+CLVL=") != NULL && strstr(fake.sent, "AT+CGPS=?") == NULL) {
+                fake.next_error = 1;
+                armed = 1;
+            }
+            if (session_poll(probe, &ev) != 1) {
+                continue;
+            }
+            if (ev.kind == EV_READY) {
+                ready = 1;
+                assert_non_null(strstr(ev.extra, "AT+CGPS=?"));
+            }
+            if (ev.kind == EV_ERROR || ev.kind == EV_DISCONNECTED) {
+                sim_copy(err, sizeof err, ev.text);
+            }
+        }
+        assert_int_equal(armed, 1);
+        assert_int_equal(ready, 1);
+        assert_string_equal(err, "");
+        session_info_copy(probe, &info);
+        assert_non_null(strstr(info.unsupported, "AT+CGPS=?"));
+        session_free(probe);
+    }
+
     store_close(db);
     unlink(small_path);
     unlink(big_path);

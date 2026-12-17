@@ -10,6 +10,8 @@ struct wav_file {
     FILE *fp;
     uint32_t data_bytes;
     uint32_t rate;
+    wav_writer writer;
+    void *writer_ctx;
 };
 
 static void put_le16(unsigned char *p, unsigned v) {
@@ -56,6 +58,8 @@ wav_file *wav_create(const char *path, int rate_hz) {
         return NULL;
     }
     w->rate = wav_rate_of(rate_hz);
+    w->writer = NULL;
+    w->writer_ctx = NULL;
     w->fp = fopen(path, "wb");
     if (w->fp == NULL) {
         sim_free(w);
@@ -78,6 +82,14 @@ void wav_set_rate(wav_file *w, int rate_hz) {
     w->rate = wav_rate_of(rate_hz);
 }
 
+void wav_set_writer(wav_file *w, wav_writer writer, void *ctx) {
+    if (w == NULL) {
+        return;
+    }
+    w->writer = writer;
+    w->writer_ctx = ctx;
+}
+
 sim_status wav_write(wav_file *w, const void *pcm, size_t n) {
     size_t put;
     if (w == NULL || w->fp == NULL || (pcm == NULL && n > 0)) {
@@ -89,11 +101,15 @@ sim_status wav_write(wav_file *w, const void *pcm, size_t n) {
     if ((uint32_t)n > UINT32_MAX - w->data_bytes) {
         return SIM_ERR;
     }
-    put = fwrite(pcm, 1, n, w->fp);
-    w->data_bytes += (uint32_t)put;
+    if (w->writer != NULL) {
+        put = w->writer(pcm, n, w->writer_ctx);
+    } else {
+        put = fwrite(pcm, 1, n, w->fp);
+    }
     if (put != n) {
         return SIM_ERR;
     }
+    w->data_bytes += (uint32_t)n;
     return SIM_OK;
 }
 

@@ -1,6 +1,7 @@
 #define _XOPEN_SOURCE 700
 #include <cmocka.h>
 #include <sqlite3.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +42,7 @@ void test_voicemail_wav(void **state) {
     wav = wav_create(wavpath, 8000);
     assert_non_null(wav);
     assert_int_equal(wav_write(wav, frame, sizeof frame), SIM_OK);
+    assert_int_equal(wav_write(wav, frame, (size_t)UINT32_MAX), SIM_ERR);
     assert_int_equal(wav_finish(wav), SIM_OK);
     fp = fopen(wavpath, "rb");
     assert_non_null(fp);

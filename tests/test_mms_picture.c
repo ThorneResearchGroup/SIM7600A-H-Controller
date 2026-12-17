@@ -60,6 +60,7 @@ void test_mms_picture(void **state) {
     assert_int_equal(mms_notification(mms_ud, sizeof mms_ud, url, sizeof url, from, sizeof from), SIM_OK);
     assert_string_equal(url, "http://mmsc.example/a.bin");
     assert_string_equal(from, "+15551212");
+    assert_int_equal(mms_notification(mms_ud, 0, url, sizeof url, from, sizeof from), SIM_ERR);
     assert_int_equal(mms_is_notification(mms_ud, sizeof mms_ud, 2948), 1);
     assert_int_equal(mms_is_notification(mms_ud, sizeof mms_ud, 0), 1);
     {
@@ -104,6 +105,11 @@ void test_mms_picture(void **state) {
     assert_int_equal(msg.ud_raw[0], 0xDE);
     assert_int_equal(msg.ud_raw[1], 0xAD);
     assert_int_equal(msg.dest_port, 0);
+    memset(&pic, 0, sizeof pic);
+    {
+        static const uint8_t not_retrieve[] = {0x8C, 0x80};
+        assert_int_equal(mms_retrieve(not_retrieve, sizeof not_retrieve, &pic), SIM_ERR);
+    }
     memset(&pic, 0, sizeof pic);
     assert_int_equal(mms_retrieve(mms_retrieve_body, sizeof mms_retrieve_body, &pic), SIM_OK);
     assert_string_equal(pic.text, "hello");

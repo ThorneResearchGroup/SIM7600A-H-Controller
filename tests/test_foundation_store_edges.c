@@ -310,6 +310,18 @@ void foundation_store_edges(void **state) {
     store_close(db);
     remove(path);
 
+    snprintf(path, sizeof path, "%s/noimage.sqlite3", dir);
+    assert_int_equal(exec_sql(path,
+        "PRAGMA user_version=1;"
+        "CREATE TABLE messages(id INTEGER PRIMARY KEY, peer TEXT NOT NULL);"), 0);
+    db = store_open(path);
+    assert_non_null(db);
+    assert_int_equal(store_add_mms(db, "+15551212", "hello", "/tmp/pic.gif", "2026-01-01T00:00:00Z", NULL), SIM_ERR);
+    assert_int_equal(store_add_outgoing_mms(db, "+15551212", "hello", "/tmp/pic.gif", "2026-01-01T00:00:00Z", NULL),
+                     SIM_ERR);
+    store_close(db);
+    remove(path);
+
     rmdir(dir);
 }
 

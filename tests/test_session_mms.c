@@ -295,8 +295,8 @@ void test_session_mms(void **state) {
     n = pump_new(modem, "Picture message", messages, 16, extra, sizeof extra, err, sizeof err, 40);
     assert_true(n > 0);
     assert_string_equal(messages[n - 1].body, "Picture message");
-    assert_string_equal(err, "Start the modem data stack first");
-    assert_null(strstr(fake.sent, "AT+HTTPINIT\n"));
+    assert_string_equal(err, "Could not read the picture message");
+    assert_non_null(strstr(fake.sent, "AT+HTTPINIT\n"));
     session_info_copy(modem, &info);
     assert_int_equal(info.connected, 1);
     session_free(modem);
@@ -511,7 +511,7 @@ void test_session_mms_send(void **state) {
     }
     assert_string_equal(messages[n - 1].status, "failed");
     assert_string_equal(messages[n - 1].direction, "out");
-    assert_string_equal(err, "Start the modem data stack first");
+    assert_string_equal(err, "MMS service is not available");
     assert_null(strstr(fake.sent, "AT+HTTPINIT\n"));
     session_info_copy(modem, &info);
     assert_int_equal(info.connected, 1);

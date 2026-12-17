@@ -577,6 +577,42 @@ static void test_platform_spawn_stderr(void **state) {
     posix_state_free(ps);
 }
 
+static void put_le16(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)(v & 0xffu);
+    p[1] = (unsigned char)((v >> 8) & 0xffu);
+}
+
+static void put_le32(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)(v & 0xffu);
+    p[1] = (unsigned char)((v >> 8) & 0xffu);
+    p[2] = (unsigned char)((v >> 16) & 0xffu);
+    p[3] = (unsigned char)((v >> 24) & 0xffu);
+}
+
+/* Minimal valid 8 kHz 16-bit mono WAV: one silent frame. */
+static void write_min_wav(const char *path) {
+    unsigned char wav[46];
+    FILE *fp;
+    memset(wav, 0, sizeof wav);
+    memcpy(wav, "RIFF", 4);
+    put_le32(wav + 4, 38);
+    memcpy(wav + 8, "WAVE", 4);
+    memcpy(wav + 12, "fmt ", 4);
+    put_le32(wav + 16, 16);
+    put_le16(wav + 20, 1);
+    put_le16(wav + 22, 1);
+    put_le32(wav + 24, 8000);
+    put_le32(wav + 28, 16000);
+    put_le16(wav + 32, 2);
+    put_le16(wav + 34, 16);
+    memcpy(wav + 36, "data", 4);
+    put_le32(wav + 40, 2);
+    fp = fopen(path, "wb");
+    assert_non_null(fp);
+    assert_int_equal(fwrite(wav, 1, sizeof wav, fp), sizeof wav);
+    assert_int_equal(fclose(fp), 0);
+}
+
 static void test_platform_faults(void **state) {
     posix_state *ps;
     platform io;
@@ -645,7 +681,15 @@ static void test_platform_faults(void **state) {
 
     headset_reset("a2dp-sink");
     atomic_store(&pcm_open_fail, 1);
+    assert_int_equal(posix_chime(ps, "default"), -1);
+    snprintf(path, sizeof path, "%s/tone.wav", dir);
+    write_min_wav(path);
+    assert_int_equal(posix_play_wav(ps, path, "default"), -1);
+    unlink(path);
     assert_int_equal(io.pcm_open(io.ctx, "default", "bluez_input.AA:BB:CC:DD:EE:FF", 8000), -1);
+    memset(buf, 0, sizeof buf);
+    assert_int_equal(posix_pcm_write(ps, buf, sizeof buf), -1);
+    assert_int_equal(posix_pcm_read(ps, buf, sizeof buf), -1);
     assert_int_equal(hs_set_n, 2);
     assert_string_equal(hs_sets[0], "headset-head-unit");
     assert_string_equal(hs_sets[1], "a2dp-sink");

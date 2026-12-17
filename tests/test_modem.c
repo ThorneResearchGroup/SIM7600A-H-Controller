@@ -392,6 +392,7 @@ static void test_modem_commands(void **state) {
         assert_memory_equal(raw, "hello\nworld", 11);
         unlink(path);
         config_init(&net);
+        assert_int_equal(mail_deliver(&net, MAIL_OP_LIST, NULL, NULL, NULL, NULL, 0, raw, sizeof raw, &got), SIM_ERR);
         sim_copy(net.ftp_host, sizeof net.ftp_host, "127.0.0.1");
         net.ftp_port = 1;
         assert_int_equal(ftp_fetch(&net, FTP_LIST, 0, NULL, NULL, raw, sizeof raw, &got), SIM_ERR);
@@ -424,6 +425,12 @@ static void test_modem_commands(void **state) {
             unlink(huge);
         }
         assert_int_equal(mail_deliver(&net, MAIL_OP_SEND, "a@b.c", "Hi", "body", NULL, 0, raw, sizeof raw, &got), SIM_ERR);
+        sim_copy(net.mail_pop, sizeof net.mail_pop, "127.0.0.1");
+        net.mail_pop_port = 1;
+        assert_int_equal(mail_deliver(&net, MAIL_OP_READ, NULL, NULL, NULL, NULL, 0, raw, sizeof raw, &got), SIM_ERR);
+        assert_int_equal(mail_deliver(&net, MAIL_OP_DELETE, NULL, NULL, NULL, NULL, 0, raw, sizeof raw, &got), SIM_ERR);
+        assert_int_equal(mail_deliver(&net, MAIL_OP_READ, NULL, NULL, NULL, NULL, -1, raw, sizeof raw, &got), SIM_ERR);
+        assert_int_equal(mail_deliver(&net, MAIL_OP_LIST, NULL, NULL, NULL, NULL, 0, raw, sizeof raw, &got), SIM_ERR);
         memset(&closed, 0, sizeof closed);
         closed.port = 1;
         sim_copy(closed.host, sizeof closed.host, "127.0.0.1");

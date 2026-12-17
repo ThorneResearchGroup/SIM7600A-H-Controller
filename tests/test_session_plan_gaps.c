@@ -150,6 +150,39 @@ void session_plan_gaps(void **state) {
         assert_int_equal(load_stage(modem, ""), SIM_OK);
     }
 
+    {
+        char chunk[5000];
+        http_append_bytes(modem, NULL, 4);
+        http_append_bytes(modem, "x", 0);
+        assert_int_equal(modem->http_len, 0);
+        http_append(modem, NULL);
+        http_append(modem, "");
+        http_append(modem, "+HTTPREAD: 1");
+        assert_int_equal(modem->http_len, 0);
+        http_append_bytes(modem, "abc", 3);
+        assert_int_equal(modem->http_len, 3);
+        assert_memory_equal(modem->http, "abc", 3);
+        http_append(modem, "+HTTPREAD: 9");
+        assert_int_equal(modem->http_len, 3);
+        http_append(modem, "z");
+        assert_int_equal(modem->http_len, 5);
+        assert_memory_equal(modem->http, "abc\nz", 5);
+        while (modem->ev_count > 0) {
+            assert_int_equal(session_poll(modem, &ev), 1);
+        }
+        sim_alloc_fail_from(0);
+        memset(chunk, 'C', sizeof chunk);
+        http_append_bytes(modem, chunk, sizeof chunk);
+        assert_int_equal(session_poll(modem, &ev), 1);
+        assert_int_equal(ev.kind, EV_ERROR);
+        assert_string_equal(ev.text, "HTTP response could not be stored");
+        assert_int_equal(modem->ev_count, 0);
+        assert_int_equal(modem->http_len, 5);
+        assert_memory_equal(modem->http, "abc\nz", 5);
+        sim_alloc_reset();
+        http_reset(modem);
+    }
+
     memset(&req, 0, sizeof req);
     req.kind = REQ_HTTP;
     sim_copy(req.name, sizeof req.name, "GET");

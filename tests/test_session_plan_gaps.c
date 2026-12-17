@@ -183,6 +183,31 @@ void session_plan_gaps(void **state) {
         http_reset(modem);
     }
 
+    {
+        size_t sock_n = 7;
+        const char *sock = session_socket_log(NULL, &sock_n);
+        assert_string_equal(sock, "");
+        assert_int_equal(sock_n, 0);
+        transcript_add(NULL, NULL, 2);
+        transcript_add(modem, NULL, 2);
+        transcript_add(modem, "hi", 0);
+        sock_n = 7;
+        sock = session_socket_log(modem, &sock_n);
+        assert_string_equal(sock, "");
+        assert_int_equal(sock_n, 0);
+        sim_alloc_fail_from(0);
+        transcript_add(modem, "hi", 2);
+        sock_n = 7;
+        sock = session_socket_log(modem, &sock_n);
+        assert_string_equal(sock, "");
+        assert_int_equal(sock_n, 0);
+        sim_alloc_reset();
+        transcript_add(modem, "hi", 2);
+        sock = session_socket_log(modem, &sock_n);
+        assert_string_equal(sock, "hi");
+        assert_int_equal(sock_n, 2);
+    }
+
     memset(&req, 0, sizeof req);
     req.kind = REQ_HTTP;
     sim_copy(req.name, sizeof req.name, "GET");

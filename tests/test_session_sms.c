@@ -95,6 +95,7 @@ void test_session_sms(void **state) {
     int ready = 0;
     int i;
     int spins;
+    int not_sent = 0;
     char last[160];
     (void)state;
     sim_alloc_reset();
@@ -142,12 +143,20 @@ void test_session_sms(void **state) {
     sim_copy(req.extra, sizeof req.extra, "+15551212");
     assert_int_equal(session_request(modem, &req), SIM_OK);
     for (spins = 0; spins < 200; spins++) {
-        session_poll(modem, &ev);
+        if (session_poll(modem, &ev) == 1 && strcmp(ev.text, "Message was not sent") == 0) {
+            not_sent = 1;
+        }
         i = session_messages(modem, "+15551212", messages, 4);
         if (i == 1 && strcmp(messages[0].status, "sent") == 0) {
             break;
         }
     }
+    for (spins = 0; spins < 8; spins++) {
+        if (session_poll(modem, &ev) == 1 && strcmp(ev.text, "Message was not sent") == 0) {
+            not_sent = 1;
+        }
+    }
+    assert_int_equal(not_sent, 0);
     assert_int_equal(session_messages(modem, "+15551212", messages, 4), 1);
     assert_string_equal(messages[0].status, "sent");
     assert_string_equal(messages[0].body, "hello");
@@ -283,6 +292,29 @@ void test_session_sms(void **state) {
             assert_int_equal((int)modem->reports[slot].id, ids[slot]);
             assert_string_equal(modem->reports[slot].refs, "3");
         }
+    }
+
+    {
+        int saw = 0;
+        fake.next_error = 1;
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_SEND_SMS;
+        sim_copy(req.text, sizeof req.text, "nope");
+        sim_copy(req.extra, sizeof req.extra, "+15550010");
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        for (spins = 0; spins < 200; spins++) {
+            if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR &&
+                strcmp(ev.text, "Message was not sent") == 0) {
+                saw = 1;
+            }
+            if (saw && session_messages(modem, "+15550010", messages, 4) == 1 &&
+                strcmp(messages[0].status, "failed") == 0) {
+                break;
+            }
+        }
+        assert_int_equal(saw, 1);
+        assert_int_equal(session_messages(modem, "+15550010", messages, 4), 1);
+        assert_string_equal(messages[0].status, "failed");
     }
 
     memset(&req, 0, sizeof req);

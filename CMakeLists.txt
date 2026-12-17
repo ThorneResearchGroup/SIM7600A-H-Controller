@@ -192,7 +192,7 @@ target_link_libraries(sim7600-messenger PRIVATE sim7600_platform PkgConfig::GTK4
 target_compile_options(sim7600-messenger PRIVATE -Wno-cast-function-type)
 sim7600_instrument(sim7600-messenger)
 
-add_executable(test_photo_row tests/test_photo_row.c src/ui/app_photo.c)
+add_executable(test_photo_row tests/test_photo_row.c src/ui/app_photo.c src/ui/app_request.c)
 target_include_directories(test_photo_row PRIVATE src/ui)
 target_link_libraries(test_photo_row PRIVATE sim7600_platform PkgConfig::GTK4)
 target_compile_options(test_photo_row PRIVATE -Wno-cast-function-type)

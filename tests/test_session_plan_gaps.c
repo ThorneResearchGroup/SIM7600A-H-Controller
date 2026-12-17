@@ -969,6 +969,44 @@ void session_plan_gaps(void **state) {
     assert_int_equal(info.connected, 1);
     session_free(modem);
 
+    memset(&fake, 0, sizeof fake);
+    fake.plan = 1;
+    arm_platform(&io, &fake);
+    modem = boot_modem(&fake, &io, &cfg, db, NULL);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DATA_UP;
+    req.n1 = 1;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    for (i = 0; i < 80; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.data_internal) {
+            break;
+        }
+    }
+    assert_int_equal(info.data_internal, 1);
+    fake.http_mode = 2;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_HTTP_CONSOLE;
+    sim_copy(req.text, sizeof req.text, "AT+HTTPREAD");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    {
+        int saw_http = 0;
+        for (i = 0; i < 20000; i++) {
+            if (session_poll(modem, &ev) != 1) {
+                continue;
+            }
+            if (ev.kind == EV_HTTP) {
+                assert_string_equal(ev.text, "Response is larger than 1 MiB. Choose a file. It is not shown here.");
+                saw_http++;
+            }
+        }
+        assert_int_equal(saw_http, 1);
+    }
+    session_info_copy(modem, &info);
+    assert_int_equal(info.connected, 1);
+    session_free(modem);
+
     store_close(db);
     unlink(small_path);
     unlink(big_path);

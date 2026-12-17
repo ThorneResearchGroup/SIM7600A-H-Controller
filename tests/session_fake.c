@@ -120,6 +120,14 @@ int plan_reply(fake_io *fake, const char *cmd) {
         fake->cpms_sm = strstr(cmd, "\"SM\"") != NULL;
         return 0;
     }
+    if (strcmp(cmd, "AT+CMGL=0") == 0 && fake->unread[0] != '\0') {
+        char buf[700];
+        int index = fake->cpms_sm ? 8 : 3;
+        snprintf(buf, sizeof buf, "\r\n+CMGL: %d,0,,%d\r\n%s\r\n\r\nOK\r\n", index, (int)(strlen(fake->unread) / 2),
+                 fake->unread);
+        queue_text(fake, buf);
+        return 1;
+    }
     if (strcmp(cmd, "AT+CMGL=4") == 0 && fake->pdu[0] != '\0') {
         if (fake->cpms_sm) {
             queue_text(fake, "\r\n+CMGL: 9,1,,20\r\n\r\nOK\r\n");
@@ -128,9 +136,10 @@ int plan_reply(fake_io *fake, const char *cmd) {
         }
         return 1;
     }
-    if (strncmp(cmd, "AT+CMGR=", 8) == 0 && fake->pdu[0] != '\0') {
+    if (strncmp(cmd, "AT+CMGR=", 8) == 0 && (fake->pdu[0] != '\0' || fake->unread[0] != '\0')) {
         char buf[700];
-        snprintf(buf, sizeof buf, "\r\n+CMGR: 0,,%d\r\n%s\r\n\r\nOK\r\n", (int)(strlen(fake->pdu) / 2), fake->pdu);
+        const char *hex = fake->pdu[0] != '\0' ? fake->pdu : fake->unread;
+        snprintf(buf, sizeof buf, "\r\n+CMGR: 0,,%d\r\n%s\r\n\r\nOK\r\n", (int)(strlen(hex) / 2), hex);
         queue_text(fake, buf);
         return 1;
     }
@@ -179,11 +188,11 @@ void reply_for(fake_io *fake, const char *cmd) {
         queue_text(fake, "\r\nERROR\r\n");
         return;
     }
-    if (strcmp(cmd, "AT+CNMI=2,2,0,1,0") == 0 && fake->cnmi_fail != 0) {
+    if (strcmp(cmd, "AT+CNMI=2,1,0,1,0") == 0 && fake->cnmi_fail != 0) {
         queue_text(fake, "\r\n+CMS ERROR: Operation not supported\r\n");
         return;
     }
-    if (strcmp(cmd, "AT+CNMI=2,2,0,2,0") == 0 && fake->cnmi_fail == 2) {
+    if (strcmp(cmd, "AT+CNMI=2,1,0,2,0") == 0 && fake->cnmi_fail == 2) {
         queue_text(fake, "\r\n+CMS ERROR: Operation not supported\r\n");
         return;
     }

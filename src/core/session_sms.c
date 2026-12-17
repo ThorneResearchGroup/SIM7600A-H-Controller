@@ -46,6 +46,31 @@ static void on_status_report(session *s, const pdu_message *msg) {
     }
 }
 
+static int same_incoming(session *s, const char *peer, const char *body, const char *when) {
+    store_message *rows;
+    int n;
+    int i;
+    int hit = 0;
+    if (s->db == NULL || when == NULL || when[0] == '\0') {
+        return 0;
+    }
+    rows = sim_alloc(sizeof(*rows) * 32);
+    if (rows == NULL) {
+        return 0;
+    }
+    n = store_messages_tail(s->db, peer, rows, 32);
+    if (n > 0) {
+        for (i = 0; i < n; i++) {
+            if (sim_eq(rows[i].direction, "in") && sim_eq(rows[i].body, body) && sim_eq(rows[i].created, when)) {
+                hit = 1;
+                break;
+            }
+        }
+    }
+    sim_free(rows);
+    return hit;
+}
+
 static void on_deliver(session *s, const pdu_message *msg) {
     char text[SIM_BODY_MAX];
     int indexes[SIM_PARTS_MAX];
@@ -71,12 +96,14 @@ static void on_deliver(session *s, const pdu_message *msg) {
         char line[128];
         int64_t id = 0;
         int focused = numbers_same(s->focus_peer, msg->number);
+        int dup = 0;
         if (msg->service_time[0] != '\0') {
             sim_copy(when, sizeof when, msg->service_time);
+            dup = same_incoming(s, msg->number, text, msg->service_time);
         } else {
             iso_now(s, when, sizeof when);
         }
-        if (store_add_message(s->db, msg->number, "in", text, when, "received", 1, "", &id) == SIM_OK) {
+        if (!dup && store_add_message(s->db, msg->number, "in", text, when, "received", 1, "", &id) == SIM_OK) {
             store_set_unread(s->db, msg->number, focused ? 0 : 1);
             log_sms_line(msg->number, strlen(text), line, sizeof line);
             log_msg(s, line);

@@ -909,7 +909,8 @@ static void on_ok(session *s) {
         s->sync_step = 2;
         s->script_n = 0;
         s->script_i = 0;
-        if (script_add(s, "AT+CMGL=4", TAG_CMGL, 30000) != 0) {
+        /* Manual sync lists every message. The connect catch-up lists unread only. */
+        if (script_add(s, s->sync_unread ? "AT+CMGL=0" : "AT+CMGL=4", TAG_CMGL, 30000) != 0) {
             fail_action(s, "SMS sync failed");
             return;
         }
@@ -1040,11 +1041,11 @@ static void on_error(session *s, const at_event *ev) {
         const char *cmd = current_cmd(s);
         /* ds=1 is rejected on some SIM7600A-H units; ds=2 still runs the rest of init. */
         if (cmd != NULL && sim_eq(cmd, session_sms_cnmi())) {
-            (void)script_insert_next(s, "AT+CNMI=2,2,0,2,0", TAG_NONE, 5000);
+            (void)script_insert_next(s, "AT+CNMI=2,1,0,2,0", TAG_NONE, 5000);
             advance(s);
             return;
         }
-        if (cmd != NULL && sim_eq(cmd, "AT+CNMI=2,2,0,2,0")) {
+        if (cmd != NULL && sim_eq(cmd, "AT+CNMI=2,1,0,2,0")) {
             advance(s);
             return;
         }
@@ -1091,6 +1092,8 @@ static void on_error(session *s, const at_event *ev) {
     free_stage(s);
     free_snap(s);
     s->sync_step = 0;
+    s->sync_mem = 0;
+    s->sync_unread = 0;
     go_ready(s);
 }
 
@@ -1169,6 +1172,9 @@ void script_finished(session *s) {
         open_gnss(s);
         log_msg(s, "modem ready");
         emit(s, EV_READY, s->info.own_number, s->info.unsupported, 0, s->info.rssi, 0);
+        if (!s->pin_wait) {
+            s->catch_sms = 1;
+        }
         go_ready(s);
         return;
     }

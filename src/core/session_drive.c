@@ -21,6 +21,24 @@
 #include <string.h>
 #include <sys/stat.h>
 
+static int start_unread_catchup(session *s) {
+    s->catch_sms = 0;
+    s->sync_unread = 1;
+    s->sync_mem = 1;
+    s->sync_step = 1;
+    s->inbox_n = 0;
+    commands_reset(s);
+    if (script_add(s, "AT+CPMS=\"ME\",\"ME\",\"ME\"", TAG_NONE, 10000) != 0) {
+        s->sync_step = 0;
+        s->sync_mem = 0;
+        s->sync_unread = 0;
+        fail_action(s, "SMS sync failed");
+        return 1;
+    }
+    begin_filled(s, ACT_SMS_SYNC);
+    return 1;
+}
+
 static int pump_maint(session *s) {
     char cmd[64];
     int idx;
@@ -58,7 +76,15 @@ static int pump_maint(session *s) {
         }
         s->sync_step = 0;
         s->sync_mem = 0;
+        s->sync_unread = 0;
         emit(s, EV_REFRESH, "SMS sync finished", NULL, 0, 0, 0);
+        /* Catch-up starts on the next idle poll, still before status. */
+        if (s->catch_sms) {
+            return 1;
+        }
+    }
+    if (s->catch_sms && s->sync_step == 0 && s->inbox_n == 0 && s->del_n == 0) {
+        return start_unread_catchup(s);
     }
     return 0;
 }
@@ -343,7 +369,7 @@ unsigned session_rev(const session *s) {
 }
 
 const char *session_sms_cnmi(void) {
-    return "AT+CNMI=2,2,0,1,0";
+    return "AT+CNMI=2,1,0,1,0";
 }
 
 const char *session_payload(const session *s, size_t *len) {

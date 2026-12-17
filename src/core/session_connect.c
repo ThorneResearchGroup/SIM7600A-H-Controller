@@ -286,6 +286,12 @@ void begin_connect(session *s) {
     s->status_queued = 0;
     s->cip_links_pending = 0;
     sms_assembly_clear(&s->assembly);
+    s->sync_step = 0;
+    s->sync_mem = 0;
+    s->sync_unread = 0;
+    s->catch_sms = 0;
+    s->inbox_n = 0;
+    s->del_n = 0;
     if (s->cfg.baud <= 0) {
         s->cfg.baud = 115200;
     }
@@ -631,6 +637,7 @@ void start_one(session *s, const sim_request *req) {
     if (req->kind == REQ_SYNC_SMS) {
         s->sync_mem = 1;
         s->sync_step = 1;
+        s->sync_unread = 0;
         s->inbox_n = 0;
         commands_reset(s);
         script_add(s, "AT+CPMS=\"ME\",\"ME\",\"ME\"", TAG_NONE, 10000);

@@ -195,6 +195,36 @@ void test_session_mms(void **state) {
     assert_int_equal(info.connected, 1);
     assert_int_equal(info.data_internal, 1);
 
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_SOCKET_OPEN;
+    req.n1 = 0;
+    req.n2 = 1;
+    req.n3 = SOCKF_TRANSPARENT;
+    sim_copy(req.extra, sizeof req.extra, "127.0.0.1");
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    {
+        int saw_error = 0;
+        int saw_socket = 0;
+        for (i = 0; i < 40; i++) {
+            if (session_poll(modem, &ev) != 1) {
+                if (saw_error) {
+                    break;
+                }
+                continue;
+            }
+            if (ev.kind == EV_SOCKET) {
+                saw_socket = 1;
+            }
+            if (ev.kind == EV_ERROR && strcmp(ev.text, "Transparent mode is not available on this computer") == 0) {
+                saw_error = 1;
+            }
+        }
+        assert_int_equal(saw_error, 1);
+        assert_int_equal(saw_socket, 0);
+    }
+    session_info_copy(modem, &info);
+    assert_int_equal(info.connected, 1);
+
     fake.http_mode = 1;
     fake.http_fail = 0;
     {

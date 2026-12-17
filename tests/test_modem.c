@@ -402,6 +402,9 @@ static void test_modem_commands(void **state) {
         closed.port = 1;
         sim_copy(closed.host, sizeof closed.host, "127.0.0.1");
         assert_int_equal(tcp_exchange(SOCK_OP_OPEN, &closed, NULL, 0, NULL, 0, NULL), SIM_ERR);
+        closed.transparent = 1;
+        assert_int_equal(tcp_exchange(SOCK_OP_OPEN, &closed, NULL, 0, NULL, 0, NULL), SIM_DENIED);
+        closed.transparent = 0;
         closed.link = 10;
         assert_int_equal(tcp_exchange(SOCK_OP_OPEN, &closed, NULL, 0, NULL, 0, NULL), SIM_DENIED);
     }

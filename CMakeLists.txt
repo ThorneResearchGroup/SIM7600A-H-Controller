@@ -197,6 +197,7 @@ target_include_directories(test_photo_row PRIVATE src/ui)
 target_link_libraries(test_photo_row PRIVATE sim7600_platform PkgConfig::GTK4)
 target_compile_options(test_photo_row PRIVATE -Wno-cast-function-type)
 sim7600_instrument(test_photo_row)
+add_test(NAME test_photo_row COMMAND test_photo_row)
 
 include(GNUInstallDirs)
 install(TARGETS sim7600-messenger RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

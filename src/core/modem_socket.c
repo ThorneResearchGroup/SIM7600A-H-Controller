@@ -239,6 +239,10 @@ sim_status tcp_exchange(int op, const sock_request *req, const void *data, size_
     if (req == NULL || !link_ok(req->link)) {
         return req == NULL ? SIM_ERR : SIM_DENIED;
     }
+    if (req->transparent && (op == SOCK_OP_OPEN || op == SOCK_OP_LISTEN ||
+                             (req->listen && op != SOCK_OP_SEND && op != SOCK_OP_CLOSE))) {
+        return SIM_DENIED;
+    }
     if (op == SOCK_OP_CLOSE) {
         if (link_fd[req->link] < 0) {
             return SIM_ERR;

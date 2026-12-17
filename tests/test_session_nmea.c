@@ -443,4 +443,33 @@ void session_nmea_ingest(void **state) {
     assert_int_equal(info.call_state, 0);
     session_free(modem);
     assert_int_equal(fake.gnss_stops, 1);
+
+    {
+        store *db;
+        store_message hit;
+        char dir[] = "/tmp/sim7600-nmea-search-XXXXXX";
+        char db_path[256];
+        int n;
+
+        assert_non_null(mkdtemp(dir));
+        snprintf(db_path, sizeof db_path, "%s/messenger.sqlite3", dir);
+        db = store_open(db_path);
+        assert_non_null(db);
+        modem = session_new(&io, &cfg, db);
+        assert_non_null(modem);
+        memset(&hit, 0, sizeof hit);
+        assert_int_equal(session_search_results(modem, &hit, 1), -1);
+        session_free(modem);
+        store_close(db);
+
+        modem = session_new(&io, &cfg, NULL);
+        assert_non_null(modem);
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_TICK;
+        for (n = 0; n < 8; n++) {
+            assert_int_equal(session_request(modem, &req), SIM_OK);
+        }
+        assert_int_equal(session_request(modem, &req), SIM_BUSY);
+        session_free(modem);
+    }
 }

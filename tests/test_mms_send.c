@@ -53,6 +53,11 @@ void test_mms_send(void **state) {
                      SIM_ERR);
     assert_int_equal(mms_build_send("+15551212", "", NULL, 0, MMS_IMG_NONE, pdu, sizeof pdu, &n), SIM_ERR);
     assert_int_equal(mms_build_send("+15551212", "hello", gif, sizeof gif, MMS_IMG_GIF, pdu, sizeof pdu, &n), SIM_OK);
+    {
+        uint8_t one[1];
+        size_t one_n = 0;
+        assert_int_equal(mms_build_send("+15551212", "hello", NULL, 0, MMS_IMG_NONE, one, 1, &one_n), SIM_TRUNCATED);
+    }
     assert_true(n >= 2);
     assert_int_equal(pdu[0], 0x8C);
     assert_int_equal(pdu[1], 0x80);

@@ -18,6 +18,7 @@ typedef struct {
     size_t sent_len;
     char inject[800];
     char pdu[400];
+    char unread[400];
     int bin_left;
     int plan;
     int cip_mode;
@@ -112,6 +113,7 @@ int fake_read_fd(void *ctx, int fd, char *buf, size_t n);
 int fake_signal(void *ctx, int pid, int sig);
 int fake_wait(void *ctx, int pid, int timeout_ms, int *status);
 void test_session_sms(void **state);
+void test_offline_sms(void **state);
 int fake_file_size(void *ctx, const char *path, int64_t *out);
 int fake_read_file(void *ctx, const char *path, char *buf, size_t n, size_t *out);
 void arm_platform(platform *io, fake_io *fake);

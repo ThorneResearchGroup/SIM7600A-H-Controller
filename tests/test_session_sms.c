@@ -67,8 +67,8 @@ static void assert_cnmi_boot(int mode, int want_fallback) {
     session_info_copy(modem, &info);
     assert_int_equal(info.connected, 1);
     assert_string_equal(info.error, "");
-    pref = strstr(fake.sent, "AT+CNMI=2,2,0,1,0\n");
-    fall = strstr(fake.sent, "AT+CNMI=2,2,0,2,0\n");
+    pref = strstr(fake.sent, "AT+CNMI=2,1,0,1,0\n");
+    fall = strstr(fake.sent, "AT+CNMI=2,1,0,2,0\n");
     assert_non_null(pref);
     if (want_fallback) {
         assert_non_null(fall);
@@ -133,8 +133,9 @@ void test_session_sms(void **state) {
     }
     assert_string_equal(last, "");
     assert_int_equal(ready, 1);
-    assert_non_null(strstr(fake.sent, "AT+CNMI=2,2,0,1,0\n"));
-    assert_null(strstr(fake.sent, "AT+CNMI=2,2,0,2,0\n"));
+    assert_non_null(strstr(fake.sent, "AT+CNMI=2,1,0,1,0\n"));
+    assert_null(strstr(fake.sent, "AT+CNMI=2,2,0,1,0\n"));
+    assert_null(strstr(fake.sent, "AT+CNMI=2,1,0,2,0\n"));
     memset(&req, 0, sizeof req);
     req.kind = REQ_SEND_SMS;
     sim_copy(req.text, sizeof req.text, "hello");
@@ -274,4 +275,103 @@ void test_session_sms(void **state) {
     store_close(db);
     assert_cnmi_boot(1, 1);
     assert_cnmi_boot(2, 1);
+}
+
+static void unread_deliver(char *hex, size_t n) {
+    uint8_t frame[32];
+    uint8_t sept[8];
+    uint8_t packed[8];
+    size_t nsept = 0;
+    size_t npack = 0;
+    memset(frame, 0, sizeof frame);
+    frame[1] = 0x00;
+    frame[2] = 0x08;
+    frame[3] = 0x91;
+    frame[4] = 0x51;
+    frame[5] = 0x55;
+    frame[6] = 0x00;
+    frame[7] = 0x20;
+    frame[10] = 0x42;
+    frame[11] = 0x30;
+    frame[12] = 0x51;
+    frame[13] = 0x41;
+    frame[14] = 0x03;
+    frame[15] = 0x54;
+    assert_int_equal(gsm7_from_utf8("hello", sept, sizeof sept, &nsept), SIM_OK);
+    assert_int_equal(gsm7_pack(sept, nsept, packed, sizeof packed, &npack), SIM_OK);
+    frame[17] = (uint8_t)npack;
+    memcpy(frame + 18, packed, npack);
+    assert_int_equal(hex_encode(frame, 18 + npack, hex, n), SIM_OK);
+}
+
+static int pump_sync(session *modem, int spins) {
+    int i;
+    int syncs = 0;
+    for (i = 0; i < spins && syncs < 1; i++) {
+        session_event ev;
+        if (session_poll(modem, &ev) != 1) {
+            continue;
+        }
+        if (ev.kind == EV_DISCONNECTED) {
+            fail_msg("disconnected: %s", ev.text);
+        }
+        if (ev.kind == EV_ERROR) {
+            fail_msg("error: %s", ev.text);
+        }
+        if (ev.kind == EV_REFRESH && strcmp(ev.text, "SMS sync finished") == 0) {
+            syncs++;
+        }
+    }
+    return syncs;
+}
+
+void test_offline_sms(void **state) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    session *modem;
+    store *db;
+    sim_request req;
+    store_message messages[4];
+    char dir[] = "/tmp/sim7600-offline-XXXXXX";
+    char db_path[256];
+    (void)state;
+    sim_alloc_reset();
+    memset(&fake, 0, sizeof fake);
+    fake.plan = 1;
+    unread_deliver(fake.unread, sizeof fake.unread);
+    arm_platform(&io, &fake);
+    assert_non_null(mkdtemp(dir));
+    snprintf(db_path, sizeof db_path, "%s/messenger.sqlite3", dir);
+    db = store_open(db_path);
+    assert_non_null(db);
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    modem = session_new(&io, &cfg, db);
+    assert_non_null(modem);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_START;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    assert_int_equal(pump_sync(modem, 800), 1);
+    assert_int_equal(session_messages(modem, "+15550002", messages, 4), 1);
+    assert_string_equal(messages[0].direction, "in");
+    assert_string_equal(messages[0].body, "hello");
+    assert_string_equal(messages[0].created, "2024-03-15T14:30:45Z");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_RETRY;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    assert_int_equal(pump_sync(modem, 800), 1);
+    assert_int_equal(session_messages(modem, "+15550002", messages, 4), 1);
+    assert_string_equal(messages[0].body, "hello");
+    assert_string_equal(messages[0].created, "2024-03-15T14:30:45Z");
+    assert_non_null(strstr(fake.sent, "AT+CNMI=2,1,0,1,0\n"));
+    assert_null(strstr(fake.sent, "AT+CNMI=2,2,0,1,0\n"));
+    assert_non_null(strstr(fake.sent, "AT+CMGL=0\n"));
+    assert_non_null(strstr(fake.sent, "AT+CPMS=\"ME\",\"ME\",\"ME\"\n"));
+    assert_non_null(strstr(fake.sent, "AT+CPMS=\"SM\",\"SM\",\"SM\"\n"));
+    assert_non_null(strstr(fake.sent, "AT+CMGD=3\n"));
+    assert_null(strstr(fake.sent, "AT+CMGD=8\n"));
+    session_free(modem);
+    store_close(db);
+    printf("offline sms stored\n");
 }

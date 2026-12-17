@@ -21,6 +21,7 @@
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_session_sms),
+        cmocka_unit_test(test_offline_sms),
         cmocka_unit_test(session_plan_gaps),
         cmocka_unit_test(session_nmea_ingest),
         cmocka_unit_test(test_session_inhibit_canonical),

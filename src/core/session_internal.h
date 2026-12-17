@@ -183,6 +183,8 @@ struct session {
     int expect_pdu;
     int sync_step;
     int sync_mem;
+    int sync_unread;
+    int catch_sms;
     store_contact *snap;
     int snap_n;
     int data_goal;

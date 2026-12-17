@@ -38,6 +38,7 @@ void test_strings(void **state) {
     sim_fmt(buf, sizeof buf, "n=%d", 3);
     assert_string_equal(buf, "n=3");
     sim_fmt(buf, 2, "abcd");
+    assert_string_equal(buf, "a");
     assert_int_equal(sim_eq(NULL, "a"), 0);
     assert_int_equal(sim_eq("a", NULL), 0);
     assert_int_equal(sim_eq("a", "a"), 1);

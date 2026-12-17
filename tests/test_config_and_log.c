@@ -156,6 +156,7 @@ void test_config_and_log(void **state) {
     }
     log_redact(NULL, NULL, 0);
     log_redact(NULL, red, sizeof red);
+    assert_string_equal(red, "");
     log_redact("password=secret tail", red, sizeof red);
     assert_string_equal(red, "password=***");
     log_redact("password=secret\nkept", red, sizeof red);
@@ -167,6 +168,7 @@ void test_config_and_log(void **state) {
     log_redact("spin=1", red, sizeof red);
     assert_string_equal(red, "spin=1");
     log_redact("hello", red, 2);
+    assert_string_equal(red, "h");
     assert_int_equal(log_should_rotate(SIM_LOG_LIMIT - 1), 0);
     assert_int_equal(log_should_rotate(SIM_LOG_LIMIT), 1);
     log_sms_line(NULL, 0, NULL, 0);

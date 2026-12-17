@@ -1,6 +1,7 @@
 #define _XOPEN_SOURCE 700
 
 #include <cmocka.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -397,6 +398,31 @@ static void test_modem_commands(void **state) {
         sim_copy(net.mail_smtp, sizeof net.mail_smtp, "127.0.0.1");
         net.mail_smtp_port = 1;
         sim_copy(net.mail_from, sizeof net.mail_from, "me@example.com");
+        assert_int_equal(mail_deliver(&net, MAIL_OP_SEND, "a@b.c", "Hi", "body", NULL, 0, raw, sizeof raw, NULL), SIM_ERR);
+        assert_int_equal(mail_deliver(NULL, MAIL_OP_SEND, "a@b.c", "Hi", "body", NULL, 0, raw, sizeof raw, &got), SIM_ERR);
+        assert_int_equal(mail_deliver(&net, MAIL_OP_LIST, NULL, NULL, NULL, NULL, 0, NULL, 0, &got), SIM_ERR);
+        assert_int_equal(mail_deliver(&net, 9, "a@b.c", "Hi", "body", NULL, 0, raw, sizeof raw, &got), SIM_DENIED);
+        assert_int_equal(mail_deliver(&net, MAIL_OP_SEND, "a@b.c", "Hi", "bad\nbody", NULL, 0, raw, sizeof raw, &got),
+                         SIM_DENIED);
+        {
+            char long_body[SIM_BODY_MAX + 1];
+            const char *missing = "/tmp/sim7600-mail-missing.bin";
+            const char *huge = "/tmp/sim7600-mail-huge.bin";
+            int huge_fd;
+            memset(long_body, 'A', SIM_BODY_MAX);
+            long_body[SIM_BODY_MAX] = '\0';
+            assert_int_equal(mail_deliver(&net, MAIL_OP_SEND, "a@b.c", "Hi", long_body, NULL, 0, raw, sizeof raw, &got),
+                             SIM_TRUNCATED);
+            assert_int_equal(mail_deliver(&net, MAIL_OP_SEND, "a@b.c", "Hi", "body", missing, 0, raw, sizeof raw, &got),
+                             SIM_ERR);
+            huge_fd = open(huge, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+            assert_true(huge_fd >= 0);
+            assert_int_equal(ftruncate(huge_fd, 5242881), 0);
+            close(huge_fd);
+            assert_int_equal(mail_deliver(&net, MAIL_OP_SEND, "a@b.c", "Hi", "body", huge, 0, raw, sizeof raw, &got),
+                             SIM_TRUNCATED);
+            unlink(huge);
+        }
         assert_int_equal(mail_deliver(&net, MAIL_OP_SEND, "a@b.c", "Hi", "body", NULL, 0, raw, sizeof raw, &got), SIM_ERR);
         memset(&closed, 0, sizeof closed);
         closed.port = 1;

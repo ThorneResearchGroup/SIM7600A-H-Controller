@@ -199,6 +199,29 @@ void test_session_sms(void **state) {
         assert_string_equal(messages[0].body, "hello");
 
         {
+            int n_out = session_messages(modem, "+15551212", messages, 4);
+            int n_in = session_messages(modem, "+15550002", messages, 4);
+            int saw = 0;
+            snprintf(fake.inject, sizeof fake.inject, "\r\n+CMT: ,1\r\nzz\r\n");
+            memset(&req, 0, sizeof req);
+            req.kind = REQ_VOLUME;
+            req.n1 = 3;
+            assert_int_equal(session_request(modem, &req), SIM_OK);
+            for (spins = 0; spins < 40; spins++) {
+                if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR &&
+                    strcmp(ev.text, "Could not decode the message") == 0) {
+                    saw = 1;
+                    break;
+                }
+            }
+            assert_int_equal(saw, 1);
+            assert_int_equal(session_messages(modem, "+15551212", messages, 4), n_out);
+            assert_int_equal(session_messages(modem, "+15550002", messages, 4), n_in);
+            assert_string_equal(messages[0].body, "hello");
+            assert_string_equal(messages[0].direction, "in");
+        }
+
+        {
             char submit[2][400];
             int scount = 0;
             assert_int_equal(pdu_build_submits("+15550003", "hello", 0, submit, &scount), SIM_OK);

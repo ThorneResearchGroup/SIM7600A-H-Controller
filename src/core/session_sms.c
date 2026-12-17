@@ -124,6 +124,7 @@ static void on_deliver(session *s, const pdu_message *msg) {
 void on_pdu(session *s, const char *hex) {
     pdu_message msg;
     if (pdu_decode(hex, &msg) != SIM_OK) {
+        emit(s, EV_ERROR, "Could not decode the message", NULL, 0, 0, 0);
         return;
     }
     if (msg.kind == 1) {

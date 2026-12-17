@@ -79,7 +79,7 @@ cmake --build /tmp/sim7600-build
 ctest --test-dir /tmp/sim7600-build --output-on-failure
 ```
 
-Use `gcc-14` on machines whose default `cc` cannot link the address sanitizer. Coverage is a separate build without sanitizers. `cmake/coverage.sh` prints a report and does not fail the build. CI runs the sanitizer tests with gcc and clang, plus a gcc coverage build. GTK code under `src/ui/` is outside the coverage gate.
+Use `gcc-14` on machines whose default `cc` cannot link the address sanitizer. Coverage is a separate build without sanitizers. `cmake/coverage.sh` prints a report and exits non-zero below 100 percent line or branch coverage. CI runs that script once the tree is already at 100 percent. CI runs the sanitizer tests with gcc and clang, plus a gcc coverage build. GTK code under `src/ui/` is outside the coverage gate.
 
 ## Hardware checklist
 

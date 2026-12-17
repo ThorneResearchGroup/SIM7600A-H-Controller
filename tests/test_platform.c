@@ -707,6 +707,20 @@ static void test_platform_faults(void **state) {
     assert_string_equal(hs_sets[1], "a2dp-sink");
     assert_string_equal(hs_active, "a2dp-sink");
     headset_fake = 0;
+
+    {
+        char chosen[64];
+        snd_pcm_t *alsa = NULL;
+        pa_simple *pa = NULL;
+
+        assert_int_equal(probe_capture_name("default", chosen, sizeof chosen), -2);
+        atomic_store(&pcm_open_fail, 1);
+        assert_int_equal(open_resolved_capture(&alsa, &pa, "default", "call"), -1);
+        atomic_store(&pcm_open_fail, 0);
+        assert_int_equal(open_resolved_capture(&alsa, &pa, "default", "call"), 0);
+        assert_int_equal(snd_pcm_close(alsa), 0);
+        atomic_store(&pcm_open_fail, 0);
+    }
     posix_state_free(ps);
 }
 

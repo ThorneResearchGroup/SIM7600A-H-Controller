@@ -160,6 +160,9 @@ void finish_sms(session *s) {
     if (s->db != NULL && s->sms_id > 0) {
         store_update_message(s->db, s->sms_id, status, refs);
     }
+    if (s->sms_failed) {
+        emit(s, EV_ERROR, "Message was not sent", NULL, 0, 0, 0);
+    }
     emit(s, EV_REFRESH, NULL, NULL, 0, 0, s->sms_id);
     go_ready(s);
 }

@@ -721,6 +721,17 @@ static void test_platform_faults(void **state) {
         assert_int_equal(snd_pcm_close(alsa), 0);
         atomic_store(&pcm_open_fail, 0);
     }
+    {
+        int marker = 0;
+
+        assert_non_null(ps);
+        assert_int_equal(posix_start_gnss(NULL, NULL, 0), -1);
+        assert_int_equal(posix_start_gnss(ps, NULL, 0), -1);
+        assert_int_equal(posix_start_gnss(ps, (session *)&marker, -1), -1);
+        assert_int_equal(posix_start_pcm(NULL, NULL, 0), -1);
+        assert_int_equal(posix_start_pcm(ps, NULL, 0), -1);
+        assert_int_equal(posix_start_pcm(ps, (session *)&marker, -1), -1);
+    }
     posix_state_free(ps);
 }
 

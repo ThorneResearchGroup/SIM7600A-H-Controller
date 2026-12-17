@@ -591,13 +591,14 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    home = getenv("HOME");
+    home = getenv("HOME"); // NOLINT(concurrency-mt-unsafe): single read before threads start
     if (home == NULL || home[0] == '\0') {
         fprintf(stderr, "HOME is not set\n");
         return 1;
     }
     config_init(&cfg);
-    if (config_set_paths(&cfg, home, getenv("XDG_CONFIG_HOME"), getenv("XDG_DATA_HOME")) != SIM_OK) {
+    if (config_set_paths(&cfg, home, getenv("XDG_CONFIG_HOME"), // NOLINT(concurrency-mt-unsafe): single read before threads start
+                         getenv("XDG_DATA_HOME")) != SIM_OK) {  // NOLINT(concurrency-mt-unsafe): single read before threads start
         fprintf(stderr, "Could not build the configuration paths\n");
         return 1;
     }

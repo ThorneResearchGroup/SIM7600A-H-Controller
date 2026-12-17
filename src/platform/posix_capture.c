@@ -22,7 +22,7 @@ static void cap_probe_free(cap_probe *q) {
     for (i = 0; i < q->count; i++) {
         free(q->names[i]);
     }
-    free(q->names);
+    free((void *)q->names);
     q->names = NULL;
     q->count = 0;
     q->cap = 0;
@@ -42,7 +42,7 @@ static int cap_probe_add(cap_probe *q, const char *name) {
         if (ncap < q->cap) {
             return -1;
         }
-        grown = realloc(q->names, (size_t)ncap * sizeof *grown);
+        grown = realloc((void *)q->names, (size_t)ncap * sizeof *grown);
         if (grown == NULL) {
             return -1;
         }

@@ -265,7 +265,7 @@ int start_mms_post(session *s) {
     sim_status st;
     const char *why;
     int rc;
-    if (s->mms_body == NULL || s->mms_body_len == 0 || s->mms_body_len > 300u * 1024u) {
+    if (s->mms_body == NULL || s->mms_body_len == 0 || s->mms_body_len > (size_t)300 * 1024) {
         mms_mark_failed(s, "The picture is too large");
         return -1;
     }
@@ -378,7 +378,7 @@ void begin_picture(session *s, const pdu_message *msg, const int *indexes, int n
     mms_enqueue(s, bring, s->internal_kind, url);
 }
 
-#define MMS_POST_MAX (300u * 1024u)
+#define MMS_POST_MAX ((size_t)300 * 1024)
 
 static int load_picture_file(session *s, const char *path, uint8_t **out, size_t *out_n) {
     int64_t sz = 0;

@@ -221,7 +221,7 @@ static int write_joined(char *out, size_t out_n, const char *prefix, const char 
         return 1;
     }
     for (i = 0; i < n; i++) {
-        out[pre + i] = addr[i] == ':' ? '_' : addr[i];
+        out[pre + i] = (char)(addr[i] == ':' ? '_' : addr[i]);
     }
     out[pre + n] = '\0';
     return 1;

@@ -11,7 +11,7 @@
 #define AT_TX 1024
 #define AT_READ 256
 #define AT_TIMEOUT_MAX 180000
-#define AT_PAYLOAD_MAX (8u * 1024u * 1024u)
+#define AT_PAYLOAD_MAX ((size_t)8 * 1024 * 1024)
 
 struct at_engine {
     const platform *io;
@@ -186,9 +186,7 @@ static void classify(at_engine *at, const char *line, at_event *ev) {
             ev->kind = AT_ERROR;
             ev->code = error_code(line);
         }
-    } else if (at->pending && is_urc(line)) {
-        ev->kind = AT_URC;
-    } else if (at->pending) {
+    } else if (at->pending && !is_urc(line)) {
         ev->kind = AT_LINE;
     } else {
         ev->kind = AT_URC;

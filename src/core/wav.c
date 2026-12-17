@@ -30,10 +30,10 @@ static uint32_t wav_rate_of(int rate_hz) {
 
 static void fill_header(unsigned char hdr[44], uint32_t rate, uint32_t data_bytes) {
     memset(hdr, 0, 44);
-    memcpy(hdr, "RIFF", 4);
+    memcpy(hdr, "RIFF", 4); // NOLINT(bugprone-not-null-terminated): tags are not C strings
     put_le32(hdr + 4, 36u + data_bytes);
-    memcpy(hdr + 8, "WAVE", 4);
-    memcpy(hdr + 12, "fmt ", 4);
+    memcpy(hdr + 8, "WAVE", 4); // NOLINT(bugprone-not-null-terminated): tags are not C strings
+    memcpy(hdr + 12, "fmt ", 4); // NOLINT(bugprone-not-null-terminated): tags are not C strings
     put_le32(hdr + 16, 16);
     put_le16(hdr + 20, 1);
     put_le16(hdr + 22, 1);
@@ -41,7 +41,7 @@ static void fill_header(unsigned char hdr[44], uint32_t rate, uint32_t data_byte
     put_le32(hdr + 28, rate * 2u);
     put_le16(hdr + 32, 2);
     put_le16(hdr + 34, 16);
-    memcpy(hdr + 36, "data", 4);
+    memcpy(hdr + 36, "data", 4); // NOLINT(bugprone-not-null-terminated): tags are not C strings
     put_le32(hdr + 40, data_bytes);
 }
 

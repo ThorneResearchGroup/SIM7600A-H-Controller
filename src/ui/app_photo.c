@@ -216,7 +216,7 @@ int app_realize_outgoing_photo_row(void) {
     sim_copy(msg.body, sizeof msg.body, "Picture");
     memset(pixels, 0x7f, sizeof pixels);
     bytes = g_bytes_new(pixels, sizeof pixels);
-    tex = gdk_memory_texture_new(64, 64, GDK_MEMORY_R8G8B8A8, bytes, 64 * 4);
+    tex = gdk_memory_texture_new(64, 64, GDK_MEMORY_R8G8B8A8, bytes, (gsize)64 * 4);
     g_bytes_unref(bytes);
     if (tex == NULL) {
         return 1;

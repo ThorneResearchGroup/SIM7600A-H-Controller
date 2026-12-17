@@ -125,6 +125,31 @@ void session_plan_gaps(void **state) {
     assert_int_equal(info.caps.links, 10);
     assert_int_equal(info.data_internal, 0);
 
+    {
+        char missing[256];
+        int (*saved_size)(void *, const char *, int64_t *);
+        int (*saved_read)(void *, const char *, char *, size_t, size_t *);
+        assert_int_equal(load_stage(modem, ""), SIM_OK);
+        snprintf(missing, sizeof missing, "%s/absent.bin", dir);
+        assert_int_equal(load_stage(modem, missing), SIM_ERR);
+        assert_int_equal(load_stage(modem, big_path), SIM_TRUNCATED);
+        assert_int_equal(load_stage(modem, small_path), SIM_OK);
+        assert_int_equal(modem->stage_len, 3);
+        assert_memory_equal(modem->stage, "abc", 3);
+        assert_int_equal(chmod(small_path, 0), 0);
+        assert_int_equal(load_stage(modem, small_path), SIM_ERR);
+        assert_int_equal(chmod(small_path, 0600), 0);
+        saved_size = modem->io.file_size;
+        saved_read = modem->io.read_file;
+        modem->io.file_size = NULL;
+        assert_int_equal(load_stage(modem, small_path), SIM_ERR);
+        modem->io.file_size = saved_size;
+        modem->io.read_file = NULL;
+        assert_int_equal(load_stage(modem, small_path), SIM_ERR);
+        modem->io.read_file = saved_read;
+        assert_int_equal(load_stage(modem, ""), SIM_OK);
+    }
+
     memset(&req, 0, sizeof req);
     req.kind = REQ_HTTP;
     sim_copy(req.name, sizeof req.name, "GET");

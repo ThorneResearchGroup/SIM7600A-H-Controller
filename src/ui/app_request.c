@@ -20,7 +20,11 @@ int push_req(Ui *ui, const sim_request *req) {
         queued = 1;
     }
     g_mutex_unlock(&ui->req_mu);
-    return queued;
+    if (queued == 0) {
+        show_notice(ui, "Could not queue that request");
+        return 0;
+    }
+    return 1;
 }
 
 sim_request req_kind(int kind) {

@@ -550,6 +550,21 @@ void window_set_page(Ui *ui, const char *name, GtkWidget *child) {
     gtk_stack_set_visible_child_name(stack, name);
 }
 
+/* The parent holds the only reference. Keep one across unparent or GTK finalizes the widget.
+ * Viewport and scrolled window also store the child aside from the sibling list. */
+static void detach_kept(GtkWidget *child) {
+    GtkWidget *old = gtk_widget_get_parent(child);
+    if (old == NULL) {
+        return;
+    }
+    gtk_widget_unparent(child);
+    if (GTK_IS_VIEWPORT(old) && gtk_viewport_get_child(GTK_VIEWPORT(old)) == child) {
+        gtk_viewport_set_child(GTK_VIEWPORT(old), NULL);
+    } else if (GTK_IS_SCROLLED_WINDOW(old) && gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(old)) == child) {
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(old), NULL);
+    }
+}
+
 static void reparent_box(GtkWidget *child, GtkWidget *box) {
     GtkWidget *old;
     if (child == NULL || box == NULL) {
@@ -559,10 +574,19 @@ static void reparent_box(GtkWidget *child, GtkWidget *box) {
     if (old == box) {
         return;
     }
-    if (old != NULL) {
-        gtk_widget_unparent(child);
-    }
+    g_object_ref(child);
+    detach_kept(child);
     gtk_box_append(GTK_BOX(box), child);
+    g_object_unref(child);
+}
+
+static GtkWidget *scrolled_kept(GtkWidget *child) {
+    GtkWidget *window;
+    g_object_ref(child);
+    detach_kept(child);
+    window = scrolled(child);
+    g_object_unref(child);
+    return window;
 }
 
 static int note_is_on(const char *text) {
@@ -628,24 +652,6 @@ void single_window_attach(void *ui) {
     if (g_object_get_data(G_OBJECT(u->main_window), "single-window") != NULL) {
         return;
     }
-    if (u->banner != NULL && gtk_widget_get_parent(u->banner) != NULL) {
-        gtk_widget_unparent(u->banner);
-    }
-    if (u->status_label != NULL && gtk_widget_get_parent(u->status_label) != NULL) {
-        gtk_widget_unparent(u->status_label);
-    }
-    if (u->pause_label != NULL && gtk_widget_get_parent(u->pause_label) != NULL) {
-        gtk_widget_unparent(u->pause_label);
-    }
-    if (u->search_entry != NULL && gtk_widget_get_parent(u->search_entry) != NULL) {
-        gtk_widget_unparent(u->search_entry);
-    }
-    if (gtk_widget_get_parent(u->contacts_list) != NULL) {
-        gtk_widget_unparent(u->contacts_list);
-    }
-    if (u->notice_label != NULL && gtk_widget_get_parent(u->notice_label) != NULL) {
-        gtk_widget_unparent(u->notice_label);
-    }
     root = vbox_new();
     gtk_widget_set_name(root, "single-window");
     reparent_box(u->banner, root);
@@ -663,7 +669,7 @@ void single_window_attach(void *ui) {
     thread = window_thread_column(u);
     gtk_stack_add_named(stack, thread, "thread");
     paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
-    gtk_paned_set_start_child(GTK_PANED(paned), scrolled(u->contacts_list));
+    gtk_paned_set_start_child(GTK_PANED(paned), scrolled_kept(u->contacts_list));
     gtk_paned_set_end_child(GTK_PANED(paned), GTK_WIDGET(stack));
     gtk_paned_set_resize_start_child(GTK_PANED(paned), FALSE);
     gtk_paned_set_shrink_start_child(GTK_PANED(paned), FALSE);
@@ -677,10 +683,8 @@ void single_window_attach(void *ui) {
     gtk_box_append(GTK_BOX(root), calls_pane);
     if (u->search_list == NULL) {
         u->search_list = gtk_list_box_new();
-    } else if (gtk_widget_get_parent(u->search_list) != NULL) {
-        gtk_widget_unparent(u->search_list);
     }
-    search_scroll = scrolled(u->search_list);
+    search_scroll = scrolled_kept(u->search_list);
     gtk_widget_set_visible(search_scroll, FALSE);
     gtk_widget_set_size_request(search_scroll, -1, 120);
     gtk_box_append(GTK_BOX(root), search_scroll);

@@ -12,4 +12,7 @@ int app_run(int argc, char **argv, session *sess, app_config *cfg, const platfor
 /* Build one outgoing Picture row, parent it, realize, and destroy. Returns 0. */
 int app_realize_outgoing_photo_row(void);
 
+int audio_helper_main(int argc, char **argv);
+void single_window_attach(void *ui);
+
 #endif

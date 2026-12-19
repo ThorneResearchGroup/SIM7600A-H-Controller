@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 struct store {
     sqlite3 *db;
@@ -176,12 +177,25 @@ static void set_version_3(sqlite3 *db) {
     }
 }
 
+static void ensure_sms_parts(sqlite3 *db) {
+    sqlite3_exec(db,
+                 "CREATE TABLE IF NOT EXISTS sms_parts ("
+                 "peer TEXT NOT NULL,"
+                 "ref INTEGER NOT NULL,"
+                 "total INTEGER NOT NULL,"
+                 "seq INTEGER NOT NULL,"
+                 "body TEXT NOT NULL,"
+                 "UNIQUE(peer, ref, seq));",
+                 NULL, NULL, NULL);
+}
+
 static store *wrap(sqlite3 *db, int has_audio, int has_image) {
     store *dbw = sim_alloc(sizeof(*dbw));
     if (dbw == NULL) {
         sqlite3_close(db);
         return NULL;
     }
+    ensure_sms_parts(db);
     dbw->db = db;
     dbw->has_audio = has_audio;
     dbw->has_image = has_image;
@@ -616,6 +630,21 @@ sim_status store_update_message(store *db, int64_t id, const char *status, const
     return SIM_OK;
 }
 
+static void unlink_peer_audio(store *db, const char *peer) {
+    sqlite3_stmt *st = NULL;
+    if (prep(db, "SELECT audio FROM messages WHERE peer=?", &st) != SIM_OK) {
+        return;
+    }
+    sqlite3_bind_text(st, 1, peer, -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char *audio = (const char *)sqlite3_column_text(st, 0);
+        if (audio != NULL && strstr(audio, "/voicemail/") != NULL) {
+            (void)unlink(audio);
+        }
+    }
+    sqlite3_finalize(st);
+}
+
 sim_status store_delete_messages(store *db, const char *peer) {
     sqlite3_stmt *st = NULL;
     peer_slot *list = NULL;
@@ -630,6 +659,9 @@ sim_status store_delete_messages(store *db, const char *peer) {
     if (n == 0) {
         sim_free(list);
         return SIM_OK;
+    }
+    for (i = 0; i < n; i++) {
+        unlink_peer_audio(db, list[i].number);
     }
     if (prep(db, "DELETE FROM messages WHERE peer=?", &st) != SIM_OK) {
         sim_free(list);
@@ -718,6 +750,40 @@ int store_messages(store *db, const char *peer, store_message *out, int max) {
         return -1;
     }
     return count;
+}
+
+sim_status store_message_by_id(store *db, int64_t id, store_message *out) {
+    sqlite3_stmt *st = NULL;
+    char sql[256];
+    if (db == NULL || out == NULL || id <= 0) {
+        return SIM_ERR;
+    }
+    sim_fmt(sql, sizeof sql, "SELECT %s FROM messages WHERE id=?",
+            "id,peer,direction,body,created,status,segment_count,delivery_refs");
+    if (db->has_audio && db->has_image) {
+        sim_fmt(sql, sizeof sql,
+                "SELECT id,peer,direction,body,created,status,segment_count,delivery_refs,audio,image "
+                "FROM messages WHERE id=?");
+    } else if (db->has_audio) {
+        sim_fmt(sql, sizeof sql,
+                "SELECT id,peer,direction,body,created,status,segment_count,delivery_refs,audio "
+                "FROM messages WHERE id=?");
+    } else if (db->has_image) {
+        sim_fmt(sql, sizeof sql,
+                "SELECT id,peer,direction,body,created,status,segment_count,delivery_refs,image "
+                "FROM messages WHERE id=?");
+    }
+    if (prep(db, sql, &st) != SIM_OK) {
+        return SIM_ERR;
+    }
+    sqlite3_bind_int64(st, 1, id);
+    if (sqlite3_step(st) != SQLITE_ROW) {
+        sqlite3_finalize(st);
+        return SIM_ERR;
+    }
+    copy_message(st, out, db->has_audio, db->has_image);
+    sqlite3_finalize(st);
+    return SIM_OK;
 }
 
 int store_messages_tail(store *db, const char *peer, store_message *out, int max) {
@@ -1046,4 +1112,164 @@ int store_calls(store *db, store_call *out, int max) {
         return -1;
     }
     return count;
+}
+
+sim_status store_sms_part(store *db, const char *peer, int ref, int total, int seq, const char *body) {
+    sqlite3_stmt *st = NULL;
+    int rc;
+    if (db == NULL || bad_text(peer, SIM_NUM_MAX) || body == NULL || strlen(body) >= SIM_BODY_MAX) {
+        return SIM_ERR;
+    }
+    if (total < 1 || total > SIM_PARTS_MAX || seq < 1 || seq > total) {
+        return SIM_ERR;
+    }
+    if (prep(db, "INSERT INTO sms_parts(peer,ref,total,seq,body) VALUES(?,?,?,?,?)", &st) != SIM_OK) {
+        return SIM_ERR;
+    }
+    sqlite3_bind_text(st, 1, peer, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(st, 2, ref);
+    sqlite3_bind_int(st, 3, total);
+    sqlite3_bind_int(st, 4, seq);
+    sqlite3_bind_text(st, 5, body, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc == SQLITE_DONE) {
+        return SIM_OK;
+    }
+    if (sqlite3_errcode(db->db) == SQLITE_CONSTRAINT) {
+        return SIM_BUSY;
+    }
+    return SIM_ERR;
+}
+
+int store_sms_load(store *db, store_sms_part_row *out, int max) {
+    sqlite3_stmt *st = NULL;
+    int n = 0;
+    int rc = SQLITE_DONE;
+    if (db == NULL || out == NULL || max <= 0) {
+        return -1;
+    }
+    if (prep(db, "SELECT peer,ref,total,seq,body FROM sms_parts ORDER BY peer, ref, seq", &st) != SIM_OK) {
+        return -1;
+    }
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW && n < max) {
+        memset(&out[n], 0, sizeof out[n]);
+        sim_copy(out[n].peer, sizeof out[n].peer, (const char *)sqlite3_column_text(st, 0));
+        out[n].ref = sqlite3_column_int(st, 1);
+        out[n].total = sqlite3_column_int(st, 2);
+        out[n].seq = sqlite3_column_int(st, 3);
+        sim_copy(out[n].body, sizeof out[n].body, (const char *)sqlite3_column_text(st, 4));
+        n++;
+    }
+    sqlite3_finalize(st);
+    (void)rc;
+    return n;
+}
+
+sim_status store_sms_clear(store *db, const char *peer, int ref) {
+    sqlite3_stmt *st = NULL;
+    if (db == NULL || bad_text(peer, SIM_NUM_MAX)) {
+        return SIM_ERR;
+    }
+    if (prep(db, "DELETE FROM sms_parts WHERE peer=? AND ref=?", &st) != SIM_OK) {
+        return SIM_ERR;
+    }
+    sqlite3_bind_text(st, 1, peer, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(st, 2, ref);
+    if (sqlite3_step(st) != SQLITE_DONE) {
+        sqlite3_finalize(st);
+        return SIM_ERR;
+    }
+    sqlite3_finalize(st);
+    return SIM_OK;
+}
+
+static int group_seen(const store_sms_part_row *rows, int at) {
+    int j;
+    for (j = 0; j < at; j++) {
+        if (rows[j].ref == rows[at].ref && sim_eq(rows[j].peer, rows[at].peer)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int group_body(const store_sms_part_row *rows, int n, int at, char *text, size_t text_n) {
+    int seq;
+    size_t used = 0;
+    int total = rows[at].total;
+    text[0] = '\0';
+    if (total < 1 || total > SIM_PARTS_MAX) {
+        return -1;
+    }
+    for (seq = 1; seq <= total; seq++) {
+        int j;
+        int found = 0;
+        size_t len;
+        for (j = 0; j < n; j++) {
+            if (rows[j].ref == rows[at].ref && rows[j].seq == seq && sim_eq(rows[j].peer, rows[at].peer)) {
+                found = 1;
+                len = strlen(rows[j].body);
+                if (used + len + 1 > text_n) {
+                    return -1;
+                }
+                memcpy(text + used, rows[j].body, len);
+                used += len;
+                text[used] = '\0';
+                break;
+            }
+        }
+        if (!found) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+sim_status store_sms_commit(store *db, const char *created) {
+    store_sms_part_row *rows;
+    int n;
+    int i;
+    int truncated = 0;
+    const char *when = (created != NULL && created[0] != '\0') ? created : "1970-01-01T00:00:00Z";
+    if (db == NULL) {
+        return SIM_ERR;
+    }
+    rows = sim_alloc(sizeof(*rows) * 256);
+    if (rows == NULL) {
+        return SIM_ERR;
+    }
+    n = store_sms_load(db, rows, 256);
+    if (n < 0) {
+        sim_free(rows);
+        return SIM_ERR;
+    }
+    for (i = 0; i < n; i++) {
+        char text[SIM_BODY_MAX];
+        int ready;
+        if (group_seen(rows, i)) {
+            continue;
+        }
+        ready = group_body(rows, n, i, text, sizeof text);
+        if (ready < 0) {
+            truncated = 1;
+            continue;
+        }
+        if (ready == 0) {
+            continue;
+        }
+        if (store_add_message(db, rows[i].peer, "in", text, when, "received", rows[i].total, "", NULL) != SIM_OK) {
+            sim_free(rows);
+            return SIM_ERR;
+        }
+        if (store_sms_clear(db, rows[i].peer, rows[i].ref) != SIM_OK) {
+            sim_free(rows);
+            return SIM_ERR;
+        }
+    }
+    sim_free(rows);
+    if (truncated) {
+        return SIM_TRUNCATED;
+    }
+    return SIM_OK;
 }

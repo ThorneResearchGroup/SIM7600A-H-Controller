@@ -28,6 +28,7 @@ void sms_assembly_init(sms_assembly *box);
 void sms_assembly_clear(sms_assembly *box);
 int sms_assemble(sms_assembly *box, const pdu_message *msg, int modem_index, char *text, size_t text_n,
                  int *indexes, int *nindex);
+int sms_restore_part(sms_assembly *box, const char *number, int ref, int total, int seq, const char *text);
 
 int sms_parse_mr(const char *line);
 int sms_parse_cmti(const char *line);

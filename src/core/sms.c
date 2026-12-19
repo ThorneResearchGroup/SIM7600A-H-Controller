@@ -107,6 +107,41 @@ int sms_assemble(sms_assembly *box, const pdu_message *msg, int modem_index, cha
     return SMS_DONE;
 }
 
+int sms_restore_part(sms_assembly *box, const char *number, int ref, int total, int seq, const char *text) {
+    int slot;
+    sms_slot *item;
+    if (box == NULL || number == NULL || number[0] == '\0' || text == NULL) {
+        return SMS_DROP;
+    }
+    if (total < 1 || total > SIM_PARTS_MAX || seq < 1 || seq > total) {
+        return SMS_DROP;
+    }
+    slot = find_slot(box, number, ref);
+    if (slot < 0) {
+        slot = free_slot(box);
+        if (slot < 0) {
+            return SMS_DROP;
+        }
+        item = &box->slot[slot];
+        memset(item, 0, sizeof(*item));
+        item->used = 1;
+        item->ref = ref;
+        item->total = total;
+        sim_copy(item->number, sizeof item->number, number);
+    }
+    item = &box->slot[slot];
+    if (item->total != total) {
+        memset(item, 0, sizeof(*item));
+        return SMS_DROP;
+    }
+    if (!item->have[seq - 1]) {
+        sim_copy(item->part[seq - 1], sizeof item->part[seq - 1], text);
+        item->have[seq - 1] = 1;
+        item->got++;
+    }
+    return SMS_NEED;
+}
+
 int sms_parse_mr(const char *line) {
     int mr = -1;
     if (line == NULL || sscanf(line, "+CMGS: %d", &mr) != 1) {

@@ -55,6 +55,7 @@ typedef struct {
 struct Ui {
     GtkApplication *app;
     session *sess;
+    messenger_client *client;
     app_config *cfg;
     const platform *io;
     GThread *worker;

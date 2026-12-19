@@ -2,7 +2,17 @@
 #define SIM7600_SESSION_H
 
 #include "sim7600/modem.h"
+#include "sim7600/pdu.h"
 #include "sim7600/store.h"
+
+#define MESSENGER_BUS_NAME "org.thorne.sim7600.Messenger"
+#define MESSENGER_BUS_PATH "/org/thorne/sim7600/Messenger"
+#define MESSENGER_BUS_IFACE "org.thorne.sim7600.Messenger"
+#define MESSENGER_DOWN "Service is not running"
+#define MESSENGER_SEAT_DENY "Not available on this login"
+#define MESSENGER_STATE_DIR "/var/lib/sim7600-messenger"
+#define MESSENGER_CONFIG_DIR "/etc/sim7600-messenger"
+#define MESSENGER_LOCK_PATH "/run/sim7600-messenger.lock"
 
 #define SOCKF_UDP 1
 #define SOCKF_LISTEN 2
@@ -84,7 +94,8 @@ enum {
     REQ_NETWORK,
     REQ_OPERATOR,
     REQ_HANDSET,
-    REQ_IDENTITY
+    REQ_IDENTITY,
+    REQ_MANUAL = 55
 };
 
 typedef struct {
@@ -173,5 +184,52 @@ int session_calls(session *s, store_call *out, int max);
 int session_search_results(session *s, store_message *out, int max);
 void session_info_copy(const session *s, session_info *out);
 store *session_db(session *s);
+void session_load_sms_parts(session *s);
+void session_ingest_deliver(session *s, const pdu_message *msg);
+
+int messenger_lock(const char *path);
+void messenger_system_paths(app_config *cfg);
+int messenger_prepare_dirs(const app_config *cfg);
+int messenger_uid_allowed(unsigned uid);
+int messenger_needs_seat(int kind);
+int messenger_seat_ok(int active, const char *type, const char *seat);
+unsigned messenger_unix_uid(void *bus, const char *sender);
+int messenger_logind_graphical(void *bus, unsigned uid);
+
+typedef struct messenger_service messenger_service;
+typedef struct messenger_client messenger_client;
+
+messenger_service *messenger_service_new(session *sess);
+void messenger_service_free(messenger_service *svc);
+int messenger_service_bind(messenger_service *svc, void *bus);
+int messenger_introspect_ok(const char *xml);
+void messenger_service_pump(messenger_service *svc);
+
+void *messenger_bus_open(void);
+int messengerd_main(int argc, char **argv);
+int messengerd_main_io(int argc, char **argv, const platform *injected);
+void messengerd_request_stop(void);
+int messengerd_running(void);
+void messengerd_on_signal(int sig);
+
+void alerts_play(int kind);
+sim_status manual_family(const char *family, const char *text, int confirmed, char *out, size_t n);
+int notify_action_request(const char *action, int is_call, int call_alive, sim_request *out);
+
+messenger_client *messenger_client_new(void);
+void messenger_client_free(messenger_client *c);
+int messenger_client_up(messenger_client *c);
+sim_status messenger_request(messenger_client *c, const sim_request *req, char *err, size_t err_n);
+int messenger_poll(messenger_client *c, session_event *ev);
+void messenger_snapshot(messenger_client *c, session_info *info, unsigned *rev);
+int messenger_contacts(messenger_client *c, store_contact *out, int max);
+int messenger_calls(messenger_client *c, store_call *out, int max);
+int messenger_search(messenger_client *c, store_message *out, int max);
+int messenger_messages(messenger_client *c, const char *peer, store_message *out, int max);
+int messenger_messages_tail(messenger_client *c, const char *peer, store_message *out, int max);
+sim_status messenger_payload(messenger_client *c, char **data, size_t *len);
+sim_status messenger_socket_log(messenger_client *c, char **data, size_t *len);
+sim_status messenger_read_blob(messenger_client *c, int64_t id, unsigned char **data, size_t *len, char *err,
+                               size_t err_n);
 
 #endif

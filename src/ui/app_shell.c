@@ -24,23 +24,23 @@ static void save_main_size(Ui *ui) {
     g_mutex_unlock(&ui->req_mu);
 }
 
+__attribute__((weak)) void single_window_attach(void *ui) {
+    (void)ui;
+}
+
 static void request_quit(Ui *ui) {
-    sim_request req;
     if (ui->closing) {
         return;
     }
     save_main_size(ui);
-    req = req_kind(REQ_QUIT);
-    if (push_req(ui, &req) != 1) {
-        return;
-    }
     ui->closing = 1;
+    ui->quit_posted = 1;
 }
 
 static gboolean on_main_close(GtkWindow *win, gpointer user) {
     (void)win;
     request_quit(user);
-    return TRUE;
+    return FALSE;
 }
 
 static void on_quit_action(GSimpleAction *action, GVariant *param, gpointer user) {
@@ -623,12 +623,15 @@ static void queue_event(Ui *ui, const session_event *ev) {
 
 static void capture_payload(Ui *ui, const session_event *ev) {
     size_t n = 0;
-    const char *payload;
+    char *payload = NULL;
     char *copy;
     if (ev->kind != EV_HTTP && ev->kind != EV_SOCKET && ev->kind != EV_PAUSED) {
         return;
     }
-    payload = session_payload(ui->sess, &n);
+    if (ui->client == NULL || messenger_payload(ui->client, &payload, &n) != SIM_OK) {
+        payload = NULL;
+        n = 0;
+    }
     if (ev->kind == EV_HTTP && sim_has(ev->text, "Choose a file")) {
         copy = NULL;
         if (payload != NULL && n > 0) {
@@ -641,16 +644,20 @@ static void capture_payload(Ui *ui, const session_event *ev) {
         ui->http_file = copy;
         ui->http_file_len = copy != NULL ? n : 0;
         g_mutex_unlock(&ui->model_mu);
+        g_free(payload);
         return;
     }
     if (ev->kind == EV_HTTP) {
         copy = g_strdup(payload != NULL ? payload : "");
+        g_free(payload);
+        payload = NULL;
         g_mutex_lock(&ui->model_mu);
         g_free(ui->http_show);
         ui->http_show = copy;
         ui->http_gen++;
         g_mutex_unlock(&ui->model_mu);
     }
+    g_free(payload);
 }
 
 static int pump_session(Ui *ui, int rounds) {
@@ -658,7 +665,7 @@ static int pump_session(Ui *ui, int rounds) {
     int quit = 0;
     for (i = 0; i < rounds; i++) {
         session_event ev;
-        if (session_poll(ui->sess, &ev) != 1) {
+        if (ui->client == NULL || messenger_poll(ui->client, &ev) != 1) {
             break;
         }
         capture_payload(ui, &ev);
@@ -708,43 +715,45 @@ static void publish_model(Ui *ui) {
     int nsearch = -1;
     int i;
     size_t sock_n = 0;
-    const char *sock;
     char *sock_copy = NULL;
     size_t keep = 0;
     unsigned rev;
     int refresh;
-    session_info_copy(ui->sess, &info);
-    rev = session_rev(ui->sess);
+    if (ui->client != NULL) {
+        messenger_snapshot(ui->client, &info, &rev);
+    } else {
+        memset(&info, 0, sizeof info);
+        sim_copy(info.error, sizeof info.error, MESSENGER_DOWN);
+        rev = 0;
+    }
     refresh = !ui->model_ready || rev != ui->model_rev;
     if (refresh) {
         contacts = g_new(store_contact, UI_CONTACTS);
         calls = g_new(store_call, UI_CALLS);
         found = g_new(store_message, UI_SEARCH);
         msgs = g_new(store_message, UI_MSG);
-        nc = session_contacts(ui->sess, contacts, UI_CONTACTS);
+        nc = ui->client != NULL ? messenger_contacts(ui->client, contacts, UI_CONTACTS) : -1;
         if (nc < 0) {
             nc = 0;
         }
-        ncalls = session_calls(ui->sess, calls, UI_CALLS);
+        ncalls = ui->client != NULL ? messenger_calls(ui->client, calls, UI_CALLS) : -1;
         if (ncalls < 0) {
             ncalls = 0;
         }
-        nsearch = session_search_results(ui->sess, found, UI_SEARCH);
+        nsearch = ui->client != NULL ? messenger_search(ui->client, found, UI_SEARCH) : -1;
         g_mutex_lock(&ui->req_mu);
         memcpy(opens, ui->opens, sizeof opens);
         g_mutex_unlock(&ui->req_mu);
     }
-    sock = session_socket_log(ui->sess, &sock_n);
-    if (sock_n > 48000) {
-        sock += sock_n - 48000;
+    if (ui->client != NULL) {
+        (void)messenger_socket_log(ui->client, &sock_copy, &sock_n);
+    }
+    if (sock_copy != NULL && sock_n > 48000) {
+        memmove(sock_copy, sock_copy + (sock_n - 48000), 48000);
+        sock_copy[48000] = '\0';
         sock_n = 48000;
     }
-    if (sock_n > 0 && sock != NULL) {
-        sock_copy = g_malloc(sock_n + 1);
-        memcpy(sock_copy, sock, sock_n);
-        sock_copy[sock_n] = '\0';
-        keep = sock_n;
-    }
+    keep = sock_copy != NULL ? sock_n : 0;
     g_mutex_lock(&ui->model_mu);
     ui->info = info;
     if (refresh) {
@@ -777,7 +786,7 @@ static void publish_model(Ui *ui) {
         for (i = 0; i < UI_CHATS; i++) {
             int n = 0;
             if (opens[i].open && opens[i].peer[0] != '\0') {
-                n = store_messages_tail(session_db(ui->sess), opens[i].peer, msgs, UI_MSG);
+                n = ui->client != NULL ? messenger_messages_tail(ui->client, opens[i].peer, msgs, UI_MSG) : 0;
                 if (n < 0) {
                     n = 0;
                 }
@@ -812,16 +821,17 @@ static gpointer worker_main(gpointer user) {
             have_cfg = 1;
         }
         g_mutex_unlock(&ui->req_mu);
-        if (have_cfg) {
-            session_set_config(ui->sess, &cfg);
-        }
+        (void)have_cfg;
+        (void)cfg;
         quit = pump_session(ui, 4);
         take_request(ui, &req, &have_req);
-        if (have_req) {
-            sim_status st = session_request(ui->sess, &req);
+        if (have_req && ui->client != NULL) {
+            char err[160];
+            sim_status st = messenger_request(ui->client, &req, err, sizeof err);
             if (st == SIM_BUSY) {
                 session_info info;
-                session_info_copy(ui->sess, &info);
+                unsigned rev = 0;
+                messenger_snapshot(ui->client, &info, &rev);
                 if (!info.paused) {
                     restore_request(ui, &req);
                 }
@@ -829,6 +839,9 @@ static gpointer worker_main(gpointer user) {
         }
         quit |= pump_session(ui, 4);
         publish_model(ui);
+        g_mutex_lock(&ui->req_mu);
+        quit = quit || ui->quit_posted || ui->closing;
+        g_mutex_unlock(&ui->req_mu);
         if (quit) {
             break;
         }
@@ -836,10 +849,7 @@ static gpointer worker_main(gpointer user) {
         have_req = ui->req_n > 0;
         g_mutex_unlock(&ui->req_mu);
         if (!have_req) {
-            int waited = session_wait(ui->sess, 20);
-            if (waited == 0) {
-                g_usleep(20000);
-            }
+            g_usleep(20000);
         }
     }
     return NULL;
@@ -913,7 +923,7 @@ static void build_main(Ui *ui) {
 
     box = vbox_new();
     ui->banner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    ui->banner_label = gtk_label_new("Connecting...");
+    ui->banner_label = gtk_label_new(MESSENGER_DOWN);
     retry = gtk_button_new_with_label("Retry");
     ui->pin_button = gtk_button_new_with_label("Enter PIN");
     gtk_label_set_wrap(GTK_LABEL(ui->banner_label), TRUE);
@@ -959,12 +969,13 @@ static void build_main(Ui *ui) {
 
 static void on_activate(GtkApplication *app, gpointer user) {
     Ui *ui = user;
-    sim_request req;
     (void)app;
+    single_window_attach(ui);
     if (!ui->started) {
         ui->started = 1;
         ui->volume_sent = ui->cfg->volume;
         ui->audio_sent = ui->cfg->audio_pi;
+        ui->client = messenger_client_new();
         ui->bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
         if (ui->bus != NULL) {
             ui->action_sub = g_dbus_connection_signal_subscribe(
@@ -972,8 +983,6 @@ static void on_activate(GtkApplication *app, gpointer user) {
                 G_DBUS_SIGNAL_FLAGS_NONE, on_notify_action, ui, NULL);
         }
         build_main(ui);
-        req = req_kind(REQ_START);
-        push_req(ui, &req);
         ui->worker = g_thread_new("sim7600", worker_main, ui);
         g_timeout_add(80, ui_tick, ui);
     }
@@ -999,7 +1008,8 @@ void app_note_file_modem(const char *port, int baud) {
 int app_run(int argc, char **argv, session *sess, app_config *cfg, const platform *io) {
     Ui *ui = g_new0(Ui, 1);
     int status;
-    ui->sess = sess;
+    ui->sess = NULL;
+    (void)sess;
     ui->cfg = cfg;
     ui->io = io;
     ui->volume_sent = cfg->volume;
@@ -1021,6 +1031,7 @@ int app_run(int argc, char **argv, session *sess, app_config *cfg, const platfor
     if (config_save(cfg, io) != SIM_OK) {
         fprintf(stderr, "Could not save the configuration\n");
     }
+    messenger_client_free(ui->client);
     if (ui->bus != NULL && ui->action_sub != 0) {
         g_dbus_connection_signal_unsubscribe(ui->bus, ui->action_sub);
     }

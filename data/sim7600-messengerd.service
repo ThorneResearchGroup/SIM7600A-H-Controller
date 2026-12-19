@@ -1,0 +1,19 @@
+[Unit]
+Description=SIM7600 Messenger modem service
+After=network.target
+
+[Service]
+Type=simple
+User=sim7600
+Group=sim7600
+SupplementaryGroups=dialout
+StateDirectory=sim7600-messenger
+StateDirectoryMode=0700
+ConfigurationDirectory=sim7600-messenger
+ConfigurationDirectoryMode=0700
+ExecStartPre=+/bin/sh -c 'touch /run/sim7600-messenger.lock && chown sim7600:sim7600 /run/sim7600-messenger.lock && chmod 0600 /run/sim7600-messenger.lock'
+ExecStart=/usr/local/bin/sim7600-messengerd
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

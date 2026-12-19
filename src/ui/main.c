@@ -7,10 +7,17 @@
 #include "sim7600/str.h"
 #include "sim7600/text.h"
 
+#include <glib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+__attribute__((weak)) int audio_helper_main(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    return 0;
+}
 
 enum { CLI_WAIT_MS = 90000, CLI_POLL_US = 20000, CLI_SPIN_MAX = 4500, CLI_LIST_MAX = 512 };
 
@@ -158,20 +165,20 @@ static const char *filter_peer(const char *typed, char *buf, size_t n) {
     return typed;
 }
 
-static int64_t latest_message_id(session *sess) {
+static int64_t latest_message_id(messenger_client *client) {
     store_message row;
     int n;
-    if (sess == NULL || session_db(sess) == NULL) {
+    if (client == NULL) {
         return 0;
     }
-    n = store_messages_tail(session_db(sess), NULL, &row, 1);
+    n = messenger_messages_tail(client, NULL, &row, 1);
     if (n <= 0) {
         return 0;
     }
     return row.id;
 }
 
-static int sms_terminal(session *sess, const cli_opts *opt, int64_t before, char *status, size_t status_n) {
+static int sms_terminal(messenger_client *client, const cli_opts *opt, int64_t before, char *status, size_t status_n) {
     store_message rows[32];
     int n;
     int i;
@@ -179,10 +186,10 @@ static int sms_terminal(session *sess, const cli_opts *opt, int64_t before, char
     if (status != NULL && status_n > 0) {
         status[0] = '\0';
     }
-    if (sess == NULL || session_db(sess) == NULL) {
+    if (client == NULL) {
         return 0;
     }
-    n = store_messages_tail(session_db(sess), NULL, rows, 32);
+    n = messenger_messages_tail(client, NULL, rows, 32);
     if (n < 0) {
         return 0;
     }
@@ -263,46 +270,21 @@ static int command_finished(int command, const session_event *ev) {
     }
 }
 
-static void submit_quit(session *sess, const platform *io) {
-    sim_request req;
-    int64_t t0;
-    int spins = 0;
-    memset(&req, 0, sizeof req);
-    req.kind = REQ_QUIT;
-    if (session_request(sess, &req) != SIM_OK) {
-        return;
-    }
-    t0 = mono_now(io);
-    while (!wait_expired(t0, io, spins)) {
-        session_event ev;
-        int rc = session_poll(sess, &ev);
-        if (rc == 1 && ev.kind == EV_QUIT) {
-            return;
-        }
-        if (rc == 0) {
-            usleep(CLI_POLL_US);
-            spins++;
-        }
-    }
-}
-
-static int wait_connected(const cli_opts *opt, session *sess, const platform *io) {
-    sim_request req;
+static int wait_connected(const cli_opts *opt, messenger_client *client, const platform *io) {
     int64_t t0;
     int spins = 0;
     int pin_gate = opt->command == CLI_PIN || opt->command == CLI_PUK;
-    memset(&req, 0, sizeof req);
-    req.kind = REQ_START;
-    if (session_request(sess, &req) != SIM_OK) {
-        fprintf(stderr, "Could not start the modem\n");
+    if (client == NULL || !messenger_client_up(client)) {
+        fprintf(stderr, "%s\n", MESSENGER_DOWN);
         return -1;
     }
     t0 = mono_now(io);
     while (!wait_expired(t0, io, spins)) {
         session_event ev;
         session_info info;
-        int rc = session_poll(sess, &ev);
-        session_info_copy(sess, &info);
+        unsigned rev = 0;
+        int rc = messenger_poll(client, &ev);
+        messenger_snapshot(client, &info, &rev);
         if (info.connected) {
             return 0;
         }
@@ -326,14 +308,15 @@ static int wait_connected(const cli_opts *opt, session *sess, const platform *io
     return -1;
 }
 
-static int wait_command(const cli_opts *opt, session *sess, const platform *io, int64_t before, cli_outcome *out) {
+static int wait_command(const cli_opts *opt, messenger_client *client, const platform *io, int64_t before, cli_outcome *out) {
     int64_t t0 = mono_now(io);
     int spins = 0;
     memset(out, 0, sizeof *out);
     while (!wait_expired(t0, io, spins)) {
         session_event ev;
         session_info info;
-        int rc = session_poll(sess, &ev);
+        unsigned rev = 0;
+        int rc = messenger_poll(client, &ev);
         if (rc == 1 && (ev.kind == EV_ERROR || ev.kind == EV_DISCONNECTED || ev.kind == EV_PIN || ev.kind == EV_PUK)) {
             sim_copy(out->error, sizeof out->error, ev.text[0] != '\0' ? ev.text : "modem error");
             fprintf(stderr, "%s\n", out->error);
@@ -341,7 +324,7 @@ static int wait_command(const cli_opts *opt, session *sess, const platform *io, 
         }
         if (opt->command == CLI_SEND) {
             char status[16];
-            if (sms_terminal(sess, opt, before, status, sizeof status)) {
+            if (sms_terminal(client, opt, before, status, sizeof status)) {
                 if (!sim_eq(status, "sent")) {
                     fprintf(stderr, "%s\n", status[0] != '\0' ? status : "SMS was not sent");
                     return -1;
@@ -355,7 +338,7 @@ static int wait_command(const cli_opts *opt, session *sess, const platform *io, 
             return 0;
         }
         if (opt->command == CLI_PIN || opt->command == CLI_PUK) {
-            session_info_copy(sess, &info);
+            messenger_snapshot(client, &info, &rev);
             if (info.connected) {
                 return 0;
             }
@@ -369,7 +352,7 @@ static int wait_command(const cli_opts *opt, session *sess, const platform *io, 
     return -1;
 }
 
-static int print_messages(session *sess, const char *peer) {
+static int print_messages(messenger_client *client, const char *peer) {
     store_message *rows;
     char norm[SIM_NUM_MAX];
     int n;
@@ -379,7 +362,7 @@ static int print_messages(session *sess, const char *peer) {
         fprintf(stderr, "out of memory\n");
         return -1;
     }
-    n = session_messages(sess, filter_peer(peer, norm, sizeof norm), rows, CLI_LIST_MAX);
+    n = messenger_messages(client, filter_peer(peer, norm, sizeof norm), rows, CLI_LIST_MAX);
     if (n < 0) {
         fprintf(stderr, "Could not read messages\n");
         free(rows);
@@ -392,7 +375,7 @@ static int print_messages(session *sess, const char *peer) {
     return 0;
 }
 
-static int print_contacts(session *sess) {
+static int print_contacts(messenger_client *client) {
     store_contact *rows;
     int n;
     int i;
@@ -401,7 +384,7 @@ static int print_contacts(session *sess) {
         fprintf(stderr, "out of memory\n");
         return -1;
     }
-    n = session_contacts(sess, rows, CLI_LIST_MAX);
+    n = messenger_contacts(client, rows, CLI_LIST_MAX);
     if (n < 0) {
         fprintf(stderr, "Could not read contacts\n");
         free(rows);
@@ -414,7 +397,7 @@ static int print_contacts(session *sess) {
     return 0;
 }
 
-static int print_calls(session *sess) {
+static int print_calls(messenger_client *client) {
     store_call *rows;
     int n;
     int i;
@@ -423,7 +406,7 @@ static int print_calls(session *sess) {
         fprintf(stderr, "out of memory\n");
         return -1;
     }
-    n = session_calls(sess, rows, CLI_LIST_MAX);
+    n = messenger_calls(client, rows, CLI_LIST_MAX);
     if (n < 0) {
         fprintf(stderr, "Could not read calls\n");
         free(rows);
@@ -436,12 +419,13 @@ static int print_calls(session *sess) {
     return 0;
 }
 
-static void print_status(session *sess) {
+static void print_status(messenger_client *client) {
     session_info info;
+    unsigned rev = 0;
     char connected[16];
     char rssi[16];
     char registered[16];
-    session_info_copy(sess, &info);
+    messenger_snapshot(client, &info, &rev);
     sim_fmt(connected, sizeof connected, "%d", info.connected);
     sim_fmt(rssi, sizeof rssi, "%d", info.rssi);
     sim_fmt(registered, sizeof registered, "%d", info.registered);
@@ -449,7 +433,7 @@ static void print_status(session *sess) {
     print_record(rssi, registered, info.data_ip, info.error, 4);
 }
 
-static int print_search(session *sess) {
+static int print_search(messenger_client *client) {
     store_message *rows;
     int n;
     int i;
@@ -458,7 +442,7 @@ static int print_search(session *sess) {
         fprintf(stderr, "out of memory\n");
         return -1;
     }
-    n = session_search_results(sess, rows, CLI_LIST_MAX);
+    n = messenger_search(client, rows, CLI_LIST_MAX);
     if (n < 0) {
         fprintf(stderr, "Could not read search results\n");
         free(rows);
@@ -471,19 +455,25 @@ static int print_search(session *sess) {
     return 0;
 }
 
-static void print_tool(session *sess, const cli_outcome *out) {
+static void print_tool(messenger_client *client, const cli_outcome *out) {
     session_info info;
+    unsigned rev = 0;
     size_t n = 0;
-    const char *payload;
-    session_info_copy(sess, &info);
-    payload = session_payload(sess, &n);
+    char *payload = NULL;
+    messenger_snapshot(client, &info, &rev);
+    if (messenger_payload(client, &payload, &n) != SIM_OK) {
+        payload = NULL;
+        n = 0;
+    }
     if (payload != NULL && n > 0) {
         fwrite(payload, 1, n, stdout);
         if (payload[n - 1] != '\n') {
             fputc('\n', stdout);
         }
+        g_free(payload);
         return;
     }
+    g_free(payload);
     if (info.ussd[0] != '\0') {
         print_lines(info.ussd);
         return;
@@ -497,73 +487,71 @@ static void print_tool(session *sess, const cli_outcome *out) {
     }
 }
 
-static int print_result(const cli_opts *opt, session *sess, const cli_outcome *out) {
+static int print_result(const cli_opts *opt, messenger_client *client, const cli_outcome *out) {
     session_info info;
+    unsigned rev = 0;
     switch (opt->command) {
     case CLI_STATUS:
-        print_status(sess);
+        print_status(client);
         return 0;
     case CLI_SEND:
         printf("sent %s\n", opt->extra);
         return 0;
     case CLI_MESSAGES:
-        return print_messages(sess, opt->extra);
+        return print_messages(client, opt->extra);
     case CLI_CONTACTS:
-        return print_contacts(sess);
+        return print_contacts(client);
     case CLI_CALLS:
-        return print_calls(sess);
+        return print_calls(client);
     case CLI_SEARCH:
-        return print_search(sess);
+        return print_search(client);
     case CLI_GPS_START:
     case CLI_GPS_STOP:
-        session_info_copy(sess, &info);
+        messenger_snapshot(client, &info, &rev);
         printf("%d\t%.6f\t%.6f\t%.1f\t%d\t%s\n", info.gps.valid, info.gps.lat, info.gps.lon, info.gps.alt, info.gps.sats,
                info.gps.utc);
         return 0;
     case CLI_DATA_UP:
     case CLI_DATA_DOWN:
-        session_info_copy(sess, &info);
+        messenger_snapshot(client, &info, &rev);
         print_record(info.data_up ? "up" : "down", info.data_ip, NULL, NULL, 2);
         return 0;
     default:
-        print_tool(sess, out);
+        print_tool(client, out);
         return 0;
     }
 }
 
-static int run_cli(const cli_opts *opt, session *sess, const platform *io) {
+static int run_cli(const cli_opts *opt, messenger_client *client, const platform *io) {
     sim_request req;
     cli_outcome outcome;
+    char err[160];
     int64_t before = 0;
     int rc = 1;
     memset(&outcome, 0, sizeof outcome);
-    if (wait_connected(opt, sess, io) != 0) {
-        submit_quit(sess, io);
+    if (wait_connected(opt, client, io) != 0) {
         return 1;
     }
     if (cli_request(opt, &req) != SIM_OK) {
         fprintf(stderr, "invalid command\n");
-        submit_quit(sess, io);
         return 1;
     }
     if (opt->command == CLI_SEND) {
-        before = latest_message_id(sess);
+        before = latest_message_id(client);
     }
     if (req.kind != 0) {
-        if (session_request(sess, &req) != SIM_OK) {
-            fprintf(stderr, "The modem is busy\n");
-            submit_quit(sess, io);
+        err[0] = '\0';
+        if (messenger_request(client, &req, err, sizeof err) != SIM_OK) {
+            fprintf(stderr, "%s\n", err[0] != '\0' ? err : "The modem is busy");
             return 1;
         }
-        if (wait_command(opt, sess, io, before, &outcome) != 0) {
-            submit_quit(sess, io);
+        if (wait_command(opt, client, io, before, &outcome) != 0) {
             return 1;
         }
     }
-    if (print_result(opt, sess, &outcome) == 0) {
+    if (print_result(opt, client, &outcome) == 0) {
         rc = 0;
     }
-    submit_quit(sess, io);
     return rc;
 }
 
@@ -572,12 +560,14 @@ int main(int argc, char **argv) {
     app_config cfg;
     platform io;
     posix_state *state;
-    store *db;
-    session *sess;
+    messenger_client *client;
     char *gtk_argv[2];
     const char *home;
     int rc;
 
+    if (argc >= 2 && argv != NULL && argv[1] != NULL && strcmp(argv[1], "--audio-helper") == 0) {
+        return audio_helper_main(argc, argv);
+    }
     if (cli_parse(argc, argv, getuid(), &opt) != SIM_OK) {
         fprintf(stderr, "%s\n", opt.error[0] != '\0' ? opt.error : "invalid arguments");
         return 1;
@@ -608,11 +598,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     platform_posix_init(&io, state);
-    log_bind(&io, cfg.log_path);
-    fprintf(stderr, "log %s\n", cfg.log_path);
-    if (io.mkdirs == NULL || io.mkdirs(io.ctx, cfg.config_dir, 0700) != 0 ||
-        io.mkdirs(io.ctx, cfg.data_dir, 0700) != 0) {
-        fprintf(stderr, "Could not create the data directory\n");
+    if (io.mkdirs == NULL || io.mkdirs(io.ctx, cfg.config_dir, 0700) != 0) {
+        fprintf(stderr, "Could not create the configuration directory\n");
         posix_state_free(state);
         return 1;
     }
@@ -632,29 +619,15 @@ int main(int argc, char **argv) {
         cfg.baud = opt.baud;
     }
 
-    db = store_open(cfg.db_path);
-    if (db == NULL) {
-        fprintf(stderr, "Could not open the message database\n");
-        posix_state_free(state);
-        return 1;
-    }
-    sess = session_new(&io, &cfg, db);
-    if (sess == NULL) {
-        fprintf(stderr, "Could not start the modem session\n");
-        store_close(db);
-        posix_state_free(state);
-        return 1;
-    }
-
     if (opt.command != CLI_GUI) {
-        rc = run_cli(&opt, sess, &io);
+        client = messenger_client_new();
+        rc = run_cli(&opt, client, &io);
+        messenger_client_free(client);
     } else {
         gtk_argv[0] = (argc > 0 && argv != NULL && argv[0] != NULL) ? argv[0] : "sim7600-messenger";
         gtk_argv[1] = NULL;
-        rc = app_run(1, gtk_argv, sess, &cfg, &io);
+        rc = app_run(1, gtk_argv, NULL, &cfg, &io);
     }
-    session_free(sess);
-    store_close(db);
     posix_state_free(state);
     return rc;
 }

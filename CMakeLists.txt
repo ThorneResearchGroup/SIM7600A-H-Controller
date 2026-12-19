@@ -24,7 +24,8 @@ pkg_check_modules(MMGLIB REQUIRED IMPORTED_TARGET mm-glib)
 
 add_library(sim7600_warnings INTERFACE)
 target_compile_options(sim7600_warnings INTERFACE
-    -Wall -Wextra -Wpedantic -Werror -Wshadow -Wformat=2 -Wvla)
+    -Wall -Wextra -Wpedantic -Werror -Wshadow -Wformat=2 -Wvla
+    $<$<C_COMPILER_ID:Clang>:-Wno-format-nonliteral>)
 
 set(SIM_CORE_SOURCES
     src/core/alloc.c
@@ -70,6 +71,10 @@ set(SIM_CORE_SOURCES
     src/core/session_at.c
     src/core/session_connect.c
     src/core/chime.c
+    src/core/feature_hooks.c
+    src/core/messengerd.c
+    src/core/dbus_service.c
+    src/core/dbus_client.c
 )
 
 function(sim7600_instrument target)
@@ -170,8 +175,17 @@ target_link_options(test_platform PRIVATE
     -Wl,--wrap=gst_element_set_state)
 add_test(NAME test_platform COMMAND test_platform)
 
+file(GLOB SIM_UI_EXTRA CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/extra/*.c")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/messengerd_main.c"
+    "#include \"sim7600/session.h\"\nint main(int argc, char **argv){return messengerd_main(argc, argv);}\n")
+
+add_executable(sim7600-messengerd "${CMAKE_CURRENT_BINARY_DIR}/messengerd_main.c")
+target_link_libraries(sim7600-messengerd PRIVATE -Wl,--whole-archive sim7600_platform -Wl,--no-whole-archive)
+sim7600_instrument(sim7600-messengerd)
+
 add_executable(sim7600-messenger
     src/ui/main.c
+    ${SIM_UI_EXTRA}
     src/ui/app_widgets.c
     src/ui/app_request.c
     src/ui/app_chat.c
@@ -199,8 +213,20 @@ target_compile_options(test_photo_row PRIVATE -Wno-cast-function-type)
 sim7600_instrument(test_photo_row)
 add_test(NAME test_photo_row COMMAND test_photo_row)
 
+add_executable(test_dbus tests/test_dbus.c tests/session_fake.c)
+target_include_directories(test_dbus PRIVATE src/core)
+target_link_libraries(test_dbus PRIVATE -Wl,--whole-archive sim7600_platform -Wl,--no-whole-archive PkgConfig::CMOCKA)
+sim7600_instrument(test_dbus)
+add_test(NAME test_dbus COMMAND test_dbus)
+
 include(GNUInstallDirs)
-install(TARGETS sim7600-messenger RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS sim7600-messenger sim7600-messengerd RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES data/sim7600-messengerd.service DESTINATION lib/systemd/system)
+install(FILES data/sim7600-messenger.sysusers DESTINATION lib/sysusers.d RENAME sim7600-messenger.conf)
+install(FILES data/org.thorne.sim7600.Messenger.conf DESTINATION share/dbus-1/system.d)
 install(FILES data/sim7600-messenger.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/voicemail-greeting.wav")
+    install(FILES data/voicemail-greeting.wav DESTINATION ${CMAKE_INSTALL_DATADIR}/sim7600-messenger)
+endif()
 install(FILES data/icons/hicolor/scalable/apps/sim7600-messenger.svg
     DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)

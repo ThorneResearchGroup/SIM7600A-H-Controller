@@ -236,8 +236,7 @@ static void drive_inhibit(const char *usb, int mode) {
     req.kind = REQ_START;
     assert_int_equal(session_request(modem, &req), SIM_OK);
     session_poll(modem, &ev);
-    assert_int_equal(fake.spawn_n, 1);
-    assert_non_null(strstr(fake.spawn_arg[0], "--inhibit-device="));
+    assert_int_equal(fake.spawn_n, 0);
     assert_true(fake.open_ok >= 1);
     assert_string_equal(fake.saved_port, "/dev/ttyUSB2");
     session_free(modem);

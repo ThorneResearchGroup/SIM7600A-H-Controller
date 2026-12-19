@@ -53,12 +53,26 @@ sim_status store_add_voicemail(store *db, const char *peer, const char *path, co
 sim_status store_update_message(store *db, int64_t id, const char *status, const char *refs);
 sim_status store_delete_messages(store *db, const char *peer);
 int store_messages(store *db, const char *peer, store_message *out, int max);
+sim_status store_message_by_id(store *db, int64_t id, store_message *out);
 int store_messages_tail(store *db, const char *peer, store_message *out, int max);
 int store_search(store *db, const char *like, store_message *out, int max);
 
 sim_status store_save_contact(store *db, const char *number, const char *name, const char *updated);
 int store_contacts(store *db, store_contact *out, int max);
 sim_status store_set_unread(store *db, const char *number, int unread);
+
+typedef struct {
+    char peer[SIM_NUM_MAX];
+    int ref;
+    int total;
+    int seq;
+    char body[SIM_BODY_MAX];
+} store_sms_part_row;
+
+sim_status store_sms_part(store *db, const char *peer, int ref, int total, int seq, const char *body);
+int store_sms_load(store *db, store_sms_part_row *out, int max);
+sim_status store_sms_clear(store *db, const char *peer, int ref);
+sim_status store_sms_commit(store *db, const char *created);
 
 sim_status store_add_call(store *db, const char *peer, const char *direction, const char *result,
                           const char *started, int64_t *id);

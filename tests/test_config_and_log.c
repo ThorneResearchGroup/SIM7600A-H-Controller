@@ -174,6 +174,10 @@ void test_config_and_log(void **state) {
     log_sms_line(NULL, 0, NULL, 0);
     log_sms_line("+1", 4, line, sizeof line);
     assert_string_equal(line, "SMS peer=+1 len=4");
+    log_sms_line("+15551212", strlen("secret-body"), line, sizeof line);
+    assert_non_null(strstr(line, "peer=+15551212"));
+    assert_non_null(strstr(line, "len=11"));
+    assert_null(strstr(line, "secret-body"));
     assert_int_equal(log_append(NULL, "p", "INFO", "m"), SIM_ERR);
     io.size = 10;
     assert_int_equal(log_append(&p, "/tmp/app.log", "INFO", "password=x"), SIM_OK);

@@ -154,20 +154,17 @@ void on_notify_action(GDBusConnection *bus, const char *sender, const char *path
     (void)path;
     (void)iface;
     (void)signal_name;
+    sim_request req;
+    int which;
     if (params != NULL) {
         g_variant_get(params, "(u&s)", &id, &action);
     }
-    if (action == NULL) {
-        return;
-    }
-    if (!sim_eq(action, "default") && !sim_eq(action, "Open")) {
-        return;
-    }
-    if (ui->notify_is_call) {
+    which = notify_action_request(action, ui->notify_is_call, 1, &req);
+    if (which == 1) {
         present_call(ui);
         return;
     }
-    if (ui->notify_peer[0] != '\0') {
+    if (which == 2 && ui->notify_peer[0] != '\0') {
         open_chat(ui, ui->notify_peer);
     }
 }

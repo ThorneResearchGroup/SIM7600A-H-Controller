@@ -10,4 +10,4 @@ fi
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 sudo cmake --install build
-echo "Installed sim7600-messenger to /usr/local. This script does not start the modem."
+echo "Installed sim7600-messenger and sim7600-messengerd to /usr/local. This script does not start or enable the modem service."

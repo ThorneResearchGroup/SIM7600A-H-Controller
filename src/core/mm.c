@@ -194,84 +194,19 @@ static int pull_until(const platform *io, int fd, char *buf, size_t cap, int (*h
     return 0;
 }
 
-static int attempt_inhibit(const platform *io, int which, const char *device, mm_lease *out) {
-    char arg[sizeof "--inhibit-device=" - 1 + SIM_PATH_MAX];
-    char *argv[5];
-    char buf[1024];
-    int pid = -1;
-    int fd = -1;
-    if (mm_argv(which, device, arg, sizeof arg, argv, 5) != SIM_OK) {
-        return -1;
-    }
-    if (io->spawn(io->ctx, (char *const *)argv, &pid, &fd) != 0 || pid < 0 || fd < 0) {
-        stop_process(io, pid, fd);
-        return 0;
-    }
-    if (pull_until(io, fd, buf, sizeof buf, mm_inhibited)) {
-        out->pid = pid;
-        out->fd = fd;
-        out->held = 1;
-        return 1;
-    }
-    stop_process(io, pid, fd);
-    return 0;
-}
-
-static void clear_stale(const platform *io, const char *device) {
-    char arg[sizeof "--inhibit-device=" - 1 + SIM_PATH_MAX];
-    char *argv[6];
-    int pid = -1;
-    int fd = -1;
-    if (mm_argv(1, device, arg, sizeof arg, argv, 5) != SIM_OK) {
-        return;
-    }
-    argv[2] = "pkill";
-    argv[3] = "-f";
-    argv[4] = arg;
-    argv[5] = NULL;
-    if (io->spawn(io->ctx, (char *const *)argv, &pid, &fd) != 0) {
-        stop_process(io, pid, fd);
-        return;
-    }
-    stop_process(io, pid, fd);
-}
-
 sim_status mm_claim(const platform *io, const char *device, mm_lease *out) {
-    int which;
-    int got;
     if (out == NULL) {
         return SIM_ERR;
     }
     out->pid = -1;
     out->fd = -1;
     out->held = 0;
-    if (io == NULL) {
+    if (io == NULL || device == NULL || device[0] == '\0') {
         return SIM_ERR;
     }
-    if (device == NULL) {
-        return SIM_ERR;
-    }
-    if (device[0] == '\0') {
-        return SIM_ERR;
-    }
-    if (io->spawn == NULL || io->read_fd == NULL || io->signal_pid == NULL || io->wait_pid == NULL) {
-        return SIM_ERR;
-    }
-    for (which = 0; which < 2; which++) {
-        got = attempt_inhibit(io, which, device, out);
-        if (got < 0) {
-            return SIM_ERR;
-        }
-        if (got == 1) {
-            return SIM_OK;
-        }
-    }
-    clear_stale(io, device);
-    got = attempt_inhibit(io, 1, device, out);
-    if (got == 1) {
-        return SIM_OK;
-    }
-    return SIM_ERR;
+    /* ModemManager keeps the modem. Do not spawn mmcli --inhibit-device. */
+    out->held = 1;
+    return SIM_OK;
 }
 
 sim_status mm_reset(const platform *io) {

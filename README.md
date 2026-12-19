@@ -36,7 +36,7 @@ sudo cmake --install build
 
 `install.sh` installs those packages, adds your user to `dialout` when needed, builds Release, and installs to `/usr/local`. It does not start the modem. Log out and back in if your account was just added to `dialout`.
 
-The installed names are `sim7600-messenger` and `sim7600-messenger.desktop`.
+The installed names are `sim7600-messenger`, `sim7600-messengerd`, and `sim7600-messenger.desktop`. `sim7600-messengerd` is the systemd system service. The window and the CLI are clients of that service. Quitting the window leaves the modem registered. Only the daemon opens the AT port.
 
 ## Run
 
@@ -49,17 +49,19 @@ sim7600-messenger --version
 
 Do not run it as root. A second launch raises the existing window.
 
-If the modem is missing, the window stays open and Retry tries again. The app does not run `mmcli --inhibit-device`. ModemManager keeps the modem. Voice calls and the existing AT command path still open the AT port.
+If the service is not running, the window shows `Service is not running` and Retry. The daemon does not run `mmcli --inhibit-device`. ModemManager keeps the modem. Voice calls and the AT command path run in the daemon.
 
 `--port` and `--baud` override the saved configuration for one launch. The port string must fit in the saved port field.
 
 ## Files
 
-- Configuration: `~/.config/sim7600-messenger/config` (directory `0700`, file `0600`)
-- Database: `~/.local/share/sim7600-messenger/messenger.sqlite3`
-- Log: `~/.local/share/sim7600-messenger/app.log` (rotated at 1 MiB, one backup)
+- Daemon state: `/var/lib/sim7600-messenger` (mode `0700`, owner `sim7600`)
+- Daemon configuration: `/etc/sim7600-messenger` (mode `0700`, owner `sim7600`)
+- Database: `/var/lib/sim7600-messenger/messenger.sqlite3` (starts empty; the daemon does not open `~/.local/share/sim7600-messenger/`)
+- Log: `/var/lib/sim7600-messenger/app.log` (rotated at 1 MiB, one backup)
+- Bus name: `org.thorne.sim7600.Messenger`
 
-`XDG_CONFIG_HOME` and `XDG_DATA_HOME` replace those roots when they are set. The log records an SMS peer and length only. It does not record message bodies, PIN, PUK, or passwords.
+The window may still keep its own geometry under `~/.config/sim7600-messenger`. The log records an SMS peer and length only. It does not record message bodies, PIN, PUK, or passwords. Incomplete multipart SMS parts stay in `sms_parts` until every part has arrived.
 
 Settings can store the APN, FTP login, and mail login. A SIM PIN is asked in a dialog and is not saved.
 

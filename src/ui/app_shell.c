@@ -88,28 +88,12 @@ static void on_about(GSimpleAction *action, GVariant *param, gpointer user) {
     push_req(ui, &req);
 }
 
-static void status_text(const session_info *info, char *out, size_t n) {
-    char signal[32];
-    const char *reg = "not registered";
-    const char *number = info->own_number[0] != '\0' ? info->own_number : "No SIM number";
-    const char *oper = info->operator_name[0] != '\0' ? info->operator_name : "No operator";
-    if (info->registered == 1) {
-        reg = "registered";
-    } else if (info->registered == 5) {
-        reg = "roaming";
-    } else if (info->registered < 0) {
-        reg = "registration unknown";
-    }
-    if (info->rssi < 0 || info->rssi > 31) {
-        sim_copy(signal, sizeof signal, "signal unknown");
-    } else {
-        sim_fmt(signal, sizeof signal, "signal %d/31", info->rssi);
-    }
-    if (info->unsupported[0] != '\0') {
-        sim_fmt(out, n, "%s    %s    %s    %s    Unsupported: %s", number, oper, reg, signal, info->unsupported);
-    } else {
-        sim_fmt(out, n, "%s    %s    %s    %s", number, oper, reg, signal);
-    }
+static void show_commands(GSimpleAction *action, GVariant *param, gpointer user) {
+    Ui *ui = user;
+    (void)action;
+    (void)param;
+    single_window_attach(ui);
+    window_set_named_visible(ui, "raw-page", TRUE);
 }
 
 static int extra_is_phone(const char *extra) {
@@ -326,7 +310,6 @@ static void refresh_ui(Ui *ui) {
     session_event evs[UI_EV];
     UiChat *chat_copy;
     char notice[512];
-    char status[640];
     char *http_text = NULL;
     char *sock_text = NULL;
     unsigned http_gen;
@@ -395,8 +378,6 @@ static void refresh_ui(Ui *ui) {
         g_application_quit(G_APPLICATION(ui->app));
         return;
     }
-    status_text(&info, status, sizeof status);
-    gtk_label_set_text(GTK_LABEL(ui->status_label), status);
     gtk_label_set_text(GTK_LABEL(ui->notice_label), notice);
     if (info.connected) {
         gtk_widget_set_visible(ui->banner, FALSE);
@@ -872,6 +853,7 @@ static void build_main(Ui *ui) {
     const GActionEntry entries[] = {
         {"sync", on_sync, NULL, NULL, NULL, {0}},
         {"calls", show_calls, NULL, NULL, NULL, {0}},
+        {"commands", show_commands, NULL, NULL, NULL, {0}},
         {"phonebook", show_phonebook, NULL, NULL, NULL, {0}},
         {"data", show_data, NULL, NULL, NULL, {0}},
         {"gps", show_gps, NULL, NULL, NULL, {0}},
@@ -888,6 +870,7 @@ static void build_main(Ui *ui) {
     menu = g_menu_new();
     g_menu_append(menu, "Sync messages", "app.sync");
     g_menu_append(menu, "Calls", "app.calls");
+    g_menu_append(menu, "Commands", "app.commands");
     g_menu_append(menu, "Phonebook", "app.phonebook");
     g_menu_append(menu, "Mobile data", "app.data");
     g_menu_append(menu, "GNSS", "app.gps");
@@ -909,6 +892,7 @@ static void build_main(Ui *ui) {
         height = ui->cfg->window_h;
     }
     ui->main_window = gtk_application_window_new(ui->app);
+    messenger_style_window(ui->main_window);
     gtk_window_set_title(GTK_WINDOW(ui->main_window), "SIM7600 Messenger");
     gtk_window_set_default_size(GTK_WINDOW(ui->main_window), width, height);
     header = gtk_header_bar_new();
@@ -935,7 +919,7 @@ static void build_main(Ui *ui) {
     gtk_box_append(GTK_BOX(ui->banner), retry);
     gtk_box_append(GTK_BOX(ui->banner), ui->pin_button);
     gtk_widget_set_visible(ui->pin_button, FALSE);
-    ui->status_label = gtk_label_new("No SIM number    No operator    not registered    signal unknown");
+    ui->status_label = gtk_label_new("Offline");
     gtk_label_set_wrap(GTK_LABEL(ui->status_label), TRUE);
     gtk_label_set_xalign(GTK_LABEL(ui->status_label), 0);
     ui->pause_label = gtk_label_new(k_pause_text);
@@ -944,9 +928,9 @@ static void build_main(Ui *ui) {
     gtk_widget_set_visible(ui->pause_label, FALSE);
     ui->search_entry = gtk_search_entry_new();
 #if GTK_CHECK_VERSION(4, 10, 0)
-    gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(ui->search_entry), "Search contacts");
+    gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(ui->search_entry), "Find a contact");
 #else
-    gtk_widget_set_tooltip_text(ui->search_entry, "Search contacts");
+    gtk_widget_set_tooltip_text(ui->search_entry, "Find a contact");
 #endif
     g_signal_connect(ui->search_entry, "changed", G_CALLBACK(on_search_changed), ui);
     g_signal_connect(ui->search_entry, "activate", G_CALLBACK(on_search_activate), ui);
@@ -964,6 +948,7 @@ static void build_main(Ui *ui) {
     gtk_box_append(GTK_BOX(box), ui->notice_label);
     gtk_window_set_child(GTK_WINDOW(ui->main_window), box);
     g_signal_connect(ui->main_window, "close-request", G_CALLBACK(on_main_close), ui);
+    window_refresh_chrome(ui);
     gtk_window_present(GTK_WINDOW(ui->main_window));
 }
 

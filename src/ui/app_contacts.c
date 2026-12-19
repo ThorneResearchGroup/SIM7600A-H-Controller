@@ -2,7 +2,6 @@
 
 #include "app_internal.h"
 
-void window_refresh_chrome(Ui *ui);
 void single_window_attach(void *ui);
 int window_is_single(const Ui *ui);
 void window_show_page(Ui *ui, const char *name);
@@ -278,7 +277,6 @@ void rebuild_contacts(Ui *ui, const store_contact *rows, int n) {
     list_clear(ui->contacts_list);
     for (i = 0; i < n; i++) {
         GtkWidget *row;
-        GtkWidget *lab;
         char line[400];
         char badge[64];
         int missed;
@@ -295,12 +293,25 @@ void rebuild_contacts(Ui *ui, const store_contact *rows, int n) {
         } else if (missed > 0) {
             sim_fmt(badge, sizeof badge, "(%d missed) ", missed);
         }
-        sim_fmt(line, sizeof line, "%s%s\n%s\n%s", badge, name, rows[i].number, rows[i].preview);
         row = gtk_list_box_row_new();
-        lab = gtk_label_new(line);
-        gtk_label_set_xalign(GTK_LABEL(lab), 0);
-        gtk_label_set_wrap(GTK_LABEL(lab), TRUE);
-        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), lab);
+        {
+            GtkWidget *col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+            GtkWidget *name_lab = gtk_label_new("");
+            GtkWidget *preview_lab = gtk_label_new("");
+            const char *preview = rows[i].preview[0] != '\0' ? rows[i].preview : rows[i].number;
+            sim_fmt(line, sizeof line, "%s%s", badge, name);
+            gtk_label_set_text(GTK_LABEL(name_lab), line);
+            gtk_label_set_text(GTK_LABEL(preview_lab), preview);
+            gtk_label_set_xalign(GTK_LABEL(name_lab), 0);
+            gtk_label_set_xalign(GTK_LABEL(preview_lab), 0);
+            gtk_label_set_wrap(GTK_LABEL(name_lab), TRUE);
+            gtk_label_set_wrap(GTK_LABEL(preview_lab), TRUE);
+            gtk_widget_add_css_class(name_lab, "contact-name");
+            gtk_widget_add_css_class(preview_lab, "contact-preview");
+            gtk_box_append(GTK_BOX(col), name_lab);
+            gtk_box_append(GTK_BOX(col), preview_lab);
+            gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), col);
+        }
         g_object_set_data_full(G_OBJECT(row), "number", g_strdup(rows[i].number), g_free);
         g_object_set_data_full(G_OBJECT(row), "name", g_strdup(rows[i].name), g_free);
         g_object_set_data(G_OBJECT(row), "ui", ui);
@@ -481,7 +492,7 @@ void show_calls(GSimpleAction *action, GVariant *param, gpointer user) {
     (void)param;
     single_window_attach(ui);
     if (window_is_single(ui)) {
-        window_show_page(ui, "thread");
+        window_set_named_visible(ui, "calls", TRUE);
         if (ui->calls_list != NULL) {
             gtk_widget_grab_focus(ui->calls_list);
         }

@@ -34,7 +34,14 @@ static void remember_session(session *s) {
 
 int session_at_hold(const at_engine *at) {
     session *s = hold_session;
+    const session_event *last;
     if (s == NULL || at == NULL || s->at != at || !s->want_transparent) {
+        return 0;
+    }
+    /* The refused-open error stays in the slot after pop_event. That is not a live hold. */
+    last = &s->evs[(s->ev_tail + EV_Q - 1) % EV_Q];
+    if (last->kind == EV_ERROR && sim_eq(last->text, "Transparent mode is not available on this computer")) {
+        s->want_transparent = 0;
         return 0;
     }
     if (!at_paused(at)) {

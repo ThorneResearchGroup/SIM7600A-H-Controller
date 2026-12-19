@@ -31,7 +31,7 @@ static void on_signal(GDBusConnection *connection, const gchar *sender, const gc
     (void)signal_name;
     memset(&ev, 0, sizeof ev);
     if (parameters != NULL) {
-        g_variant_get(parameters, "(i&s&siiix)", &ev.kind, &text, &extra, &ev.code, &ev.n1, &ev.id);
+        g_variant_get(parameters, "(i&s&siix)", &ev.kind, &text, &extra, &ev.code, &ev.n1, &ev.id);
         sim_copy(ev.text, sizeof ev.text, text);
         sim_copy(ev.extra, sizeof ev.extra, extra);
     }

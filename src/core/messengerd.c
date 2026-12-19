@@ -225,6 +225,9 @@ int messengerd_main_io(int argc, char **argv, const platform *injected) {
             if (pumps >= limit) {
                 break;
             }
+        } else if (session_wait(sess, 20) == 0) {
+            /* No AT fd yet. Match the window's idle wait instead of spinning. */
+            usleep(20000);
         }
     }
     messenger_service_free(svc);

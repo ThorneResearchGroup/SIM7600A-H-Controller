@@ -31,6 +31,64 @@ static int widget_kept(GtkWidget *widget, GType type) {
     return gtk_widget_get_parent(widget) != NULL;
 }
 
+static GtkWidget *find_named(GtkWidget *widget, const char *name) {
+    const char *got;
+    GtkWidget *child;
+    if (widget == NULL) {
+        return NULL;
+    }
+    got = gtk_widget_get_name(widget);
+    if (got != NULL && strcmp(got, name) == 0) {
+        return widget;
+    }
+    for (child = gtk_widget_get_first_child(widget); child != NULL; child = gtk_widget_get_next_sibling(child)) {
+        GtkWidget *found = find_named(child, name);
+        if (found != NULL) {
+            return found;
+        }
+    }
+    return NULL;
+}
+
+static int has_label(GtkWidget *widget, const char *css, const char *text) {
+    GtkWidget *child;
+    if (widget == NULL) {
+        return 0;
+    }
+    if (GTK_IS_LABEL(widget) && gtk_widget_has_css_class(widget, css)) {
+        const char *got = gtk_label_get_text(GTK_LABEL(widget));
+        if (got != NULL && strcmp(got, text) == 0) {
+            return 1;
+        }
+    }
+    for (child = gtk_widget_get_first_child(widget); child != NULL; child = gtk_widget_get_next_sibling(child)) {
+        if (has_label(child, css, text)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int named_hidden(GtkWidget *root, const char *name) {
+    GtkWidget *widget = find_named(root, name);
+    return widget != NULL && !gtk_widget_get_visible(widget);
+}
+
+static int log_face(Ui *ui, const char *direction, const char *peer, const char *body, const char *css, const char *text) {
+    UiChat chat;
+    GtkWidget *log = g_object_ref_sink(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));
+    int ok;
+    memset(&chat, 0, sizeof chat);
+    chat.nmsgs = 1;
+    sim_copy(chat.msgs[0].direction, sizeof chat.msgs[0].direction, direction);
+    sim_copy(chat.msgs[0].peer, sizeof chat.msgs[0].peer, peer);
+    sim_copy(chat.msgs[0].body, sizeof chat.msgs[0].body, body);
+    fill_log(ui, log, &chat);
+    ok = has_label(log, css, text);
+    g_object_unref(log);
+    return ok;
+}
+
 int main(void) {
     Ui ui;
     GtkWidget *box;
@@ -130,7 +188,49 @@ int main(void) {
             return 1;
         }
     }
+    window_refresh_chrome(&ui);
+    if (criticals != 0) {
+        return 1;
+    }
+    if (strcmp(gtk_label_get_text(GTK_LABEL(status)), "Offline") != 0) {
+        return 1;
+    }
+    {
+        const char *tip = gtk_widget_get_tooltip_text(status);
+        if (tip == NULL || strstr(tip, "not registered") == NULL || strstr(tip, "signal") == NULL) {
+            return 1;
+        }
+    }
+    if (!named_hidden(ui.main_window, "raw-page") || !named_hidden(ui.main_window, "calls") ||
+        !named_hidden(ui.main_window, "call-panel")) {
+        return 1;
+    }
+    {
+        store_contact ada;
+        memset(&ada, 0, sizeof ada);
+        sim_copy(ada.name, sizeof ada.name, "Ada");
+        sim_copy(ada.number, sizeof ada.number, "+15551212");
+        sim_copy(ada.preview, sizeof ada.preview, "See you");
+        ada.unread = 0;
+        rebuild_contacts(&ui, &ada, 1);
+        if (!has_label(ui.contacts_list, "contact-name", "Ada") || !has_label(ui.contacts_list, "contact-preview", "See you")) {
+            return 1;
+        }
+    }
+    if (!log_face(&ui, "out", "+15551212", "hello", "message-you", "You say:")) {
+        return 1;
+    }
+    if (!log_face(&ui, "in", "+15551212", "hello", "message-them", "+15551212 says:")) {
+        return 1;
+    }
+    while (g_main_context_pending(NULL)) {
+        g_main_context_iteration(NULL, FALSE);
+    }
+    if (criticals != 0) {
+        return 1;
+    }
+    printf("messenger face\n");
     g_mutex_clear(&ui.req_mu);
     g_mutex_clear(&ui.model_mu);
-    return criticals != 0;
+    return 0;
 }

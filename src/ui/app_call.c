@@ -290,6 +290,7 @@ static GtkWidget *build_call_panel(Ui *ui) {
         g_mutex_unlock(&ui->req_mu);
     }
     box = vbox_new();
+    gtk_widget_set_name(box, "call-panel");
     ui->call_label = gtk_label_new("No call");
     gtk_label_set_wrap(GTK_LABEL(ui->call_label), TRUE);
     gtk_label_set_xalign(GTK_LABEL(ui->call_label), 0);
@@ -426,16 +427,23 @@ static void sync_call_pad(Ui *ui, const session_info *info) {
     }
 }
 
+static int call_panel_embedded(GtkWidget *panel) {
+    GtkWidget *parent = panel != NULL ? gtk_widget_get_parent(panel) : NULL;
+    return parent != NULL && !GTK_IS_WINDOW(parent);
+}
+
 void sync_call(Ui *ui, const session_info *info) {
     char line[160];
     const char *peer = info->call_peer[0] != '\0' ? info->call_peer : "unknown";
-    if (ui->call_window == NULL && info->call_state == 0) {
+    GtkWidget *panel = ui->call_answer != NULL ? g_object_get_data(G_OBJECT(ui->call_answer), "call-panel") : NULL;
+    int embedded = call_panel_embedded(panel);
+    if (!embedded && ui->call_window == NULL && info->call_state == 0) {
         return;
     }
-    if (info->call_state != 0 && ui->call_window == NULL) {
+    if (!embedded && info->call_state != 0 && ui->call_window == NULL) {
         present_call(ui);
     }
-    if (info->call_state != ui->shown_call_state && info->call_state != 0) {
+    if (!embedded && info->call_state != ui->shown_call_state && info->call_state != 0) {
         present_call(ui);
     }
     ui->shown_call_state = info->call_state;
@@ -446,10 +454,15 @@ void sync_call(Ui *ui, const session_info *info) {
         if (ui->call_tones_label != NULL) {
             gtk_label_set_text(GTK_LABEL(ui->call_tones_label), "");
         }
-        if (ui->call_window != NULL) {
+        if (embedded) {
+            gtk_widget_set_visible(panel, FALSE);
+        } else if (ui->call_window != NULL) {
             gtk_widget_set_visible(ui->call_window, FALSE);
         }
         return;
+    }
+    if (panel != NULL) {
+        gtk_widget_set_visible(panel, TRUE);
     }
     if (info->call_state == 2 && !ui->call_timing) {
         ui->call_timing = 1;

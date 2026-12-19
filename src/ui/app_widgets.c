@@ -537,6 +537,8 @@ void window_show_page(Ui *ui, const char *name) {
         return;
     }
     gtk_stack_set_visible_child_name(stack, name);
+    window_set_named_visible(ui, "calls", FALSE);
+    window_set_named_visible(ui, "raw-page", FALSE);
 }
 
 void window_set_page(Ui *ui, const char *name, GtkWidget *child) {
@@ -589,6 +591,74 @@ static GtkWidget *scrolled_kept(GtkWidget *child) {
     return window;
 }
 
+static const char k_messenger_css[] =
+    "window.messenger { background-color: #f3f6fb; }\n"
+    "window.messenger headerbar { background: #0078d7; color: #ffffff; }\n"
+    "window.messenger headerbar title { color: #ffffff; }\n"
+    "window.messenger headerbar button { background-color: rgba(255,255,255,0.16); color: #ffffff; border-radius: 4px; }\n"
+    "window.messenger list { background-color: #ffffff; }\n"
+    "window.messenger row:hover { background-color: #e8f2fc; }\n"
+    "window.messenger row:selected { background-color: #cce4f7; }\n"
+    "window.messenger .contact-name { font-weight: 700; color: #1a1a1a; }\n"
+    "window.messenger .contact-preview { color: #6b7280; font-size: 12px; }\n"
+    "window.messenger .message-you { color: #0078d7; font-weight: 700; }\n"
+    "window.messenger .message-them { color: #7a2e8a; font-weight: 700; }\n"
+    "window.messenger .message-body { color: #1a1a1a; }\n"
+    "window.messenger .message-time { color: #6b7280; font-size: 11px; }\n"
+    "window.messenger .hint { color: #6b7280; font-size: 11px; }\n"
+    "window.messenger .thread-title { color: #1a1a1a; font-size: 16px; font-weight: 700; }\n"
+    "window.messenger textview { background-color: #ffffff; color: #1a1a1a; }\n";
+
+void messenger_style_window(GtkWidget *window) {
+    static int loaded;
+    if (!loaded) {
+        GtkCssProvider *css = gtk_css_provider_new();
+        GdkDisplay *display = gdk_display_get_default();
+        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+        gtk_css_provider_load_from_data(css, k_messenger_css, -1);
+        G_GNUC_END_IGNORE_DEPRECATIONS
+        if (display != NULL) {
+            gtk_style_context_add_provider_for_display(display, GTK_STYLE_PROVIDER(css),
+                                                       GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+            loaded = 1;
+        }
+        g_object_unref(css);
+    }
+    if (window != NULL) {
+        gtk_widget_add_css_class(window, "messenger");
+    }
+}
+
+static GtkWidget *find_named(GtkWidget *widget, const char *name) {
+    const char *got;
+    GtkWidget *child;
+    if (widget == NULL || name == NULL) {
+        return NULL;
+    }
+    got = gtk_widget_get_name(widget);
+    if (got != NULL && strcmp(got, name) == 0) {
+        return widget;
+    }
+    for (child = gtk_widget_get_first_child(widget); child != NULL; child = gtk_widget_get_next_sibling(child)) {
+        GtkWidget *found = find_named(child, name);
+        if (found != NULL) {
+            return found;
+        }
+    }
+    return NULL;
+}
+
+void window_set_named_visible(Ui *ui, const char *name, int on) {
+    GtkWidget *widget;
+    if (ui == NULL || ui->main_window == NULL || name == NULL) {
+        return;
+    }
+    widget = find_named(ui->main_window, name);
+    if (widget != NULL) {
+        gtk_widget_set_visible(widget, on ? TRUE : FALSE);
+    }
+}
+
 static int note_is_on(const char *text) {
     return text != NULL && text[0] == 'o' && text[1] == 'n' && (text[2] == '\0' || text[2] == ' ');
 }
@@ -601,30 +671,80 @@ static int text_keeps_banner(const char *text) {
            sim_has(text, "Service is not running") || sim_has(text, "service down");
 }
 
-static void extend_status(Ui *ui) {
-    const char *cur;
+static void presence_line(const session_info *info, char *out, size_t n) {
+    int home = info->connected && info->registered == 1;
+    int roam = info->connected && info->registered == 5;
+    const char *oper = info->operator_name;
+    if (!home && !roam) {
+        sim_copy(out, n, "Offline");
+        return;
+    }
+    if (roam && oper[0] == '\0') {
+        sim_copy(out, n, "Online · roaming");
+        return;
+    }
+    if (roam) {
+        sim_fmt(out, n, "Online · %s · roaming", oper);
+        return;
+    }
+    if (oper[0] == '\0') {
+        sim_copy(out, n, "Online");
+        return;
+    }
+    sim_fmt(out, n, "Online · %s", oper);
+}
+
+static void detail_line(const Ui *ui, const session_info *info, char *out, size_t n) {
+    char signal[32];
     char next[768];
     char extra[768];
-    const char *svc;
-    if (ui == NULL || ui->status_label == NULL) {
-        return;
+    const char *reg = "not registered";
+    const char *number = info->own_number[0] != '\0' ? info->own_number : "No SIM number";
+    const char *oper = info->operator_name[0] != '\0' ? info->operator_name : "No operator";
+    const char *svc = info->connected ? "service connected" : "service down";
+    if (info->registered == 1) {
+        reg = "registered";
+    } else if (info->registered == 5) {
+        reg = "roaming";
+    } else if (info->registered < 0) {
+        reg = "registration unknown";
     }
-    cur = gtk_label_get_text(GTK_LABEL(ui->status_label));
-    if (cur != NULL && (sim_has(cur, "service connected") || sim_has(cur, "service down"))) {
-        return;
+    if (info->rssi < 0 || info->rssi > 31) {
+        sim_copy(signal, sizeof signal, "signal unknown");
+    } else {
+        sim_fmt(signal, sizeof signal, "signal %d/31", info->rssi);
     }
-    svc = ui->info.connected ? "service connected" : "service down";
-    sim_fmt(next, sizeof next, "%s    %s", cur != NULL ? cur : "", svc);
-    if (note_is_on(ui->fwd_note[0])) {
+    if (info->unsupported[0] != '\0') {
+        sim_fmt(next, sizeof next, "%s    %s    %s    %s    Unsupported: %s", number, oper, reg, signal,
+                info->unsupported);
+    } else {
+        sim_fmt(next, sizeof next, "%s    %s    %s    %s", number, oper, reg, signal);
+    }
+    sim_fmt(extra, sizeof extra, "%s    %s", next, svc);
+    sim_copy(next, sizeof next, extra);
+    if (ui != NULL && note_is_on(ui->fwd_note[0])) {
         sim_fmt(extra, sizeof extra, "%s    Unconditional forwarding is on", next);
         sim_copy(next, sizeof next, extra);
     }
-    if (sim_has(ui->notice, "Voicemail recorder unavailable") || sim_has(ui->info.error, "Voicemail recorder unavailable") ||
-        sim_has(ui->info.unsupported, "Voicemail recorder unavailable")) {
+    if (ui != NULL && (sim_has(ui->notice, "Voicemail recorder unavailable") ||
+                       sim_has(info->error, "Voicemail recorder unavailable") ||
+                       sim_has(info->unsupported, "Voicemail recorder unavailable"))) {
         sim_fmt(extra, sizeof extra, "%s    Voicemail recorder unavailable", next);
         sim_copy(next, sizeof next, extra);
     }
-    gtk_label_set_text(GTK_LABEL(ui->status_label), next);
+    sim_copy(out, n, next);
+}
+
+static void apply_presence(Ui *ui) {
+    char face[160];
+    char detail[768];
+    if (ui == NULL || ui->status_label == NULL) {
+        return;
+    }
+    presence_line(&ui->info, face, sizeof face);
+    detail_line(ui, &ui->info, detail, sizeof detail);
+    gtk_label_set_text(GTK_LABEL(ui->status_label), face);
+    gtk_widget_set_tooltip_text(ui->status_label, detail);
 }
 
 static void keep_banner(Ui *ui) {
@@ -645,6 +765,7 @@ void single_window_attach(void *ui) {
     GtkWidget *search_scroll;
     GtkStack *stack;
     GtkWidget *thread;
+    GtkWidget *contacts_scroll;
     void *panel;
     if (u == NULL || u->main_window == NULL || u->contacts_list == NULL || u->status_label == NULL) {
         return;
@@ -652,6 +773,7 @@ void single_window_attach(void *ui) {
     if (g_object_get_data(G_OBJECT(u->main_window), "single-window") != NULL) {
         return;
     }
+    messenger_style_window(u->main_window);
     root = vbox_new();
     gtk_widget_set_name(root, "single-window");
     reparent_box(u->banner, root);
@@ -660,7 +782,7 @@ void single_window_attach(void *ui) {
     reparent_box(u->search_entry, root);
 #if GTK_CHECK_VERSION(4, 10, 0)
     if (u->search_entry != NULL) {
-        gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(u->search_entry), "Search contacts and messages");
+        gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(u->search_entry), "Find a contact");
     }
 #endif
     stack = GTK_STACK(gtk_stack_new());
@@ -668,8 +790,10 @@ void single_window_attach(void *ui) {
     gtk_widget_set_hexpand(GTK_WIDGET(stack), TRUE);
     thread = window_thread_column(u);
     gtk_stack_add_named(stack, thread, "thread");
+    contacts_scroll = scrolled_kept(u->contacts_list);
+    gtk_widget_set_size_request(contacts_scroll, 280, -1);
     paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
-    gtk_paned_set_start_child(GTK_PANED(paned), scrolled_kept(u->contacts_list));
+    gtk_paned_set_start_child(GTK_PANED(paned), contacts_scroll);
     gtk_paned_set_end_child(GTK_PANED(paned), GTK_WIDGET(stack));
     gtk_paned_set_resize_start_child(GTK_PANED(paned), FALSE);
     gtk_paned_set_shrink_start_child(GTK_PANED(paned), FALSE);
@@ -680,6 +804,7 @@ void single_window_attach(void *ui) {
     gtk_widget_set_name(calls_pane, "calls");
     g_object_set_data(G_OBJECT(u->main_window), "calls-pane", calls_pane);
     g_object_set_data(G_OBJECT(u->main_window), "window-stack", stack);
+    gtk_widget_set_visible(calls_pane, FALSE);
     gtk_box_append(GTK_BOX(root), calls_pane);
     if (u->search_list == NULL) {
         u->search_list = gtk_list_box_new();
@@ -692,9 +817,11 @@ void single_window_attach(void *ui) {
     raw = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_set_name(raw, "raw-page");
     attach_raw_page(raw);
+    gtk_widget_set_visible(raw, FALSE);
     gtk_box_append(GTK_BOX(root), raw);
     panel = call_panel_widget(u);
     if (panel != NULL) {
+        gtk_widget_set_visible(GTK_WIDGET(panel), FALSE);
         gtk_box_append(GTK_BOX(root), GTK_WIDGET(panel));
     }
     window_mount_calls(u);
@@ -712,7 +839,7 @@ void window_refresh_chrome(Ui *ui) {
     if (ui == NULL) {
         return;
     }
-    extend_status(ui);
+    apply_presence(ui);
     keep_banner(ui);
     refresh_forward_owners(ui);
     if (!forwards_queried && ui->info.connected) {

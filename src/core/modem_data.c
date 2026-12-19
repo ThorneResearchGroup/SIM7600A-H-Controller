@@ -141,3 +141,17 @@ int data_registered(int stat) {
 const char *data_ipv6_note(void) {
     return "IPv6 was not configured";
 }
+
+static char noted_addr[64];
+
+void data_note_addr(const char *ip) {
+    noted_addr[0] = '\0';
+    if (ip == NULL || ip[0] == '\0' || strlen(ip) >= sizeof noted_addr) {
+        return;
+    }
+    sim_copy(noted_addr, sizeof noted_addr, ip);
+}
+
+const char *data_modem_addr(void) {
+    return noted_addr;
+}

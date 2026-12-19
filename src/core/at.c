@@ -3,6 +3,9 @@
 #include "sim7600/alloc.h"
 #include "sim7600/str.h"
 
+int session_at_hold(const at_engine *at);
+void session_at_clear(const at_engine *at);
+
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -447,6 +450,8 @@ void at_set_transparent(at_engine *at, int on) {
         at->payload_left = 0;
         at->tx_len = 0;
         at->tx_off = 0;
+    } else {
+        session_at_clear(at);
     }
 }
 
@@ -487,7 +492,7 @@ sim_status at_command(at_engine *at, const char *cmd, int timeout_ms) {
     if (len >= SIM_CMD_LEN) {
         return SIM_ERR;
     }
-    if (at->transparent || at->pending || at->payload_on) {
+    if (session_at_hold(at) || at->transparent || at->pending || at->payload_on) {
         return SIM_BUSY;
     }
     if (at->dead || at->io->mono_ms == NULL) {
@@ -542,6 +547,7 @@ int at_poll(at_engine *at, at_event *ev) {
     }
     memset(ev, 0, sizeof *ev);
     ev->code = -1;
+    session_at_hold(at);
     if (at->dead) {
         return 0;
     }

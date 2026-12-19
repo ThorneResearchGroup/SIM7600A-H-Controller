@@ -1,11 +1,27 @@
+#define _POSIX_C_SOURCE 200112L
+
 #include "sim7600/modem.h"
 
 #include "modem_field.h"
 #include "sim7600/str.h"
 
+#include <arpa/inet.h>
 #include <curl/curl.h>
 #include <stdio.h>
 #include <string.h>
+
+const char *data_modem_addr(void);
+
+static int modem_ipv4(const char *ip) {
+    struct in_addr addr;
+    if (ip == NULL || inet_pton(AF_INET, ip, &addr) != 1) {
+        return 0;
+    }
+    if (addr.s_addr == htonl(INADDR_ANY)) {
+        return 0;
+    }
+    return 1;
+}
 
 const char *ftp_active_note(void) {
     return "Active mode asks the server to connect back to the modem. Carrier NAT often blocks that.";
@@ -210,7 +226,15 @@ sim_status ftp_fetch(const app_config *cfg, int action, int active, const char *
     curl_easy_setopt(curl, CURLOPT_USERNAME, cfg->ftp_user);
     curl_easy_setopt(curl, CURLOPT_PASSWORD, cfg->ftp_password);
     if (active) {
-        curl_easy_setopt(curl, CURLOPT_FTPPORT, "-");
+        const char *addr = data_modem_addr();
+        if (!modem_ipv4(addr)) {
+            if (upload != NULL) {
+                fclose(upload);
+            }
+            curl_easy_cleanup(curl);
+            return SIM_ERR;
+        }
+        curl_easy_setopt(curl, CURLOPT_FTPPORT, addr);
     }
     if (action == FTP_PUT) {
         curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L);

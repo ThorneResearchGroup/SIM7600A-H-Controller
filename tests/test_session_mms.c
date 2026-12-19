@@ -550,6 +550,47 @@ void test_session_mms_send(void **state) {
     assert_int_equal(info.data_internal, 1);
     session_free(modem);
 
+    modem = boot_mms(&fake, &io, &cfg, db, dir);
+    bring_internal(modem, &fake);
+    sim_copy(cfg.mail_smtp, sizeof cfg.mail_smtp, "127.0.0.1");
+    cfg.mail_smtp_port = 1;
+    sim_copy(cfg.mail_from, sizeof cfg.mail_from, "me@example.com");
+    session_set_config(modem, &cfg);
+    {
+        char huge[512];
+        int huge_fd;
+        int saw = 0;
+        snprintf(huge, sizeof huge, "%s/huge.bin", dir);
+        huge_fd = open(huge, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        assert_true(huge_fd >= 0);
+        assert_int_equal(ftruncate(huge_fd, (off_t)SIM_STAGE_MAX + 1), 0);
+        close(huge_fd);
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_MAIL_SEND;
+        sim_copy(req.extra, sizeof req.extra, "a@b.c");
+        sim_copy(req.name, sizeof req.name, "Hi");
+        sim_copy(req.text, sizeof req.text, "body");
+        sim_copy(req.path, sizeof req.path, huge);
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        err[0] = '\0';
+        for (i = 0; i < 40; i++) {
+            if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR) {
+                sim_copy(err, sizeof err, ev.text);
+                if (strcmp(err, "File is larger than the 5 MiB staging cap") == 0) {
+                    saw = 1;
+                    break;
+                }
+            }
+        }
+        assert_int_equal(saw, 1);
+        assert_string_equal(err, "File is larger than the 5 MiB staging cap");
+        session_info_copy(modem, &info);
+        assert_int_equal(info.connected, 1);
+        assert_int_equal(info.data_internal, 1);
+        unlink(huge);
+    }
+    session_free(modem);
+
     n = store_messages(db, "+15551212", messages, 8);
     for (i = 0; i < n; i++) {
         if (messages[i].image[0] != '\0') {

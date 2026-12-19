@@ -11,12 +11,52 @@
 #include <unistd.h>
 
 #include "sim7600/alloc.h"
+#include "sim7600/at.h"
+#include "sim7600/modem.h"
 #include "sim7600/pdu.h"
 #include "sim7600/session.h"
 #include "sim7600/str.h"
 #include "sim7600/text.h"
 
 #include "session_fake.h"
+#include "../src/core/session_internal.h"
+
+void data_note_addr(const char *ip);
+const char *data_modem_addr(void);
+
+static int refuse_gnss(void *ctx, session *sess, int fd) {
+    fake_io *fake = ctx;
+    (void)sess;
+    (void)fd;
+    fake->gnss_starts++;
+    return -1;
+}
+
+static int proc_has_listener(unsigned port, const char *addr_hex) {
+    FILE *fp;
+    char line[256];
+    char needle[64];
+    int saw = 0;
+    snprintf(needle, sizeof needle, "%s:%04x", addr_hex, port);
+    fp = fopen("/proc/net/tcp", "r");
+    if (fp == NULL) {
+        return 0;
+    }
+    while (fgets(line, sizeof line, fp) != NULL) {
+        char *lower = line;
+        for (; *lower != '\0'; lower++) {
+            if (*lower >= 'A' && *lower <= 'Z') {
+                *lower = (char)(*lower - 'A' + 'a');
+            }
+        }
+        if (strstr(line, needle) != NULL) {
+            saw = 1;
+            break;
+        }
+    }
+    fclose(fp);
+    return saw;
+}
 
 void session_nmea_ingest(void **state) {
     fake_io fake;
@@ -472,4 +512,195 @@ void session_nmea_ingest(void **state) {
         assert_int_equal(session_request(modem, &req), SIM_BUSY);
         session_free(modem);
     }
+
+    data_note_addr(NULL);
+    {
+        sock_request sk;
+        app_config net;
+        uint8_t raw[32];
+        size_t got = 0;
+        const unsigned port = 39471;
+        memset(&sk, 0, sizeof sk);
+        sk.link = 0;
+        sk.port = (int)port;
+        sk.listen = 1;
+        assert_int_equal(tcp_exchange(SOCK_OP_LISTEN, &sk, NULL, 0, NULL, 0, NULL), SIM_ERR);
+        data_note_addr("0.0.0.0");
+        assert_int_equal(tcp_exchange(SOCK_OP_LISTEN, &sk, NULL, 0, NULL, 0, NULL), SIM_ERR);
+        data_note_addr("127.0.0.1");
+        sk.transparent = 1;
+        assert_int_equal(tcp_exchange(SOCK_OP_LISTEN, &sk, NULL, 0, NULL, 0, NULL), SIM_DENIED);
+        assert_int_equal(proc_has_listener(port, "0100007f"), 0);
+        sk.transparent = 0;
+        assert_int_equal(tcp_exchange(SOCK_OP_LISTEN, &sk, NULL, 0, NULL, 0, NULL), SIM_OK);
+        assert_int_equal(proc_has_listener(port, "0100007f"), 1);
+        assert_int_equal(proc_has_listener(port, "00000000"), 0);
+        assert_int_equal(tcp_exchange(SOCK_OP_CLOSE, &sk, NULL, 0, NULL, 0, NULL), SIM_OK);
+        assert_int_equal(proc_has_listener(port, "0100007f"), 0);
+        config_init(&net);
+        sim_copy(net.ftp_host, sizeof net.ftp_host, "127.0.0.1");
+        net.ftp_port = 1;
+        data_note_addr(NULL);
+        assert_int_equal(ftp_fetch(&net, FTP_LIST, 1, NULL, NULL, raw, sizeof raw, &got), SIM_ERR);
+        data_note_addr("0.0.0.0");
+        assert_int_equal(ftp_fetch(&net, FTP_LIST, 1, NULL, NULL, raw, sizeof raw, &got), SIM_ERR);
+        data_note_addr("127.0.0.1");
+        assert_int_equal(ftp_fetch(&net, FTP_LIST, 1, NULL, NULL, raw, sizeof raw, &got), SIM_ERR);
+        {
+            char path[] = "/tmp/sim7600-ftp-put-XXXXXX";
+            int fd = mkstemp(path);
+            assert_true(fd >= 0);
+            assert_int_equal(write(fd, "x", 1), 1);
+            close(fd);
+            data_note_addr("");
+            assert_int_equal(ftp_fetch(&net, FTP_PUT, 1, "up.bin", path, NULL, 0, &got), SIM_ERR);
+            data_note_addr("0.0.0.0");
+            assert_int_equal(ftp_fetch(&net, FTP_PUT, 1, "up.bin", path, NULL, 0, &got), SIM_ERR);
+            unlink(path);
+        }
+        data_note_addr(NULL);
+        data_note_addr("");
+        data_note_addr("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        assert_string_equal(data_modem_addr(), "");
+    }
+
+    memset(&fake, 0, sizeof fake);
+    arm_platform(&io, &fake);
+    io.start_gnss = refuse_gnss;
+    io.stop_gnss = fake_stop_gnss;
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    sim_copy(cfg.gnss_port, sizeof cfg.gnss_port, "/dev/ttyUSB3");
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+    assert_non_null(modem);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_GPS_START;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    {
+        int saw = 0;
+        for (i = 0; i < 40; i++) {
+            if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR && strcmp(ev.text, "gpsd is not available") == 0) {
+                saw = 1;
+            }
+        }
+        assert_int_equal(saw, 1);
+    }
+    session_info_copy(modem, &info);
+    assert_int_equal(info.gps_on, 0);
+    assert_int_equal(info.connected, 1);
+    assert_int_equal(fake.gnss_starts, 1);
+    session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    arm_platform(&io, &fake);
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    sim_copy(cfg.apn, sizeof cfg.apn, "internet");
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+    assert_non_null(modem);
+    sim_copy(fake.inject, sizeof fake.inject, "\r\n+CGPADDR: 1,\"10.9.8.7\"\r\n");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DATA_UP;
+    req.n1 = 1;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.data_internal = 0;
+    for (i = 0; i < 80; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.data_internal) {
+            break;
+        }
+    }
+    assert_int_equal(info.data_internal, 1);
+    assert_string_equal(info.data_ip, "10.9.8.7");
+    assert_string_equal(data_modem_addr(), "10.9.8.7");
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DATA_DOWN;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    {
+        int saw = 0;
+        for (i = 0; i < 40; i++) {
+            if (session_poll(modem, &ev) == 1 && strcmp(ev.text, "Data link is down") == 0) {
+                saw = 1;
+            }
+        }
+        assert_int_equal(saw, 1);
+    }
+    session_info_copy(modem, &info);
+    assert_int_equal(info.connected, 1);
+    assert_int_equal(info.data_up, 0);
+    assert_string_equal(data_modem_addr(), "");
+    session_free(modem);
+
+    memset(&fake, 0, sizeof fake);
+    arm_platform(&io, &fake);
+    config_init(&cfg);
+    sim_copy(cfg.port, sizeof cfg.port, "/dev/ttyUSB2");
+    modem = boot_modem(&fake, &io, &cfg, NULL, NULL);
+    assert_non_null(modem);
+    modem->want_transparent = 1;
+    info.paused = 0;
+    for (i = 0; i < 10; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (info.paused) {
+            break;
+        }
+    }
+    assert_int_equal(info.paused, 1);
+    assert_int_equal(info.connected, 1);
+    assert_int_equal(at_command(modem->at, "AT+CSQ", 1000), SIM_BUSY);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_DIAL;
+    sim_copy(req.text, sizeof req.text, "+15550001");
+    assert_int_equal(session_request(modem, &req), SIM_BUSY);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_SEND_SMS;
+    sim_copy(req.extra, sizeof req.extra, "+15550001");
+    sim_copy(req.text, sizeof req.text, "hi");
+    assert_int_equal(session_request(modem, &req), SIM_BUSY);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_VOICEMAIL;
+    assert_int_equal(session_request(modem, &req), SIM_BUSY);
+    session_info_copy(modem, &info);
+    assert_int_equal(info.connected, 1);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_SOCKET_ESCAPE;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    info.paused = 1;
+    for (i = 0; i < 20; i++) {
+        session_poll(modem, &ev);
+        session_info_copy(modem, &info);
+        if (!info.paused) {
+            break;
+        }
+    }
+    assert_int_equal(info.paused, 0);
+    assert_int_equal(info.connected, 1);
+    assert_int_equal(modem->want_transparent, 0);
+    {
+        at_event raw;
+        memset(&raw, 0, sizeof raw);
+        raw.kind = AT_ERROR;
+        sim_copy(raw.text, sizeof raw.text, "ERROR");
+        modem->act = ACT_MMS;
+        modem->mms_step = 3;
+        modem->mms_bring = 1;
+        modem->mms_stored = 1;
+        modem->mms_post = 0;
+        data_note_addr("10.1.1.1");
+        handle_at(modem, &raw);
+        assert_string_equal(data_modem_addr(), "");
+        session_info_copy(modem, &info);
+        assert_int_equal(info.connected, 1);
+        modem->act = ACT_MMS;
+        modem->mms_step = 3;
+        modem->mms_bring = 1;
+        data_note_addr("10.2.2.2");
+        script_finished(modem);
+        assert_string_equal(data_modem_addr(), "");
+        session_info_copy(modem, &info);
+        assert_int_equal(info.connected, 1);
+    }
+    session_free(modem);
 }

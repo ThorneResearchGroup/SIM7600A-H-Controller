@@ -2,63 +2,83 @@
 
 #include "posix_internal.h"
 
+#include "../core/session_internal.h"
+
 #include <gps.h>
 
 static struct gps_data_t gnss_gps;
 static int gnss_gps_open;
 
+static void gnss_fail(posix_state *st) {
+    session *sess = st->gnss_session;
+    atomic_store(&st->gnss_stop, 1);
+    st->gnss_on = 0;
+    st->gnss_session = NULL;
+    st->gnss_fd = -1;
+    if (sess != NULL) {
+        pthread_mutex_lock(&sess->mu);
+        sess->info.gps_on = 0;
+        sess->gnss_running = 0;
+        pthread_mutex_unlock(&sess->mu);
+        emit(sess, EV_ERROR, "gpsd is not available", NULL, 0, 0, 0);
+    }
+    pthread_detach(pthread_self());
+}
+
 static void *gnss_loop(void *arg) {
     posix_state *st = arg;
     char acc[256];
     size_t len = 0;
-    if (gps_open("localhost", "2947", &gnss_gps) == 0) {
-        gnss_gps_open = 1;
-        gps_stream(&gnss_gps, WATCH_ENABLE | WATCH_JSON, NULL);
-        while (atomic_load(&st->gnss_stop) == 0) {
-            char msg[4096];
-            gps_fix fix;
-            int n;
-            if (!gps_waiting(&gnss_gps, 200000)) {
-                if (errno != 0 && errno != EINTR) {
-                    break;
-                }
-                continue;
+    int saw_fix = 0;
+    if (gps_open("localhost", "2947", &gnss_gps) != 0) {
+        gnss_fail(st);
+        return NULL;
+    }
+    gnss_gps_open = 1;
+    gps_stream(&gnss_gps, WATCH_ENABLE | WATCH_JSON, NULL);
+    while (atomic_load(&st->gnss_stop) == 0) {
+        char msg[4096];
+        gps_fix fix;
+        int n;
+        if (!gps_waiting(&gnss_gps, saw_fix ? 200000 : 50000)) {
+            if (errno != 0 && errno != EINTR) {
+                break;
             }
+        } else {
             n = gps_read(&gnss_gps, msg, (int)sizeof msg);
             if (n < 0) {
                 break;
             }
-            if (n == 0) {
-                continue;
-            }
-            if (gps_fix_from_tpv(msg, &fix) == SIM_OK) {
+            if (n > 0 && gps_fix_from_tpv(msg, &fix) == SIM_OK) {
                 session_on_fix(st->gnss_session, &fix);
+                saw_fix = 1;
             }
         }
-        return NULL;
-    }
-    while (atomic_load(&st->gnss_stop) == 0) {
-        char buf[128];
-        int n;
-        int i;
-        n = posix_serial_read(NULL, st->gnss_fd, buf, sizeof buf, 50);
-        if (n < 0) {
-            break;
+        if (saw_fix || atomic_load(&st->gnss_stop) != 0) {
+            continue;
         }
-        for (i = 0; i < n; i++) {
-            char c = buf[i];
-            if (c == '\n' || c == '\r') {
-                if (len > 0) {
-                    acc[len] = '\0';
-                    session_on_nmea(st->gnss_session, acc);
+        {
+            char buf[128];
+            int i;
+            n = posix_serial_read(NULL, st->gnss_fd, buf, sizeof buf, 50);
+            if (n < 0) {
+                break;
+            }
+            for (i = 0; i < n; i++) {
+                char c = buf[i];
+                if (c == '\n' || c == '\r') {
+                    if (len > 0) {
+                        acc[len] = '\0';
+                        session_on_nmea(st->gnss_session, acc);
+                    }
+                    len = 0;
+                    continue;
                 }
-                len = 0;
-                continue;
-            }
-            if (len + 1 < sizeof acc) {
-                acc[len++] = c;
-            } else {
-                len = 0;
+                if (len + 1 < sizeof acc) {
+                    acc[len++] = c;
+                } else {
+                    len = 0;
+                }
             }
         }
     }
@@ -92,12 +112,13 @@ int posix_start_gnss(void *ctx, session *sess, int fd) {
     st->gnss_session = sess;
     st->gnss_fd = fd;
     atomic_store(&st->gnss_stop, 0);
+    st->gnss_on = 1;
     if (pthread_create(&st->gnss_thread, NULL, gnss_loop, st) != 0) {
+        st->gnss_on = 0;
         st->gnss_session = NULL;
         st->gnss_fd = -1;
         return -1;
     }
-    st->gnss_on = 1;
     return 0;
 }
 

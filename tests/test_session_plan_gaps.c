@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "sim7600/alloc.h"
@@ -24,6 +25,247 @@ static int wait_negative(void *ctx, int fd, int timeout_ms) {
     (void)fd;
     (void)timeout_ms;
     return -1;
+}
+
+static void print_log(const char *path) {
+    FILE *in = fopen(path, "r");
+    char buf[512];
+    if (in == NULL) {
+        return;
+    }
+    while (fgets(buf, sizeof buf, in) != NULL) {
+        fputs(buf, stderr);
+    }
+    fclose(in);
+}
+
+static int repo_root(char *out, size_t n) {
+    char path[512];
+    char *slash;
+    if (__FILE__[0] == '/') {
+        snprintf(path, sizeof path, "%s", __FILE__);
+    } else {
+        char cwd[256];
+        if (getcwd(cwd, sizeof cwd) == NULL) {
+            return -1;
+        }
+        snprintf(path, sizeof path, "%s/%s", cwd, __FILE__);
+    }
+    slash = strrchr(path, '/');
+    if (slash == NULL) {
+        return -1;
+    }
+    *slash = '\0';
+    slash = strrchr(path, '/');
+    if (slash == NULL) {
+        return -1;
+    }
+    *slash = '\0';
+    if (strlen(path) + 1 > n) {
+        return -1;
+    }
+    memcpy(out, path, strlen(path) + 1);
+    return 0;
+}
+
+/* Compile the call panel and click Take call. The session test does not link the UI. */
+static void assert_call_panel_take(void) {
+    static const char driver_a[] =
+        "#include \"app_internal.h\"\n"
+        "#include <stdio.h>\n"
+        "#include <string.h>\n"
+        "void *call_panel_widget(void *ui);\n"
+        "int call_hold_chld(const char *waiting) {\n"
+        "    (void)waiting;\n"
+        "    return 2;\n"
+        "}\n"
+        "GtkWidget *vbox_new(void) {\n"
+        "    return gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);\n"
+        "}\n"
+        "gboolean hide_on_close(GtkWindow *win, gpointer user) {\n"
+        "    (void)win;\n"
+        "    (void)user;\n"
+        "    return TRUE;\n"
+        "}\n"
+        "const char *editable_text(GtkWidget *widget) {\n"
+        "    const char *text = gtk_editable_get_text(GTK_EDITABLE(widget));\n"
+        "    return text != NULL ? text : \"\";\n"
+        "}\n"
+        "void open_chat(Ui *ui, const char *number) {\n"
+        "    (void)ui;\n"
+        "    (void)number;\n"
+        "}\n"
+        "static int tree_has(GtkWidget *w, const char *want) {\n"
+        "    GtkWidget *child;\n"
+        "    const char *text = NULL;\n"
+        "    if (GTK_IS_BUTTON(w)) {\n"
+        "        text = gtk_button_get_label(GTK_BUTTON(w));\n"
+        "    } else if (GTK_IS_CHECK_BUTTON(w)) {\n"
+        "        text = gtk_check_button_get_label(GTK_CHECK_BUTTON(w));\n"
+        "    } else if (GTK_IS_LABEL(w)) {\n"
+        "        text = gtk_label_get_text(GTK_LABEL(w));\n"
+        "    }\n"
+        "    if (text != NULL && strcmp(text, want) == 0) {\n"
+        "        return 1;\n"
+        "    }\n"
+        "    for (child = gtk_widget_get_first_child(w); child != NULL; child = gtk_widget_get_next_sibling(child)) {\n"
+        "        if (tree_has(child, want)) {\n"
+        "            return 1;\n"
+        "        }\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n"
+        "static GtkWidget *find_button(GtkWidget *w, const char *want) {\n"
+        "    GtkWidget *child;\n"
+        "    if (GTK_IS_BUTTON(w)) {\n"
+        "        const char *text = gtk_button_get_label(GTK_BUTTON(w));\n"
+        "        if (text != NULL && strcmp(text, want) == 0) {\n"
+        "            return w;\n"
+        "        }\n"
+        "    }\n"
+        "    for (child = gtk_widget_get_first_child(w); child != NULL; child = gtk_widget_get_next_sibling(child)) {\n"
+        "        GtkWidget *hit = find_button(child, want);\n"
+        "        if (hit != NULL) {\n"
+        "            return hit;\n"
+        "        }\n"
+        "    }\n"
+        "    return NULL;\n"
+        "}\n";
+    static const char driver_b[] =
+        "static GtkWidget *find_entry(GtkWidget *w) {\n"
+        "    GtkWidget *child;\n"
+        "    if (GTK_IS_ENTRY(w)) {\n"
+        "        return w;\n"
+        "    }\n"
+        "    for (child = gtk_widget_get_first_child(w); child != NULL; child = gtk_widget_get_next_sibling(child)) {\n"
+        "        GtkWidget *hit = find_entry(child);\n"
+        "        if (hit != NULL) {\n"
+        "            return hit;\n"
+        "        }\n"
+        "    }\n"
+        "    return NULL;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    Ui ui;\n"
+        "    GtkWidget *panel;\n"
+        "    GtkWidget *take;\n"
+        "    GtkWidget *add;\n"
+        "    GtkWidget *deflect;\n"
+        "    GtkWidget *entry;\n"
+        "    static const char *need[] = {\n"
+        "        \"Answer\", \"Decline\", \"Hang up\", \"Mute\", \"Speaker mute\", \"DTMF\",\n"
+        "        \"Hold\", \"Swap\", \"Add a call\", \"Take call\", \"Audio route\", \"Deflect\"\n"
+        "    };\n"
+        "    size_t i;\n"
+        "    gtk_init();\n"
+        "    memset(&ui, 0, sizeof ui);\n"
+        "    g_mutex_init(&ui.req_mu);\n"
+        "    g_mutex_init(&ui.model_mu);\n"
+        "    panel = call_panel_widget(&ui);\n"
+        "    if (panel == NULL) {\n"
+        "        fprintf(stderr, \"call_panel_widget returned null\\n\");\n"
+        "        return 2;\n"
+        "    }\n"
+        "    for (i = 0; i < sizeof need / sizeof need[0]; i++) {\n"
+        "        if (!tree_has(panel, need[i])) {\n"
+        "            fprintf(stderr, \"missing %s\\n\", need[i]);\n"
+        "            return 3;\n"
+        "        }\n"
+        "    }\n"
+        "    take = find_button(panel, \"Take call\");\n"
+        "    if (take == NULL) {\n"
+        "        return 4;\n"
+        "    }\n"
+        "    g_signal_emit_by_name(take, \"clicked\");\n"
+        "    if (ui.req_n != 1 || ui.reqs[0].kind != REQ_ANSWER) {\n"
+        "        fprintf(stderr, \"Take call requests %d kind %d\\n\", ui.req_n,\n"
+        "                ui.req_n > 0 ? ui.reqs[0].kind : -1);\n"
+        "        return 5;\n"
+        "    }\n"
+        "    entry = find_entry(panel);\n"
+        "    add = find_button(panel, \"Add a call\");\n"
+        "    if (entry == NULL || add == NULL) {\n"
+        "        return 6;\n"
+        "    }\n"
+        "    gtk_editable_set_text(GTK_EDITABLE(entry), \"+15551212\");\n"
+        "    g_signal_emit_by_name(add, \"clicked\");\n"
+        "    if (ui.req_n != 2 || ui.reqs[1].kind != REQ_DIAL || strcmp(ui.reqs[1].text, \"+15551212\") != 0) {\n"
+        "        fprintf(stderr, \"add call did not send REQ_DIAL\\n\");\n"
+        "        return 7;\n"
+        "    }\n"
+        "    deflect = find_button(panel, \"Deflect\");\n"
+        "    if (deflect == NULL) {\n"
+        "        return 8;\n"
+        "    }\n"
+        "    g_signal_emit_by_name(deflect, \"clicked\");\n"
+        "    if (ui.req_n != 3 || ui.reqs[2].kind != REQ_HOLD || ui.reqs[2].n1 != 4) {\n"
+        "        fprintf(stderr, \"deflect did not send REQ_HOLD 4\\n\");\n"
+        "        return 9;\n"
+        "    }\n"
+        "    g_mutex_clear(&ui.req_mu);\n"
+        "    g_mutex_clear(&ui.model_mu);\n"
+        "    printf(\"panel take call\\n\");\n"
+        "    return 0;\n"
+        "}\n";
+    static const char script[] =
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "root=$1\n"
+        "work=$2\n"
+        "cd \"$work\"\n"
+        "if command -v gcc-14 >/dev/null 2>&1; then cc=gcc-14\n"
+        "elif command -v clang >/dev/null 2>&1; then cc=clang\n"
+        "else cc=cc\n"
+        "fi\n"
+        "cflags=$(pkg-config --cflags gtk4)\n"
+        "libs=$(pkg-config --libs gtk4)\n"
+        "\"$cc\" -std=c11 -ffunction-sections -fdata-sections $cflags "
+        "-I \"$root/include\" -I \"$root/src/ui\" -o panel-take driver.c "
+        "\"$root/src/ui/app_call.c\" \"$root/src/ui/app_request.c\" \"$root/src/core/str.c\" "
+        "-Wl,--gc-sections $libs >compile.log 2>&1\n"
+        "./panel-take >run.log 2>&1\n";
+    char root[512];
+    char dir[] = "/tmp/sim7600-panel-XXXXXX";
+    char cmd[1200];
+    int status;
+    FILE *out;
+    assert_int_equal(repo_root(root, sizeof root), 0);
+    assert_non_null(mkdtemp(dir));
+    snprintf(cmd, sizeof cmd, "%s/driver.c", dir);
+    out = fopen(cmd, "w");
+    assert_non_null(out);
+    assert_int_equal(fwrite(driver_a, 1, sizeof driver_a - 1, out), sizeof driver_a - 1);
+    assert_int_equal(fwrite(driver_b, 1, sizeof driver_b - 1, out), sizeof driver_b - 1);
+    fclose(out);
+    snprintf(cmd, sizeof cmd, "%s/build.sh", dir);
+    out = fopen(cmd, "w");
+    assert_non_null(out);
+    assert_int_equal(fwrite(script, 1, sizeof script - 1, out), sizeof script - 1);
+    fclose(out);
+    assert_int_equal(chmod(cmd, 0700), 0);
+    snprintf(cmd, sizeof cmd, "%s/build.sh '%s' '%s'", dir, root, dir);
+    status = system(cmd);
+    if (status != 0) {
+        char log[512];
+        fprintf(stderr, "panel helper build status %d\n", status);
+        snprintf(log, sizeof log, "%s/compile.log", dir);
+        print_log(log);
+        snprintf(log, sizeof log, "%s/run.log", dir);
+        print_log(log);
+    }
+    assert_true(WIFEXITED(status));
+    assert_int_equal(WEXITSTATUS(status), 0);
+    snprintf(cmd, sizeof cmd, "%s/driver.c", dir);
+    unlink(cmd);
+    snprintf(cmd, sizeof cmd, "%s/build.sh", dir);
+    unlink(cmd);
+    snprintf(cmd, sizeof cmd, "%s/panel-take", dir);
+    unlink(cmd);
+    snprintf(cmd, sizeof cmd, "%s/compile.log", dir);
+    unlink(cmd);
+    snprintf(cmd, sizeof cmd, "%s/run.log", dir);
+    unlink(cmd);
+    rmdir(dir);
 }
 
 void session_plan_gaps(void **state) {
@@ -55,6 +297,7 @@ void session_plan_gaps(void **state) {
     char *fsmem;
     char *tran;
     (void)state;
+    assert_call_panel_take();
     sim_alloc_reset();
     assert_int_equal(at_number("12", number, sizeof number), SIM_DENIED);
     assert_int_equal(dial_command("12", number, sizeof number), SIM_DENIED);

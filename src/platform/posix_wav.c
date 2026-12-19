@@ -186,6 +186,32 @@ int posix_play_wav(void *ctx, const char *path, const char *device) {
     return 0;
 }
 
+int alert_write_default(const void *samples, size_t bytes) {
+    snd_pcm_t *alsa = NULL;
+    pa_simple *pa = NULL;
+    const int16_t *pcm = samples;
+    size_t frames;
+    size_t off = 0;
+    if (samples == NULL || bytes < 2 || (bytes % 2u) != 0) {
+        return -1;
+    }
+    if (open_directed(&alsa, &pa, "default", 0, "alert", 8000) != 0) {
+        return -1;
+    }
+    frames = bytes / 2u;
+    while (off < frames) {
+        snd_pcm_sframes_t got = snd_pcm_writei(alsa, pcm + off, frames - off);
+        if (got <= 0) {
+            snd_pcm_close(alsa);
+            return -1;
+        }
+        off += (size_t)got;
+    }
+    snd_pcm_drain(alsa);
+    snd_pcm_close(alsa);
+    return 0;
+}
+
 int posix_chime(void *ctx, const char *device) {
     snd_pcm_t *alsa = NULL;
     pa_simple *pa = NULL;

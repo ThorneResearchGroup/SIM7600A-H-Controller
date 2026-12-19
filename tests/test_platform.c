@@ -21,13 +21,39 @@
 #include "sim7600/str.h"
 #include "posix_internal.h"
 
+int audio_helper_main(int argc, char **argv);
+int alert_write_default(const void *samples, size_t bytes);
+int audio_helper_fail_state;
+
+static int run_helper(int argc, char **argv, const char *stdin_bytes) {
+    int fds[2];
+    int saved;
+    int rc;
+    size_t len = stdin_bytes != NULL ? strlen(stdin_bytes) : 0;
+    assert_int_equal(pipe(fds), 0);
+    if (len > 0) {
+        assert_int_equal(write(fds[1], stdin_bytes, len), (int)len);
+    }
+    assert_int_equal(close(fds[1]), 0);
+    saved = dup(STDIN_FILENO);
+    assert_true(saved >= 0);
+    assert_int_equal(dup2(fds[0], STDIN_FILENO), STDIN_FILENO);
+    assert_int_equal(close(fds[0]), 0);
+    rc = audio_helper_main(argc, argv);
+    assert_int_equal(dup2(saved, STDIN_FILENO), STDIN_FILENO);
+    assert_int_equal(close(saved), 0);
+    return rc;
+}
+
 static atomic_int pcm_write_n;
 static atomic_uint pcm_write_sz[4];
 static atomic_int pcm_short_arm;
+static atomic_int pcm_write_fail;
 static atomic_int pcm_read_n;
 static atomic_int pcm_recover_n;
 static atomic_int pcm_epipe_arm;
 static atomic_int pcm_open_fail;
+static atomic_int pcm_fail_once;
 static int headset_fake;
 static char hs_active[64];
 static char hs_sets[4][64];
@@ -48,7 +74,7 @@ GstStateChangeReturn __real_gst_element_set_state(GstElement *element, GstState 
 
 /* BlueZ profile checks must not open a sound daemon. A failed open is the wrapped state change. */
 GstStateChangeReturn __wrap_gst_element_set_state(GstElement *element, GstState state) {
-    if (atomic_load(&pcm_open_fail) != 0) {
+    if (atomic_load(&pcm_open_fail) != 0 || atomic_exchange(&pcm_fail_once, 0) != 0) {
         (void)element;
         (void)state;
         return GST_STATE_CHANGE_FAILURE;
@@ -104,10 +130,18 @@ int __wrap_snd_pcm_set_params(snd_pcm_t *pcm, snd_pcm_format_t format, snd_pcm_a
     return 0;
 }
 
+int snd_pcm_drain(snd_pcm_t *pcm) {
+    (void)pcm;
+    return 0;
+}
+
 snd_pcm_sframes_t __wrap_snd_pcm_writei(snd_pcm_t *pcm, const void *buffer, snd_pcm_uframes_t size) {
     int n;
     (void)pcm;
     (void)buffer;
+    if (atomic_exchange(&pcm_write_fail, 0) != 0) {
+        return -EIO;
+    }
     n = atomic_fetch_add(&pcm_write_n, 1);
     if (n >= 0 && n < 4) {
         atomic_store(&pcm_write_sz[n], (unsigned int)size);
@@ -254,6 +288,30 @@ int pa_mainloop_dispatch(pa_mainloop *m) {
         cb(hs_ctx, 1, ud);
     }
     return 0;
+}
+
+pa_operation *pa_context_get_server_info(pa_context *c, pa_server_info_cb_t cb, void *userdata) {
+    pa_operation *(*real)(pa_context *, pa_server_info_cb_t, void *);
+    if (headset_fake) {
+        (void)c;
+        (void)cb;
+        (void)userdata;
+        return NULL;
+    }
+    load_fn(&real, "pa_context_get_server_info");
+    return real(c, cb, userdata);
+}
+
+pa_operation *pa_context_get_source_info_list(pa_context *c, pa_source_info_cb_t cb, void *userdata) {
+    pa_operation *(*real)(pa_context *, pa_source_info_cb_t, void *);
+    if (headset_fake) {
+        (void)c;
+        (void)cb;
+        (void)userdata;
+        return NULL;
+    }
+    load_fn(&real, "pa_context_get_source_info_list");
+    return real(c, cb, userdata);
 }
 
 pa_operation *pa_context_get_card_info_by_name(pa_context *c, const char *name, pa_card_info_cb_t cb, void *userdata) {
@@ -731,6 +789,68 @@ static void test_platform_faults(void **state) {
         assert_int_equal(posix_start_pcm(NULL, NULL, 0), -1);
         assert_int_equal(posix_start_pcm(ps, NULL, 0), -1);
         assert_int_equal(posix_start_pcm(ps, (session *)&marker, -1), -1);
+    }
+    {
+        uint8_t frame[320];
+        int16_t tone[160];
+        char *bad[] = {"helper", "--nope", NULL};
+        char *missing[] = {"helper", "--playback", NULL};
+        char *empty_cap[] = {"helper", "--capture", "", NULL};
+        char *extra[] = {"helper", "play", "cap", "extra", NULL};
+        char *null_arg[] = {"helper", NULL};
+        char *only[] = {"helper", NULL};
+        char *flag[] = {"helper", "--audio-helper", "--playback", "bluez_output.AA_BB", "--capture",
+                        "bluez_input.AA:BB:CC:DD:EE:FF", NULL};
+        char *pos[] = {"helper", "default", "default", NULL};
+        memset(frame, 0, sizeof frame);
+        memset(tone, 1, sizeof tone);
+        atomic_store(&pcm_open_fail, 0);
+        headset_reset("a2dp-sink");
+        atomic_store(&pcm_fail_once, 1);
+        assert_int_equal(posix_pcm_open(ps, "alsa_output.pci-analog", "alsa_input.usb-mic", 8000), 0);
+        assert_int_equal(hs_set_n, 0);
+        assert_int_equal(posix_pcm_write(ps, frame, sizeof frame), 320);
+        posix_pcm_close(ps);
+        atomic_store(&pcm_fail_once, 1);
+        assert_int_equal(posix_pcm_open(ps, "default", "default", 8000), -1);
+        headset_reset("a2dp-sink");
+        atomic_store(&pcm_fail_once, 1);
+        assert_int_equal(posix_pcm_open(ps, "default", "bluez_input.AA:BB:CC:DD:EE:FF", 8000), 0);
+        assert_string_equal(hs_sets[0], "headset-head-unit");
+        assert_int_equal(posix_pcm_write(ps, frame, sizeof frame), 320);
+        posix_pcm_close(ps);
+        audio_helper_fail_state = 1;
+        assert_int_equal(audio_helper_main(1, only), 1);
+        assert_int_equal(audio_helper_fail_state, 0);
+        assert_int_equal(audio_helper_main(2, NULL), 2);
+        assert_int_equal(audio_helper_main(2, bad), 2);
+        assert_int_equal(audio_helper_main(2, missing), 2);
+        {
+            char *play_null[] = {"helper", "--playback", NULL};
+            assert_int_equal(audio_helper_main(3, play_null), 2);
+        }
+        assert_int_equal(audio_helper_main(3, empty_cap), 2);
+        assert_int_equal(audio_helper_main(4, extra), 2);
+        assert_int_equal(audio_helper_main(2, null_arg), 2);
+        headset_reset("a2dp-sink");
+        assert_int_equal(run_helper(1, only, ""), 0);
+        assert_int_equal(hs_set_n, 0);
+        assert_int_equal(run_helper(6, flag, "x"), 0);
+        assert_string_equal(hs_sets[0], "headset-head-unit");
+        assert_int_equal(run_helper(3, pos, "ab"), 0);
+        headset_fake = 0;
+        atomic_store(&pcm_open_fail, 1);
+        assert_int_equal(alert_write_default(NULL, 4), -1);
+        assert_int_equal(alert_write_default(tone, 1), -1);
+        assert_int_equal(alert_write_default(tone, sizeof tone), -1);
+        atomic_store(&pcm_open_fail, 0);
+        atomic_store(&pcm_write_fail, 1);
+        assert_int_equal(alert_write_default(tone, sizeof tone), -1);
+        atomic_store(&pcm_short_arm, 1);
+        assert_int_equal(alert_write_default(tone, sizeof tone), 0);
+        atomic_store(&pcm_open_fail, 0);
+        atomic_store(&pcm_fail_once, 0);
+        atomic_store(&pcm_write_fail, 0);
     }
     posix_state_free(ps);
 }

@@ -20,6 +20,7 @@
 #include "sim7600/platform.h"
 #include "sim7600/str.h"
 #include "posix_internal.h"
+#include "../src/core/session_internal.h"
 
 int audio_helper_main(int argc, char **argv);
 int alert_write_default(const void *samples, size_t bytes);
@@ -855,6 +856,65 @@ static void test_platform_faults(void **state) {
     posix_state_free(ps);
 }
 
+static void test_refused_gps_open(void **state) {
+    platform io;
+    posix_state *ps;
+    app_config cfg;
+    session *modem;
+    session_event ev;
+    session_info info;
+    int fds[2];
+    int saw = 0;
+    int64_t start;
+    char byte = 0;
+    int flags;
+    (void)state;
+    ps = posix_state_new();
+    assert_non_null(ps);
+    platform_posix_init(&io, ps);
+    config_init(&cfg);
+    modem = session_new(&io, &cfg, NULL);
+    assert_non_null(modem);
+    modem->info.connected = 1;
+    assert_int_equal(pipe(fds), 0);
+    assert_true(fds[0] >= 0);
+    assert_int_equal(write(fds[1], "N", 1), 1);
+    assert_int_equal(posix_start_gnss(ps, modem, fds[0]), 0);
+    start = posix_mono(NULL);
+    while (posix_mono(NULL) - start < 2000) {
+        if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR && strcmp(ev.text, "gpsd is not available") == 0) {
+            saw = 1;
+            break;
+        }
+    }
+    if (!saw) {
+        if (ps->gnss_on) {
+            posix_stop_gnss(ps);
+        }
+        close(fds[0]);
+        close(fds[1]);
+        session_free(modem);
+        posix_state_free(ps);
+        assert_int_equal(saw, 1);
+    }
+    /* The GNSS thread already cleared gnss_on and detached. Stopping must not join it. */
+    assert_int_equal(ps->gnss_on, 0);
+    posix_stop_gnss(ps);
+    session_info_copy(modem, &info);
+    assert_int_equal(info.connected, 1);
+    assert_int_equal(info.gps_on, 0);
+    assert_int_equal(modem->gnss_running, 0);
+    flags = fcntl(fds[0], F_GETFL, 0);
+    assert_true(flags >= 0);
+    assert_int_equal(fcntl(fds[0], F_SETFL, flags | O_NONBLOCK), 0);
+    assert_int_equal(read(fds[0], &byte, 1), 1);
+    assert_int_equal(byte, 'N');
+    assert_int_equal(close(fds[0]), 0);
+    assert_int_equal(close(fds[1]), 0);
+    session_free(modem);
+    posix_state_free(ps);
+}
+
 static void assert_desc_pieces(const char *desc, const char *rate, const char *sink) {
     assert_non_null(strstr(desc, "audioresample"));
     assert_non_null(strstr(desc, "audioconvert"));
@@ -890,6 +950,7 @@ int main(void) {
         cmocka_unit_test(test_platform_spawn_long_path),
         cmocka_unit_test(test_platform_spawn_stderr),
         cmocka_unit_test(test_platform_faults),
+        cmocka_unit_test(test_refused_gps_open),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

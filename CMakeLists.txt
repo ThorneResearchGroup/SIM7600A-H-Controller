@@ -213,6 +213,31 @@ target_compile_options(test_photo_row PRIVATE -Wno-cast-function-type)
 sim7600_instrument(test_photo_row)
 add_test(NAME test_photo_row COMMAND test_photo_row)
 
+add_executable(test_single_window
+    tests/test_single_window.c
+    ${SIM_UI_EXTRA}
+    src/ui/app_widgets.c
+    src/ui/app_request.c
+    src/ui/app_chat.c
+    src/ui/app_photo.c
+    src/ui/app_call.c
+    src/ui/app_contacts.c
+    src/ui/app_forward.c
+    src/ui/app_data.c
+    src/ui/app_gps.c
+    src/ui/app_ussd.c
+    src/ui/app_socket.c
+    src/ui/app_http.c
+    src/ui/app_ftp.c
+    src/ui/app_mail.c
+    src/ui/app_settings.c
+    src/ui/app_shell.c)
+target_include_directories(test_single_window PRIVATE src/ui)
+target_link_libraries(test_single_window PRIVATE sim7600_platform PkgConfig::GTK4)
+target_compile_options(test_single_window PRIVATE -Wno-cast-function-type)
+sim7600_instrument(test_single_window)
+add_test(NAME test_single_window COMMAND test_single_window)
+
 add_executable(test_dbus tests/test_dbus.c tests/session_fake.c)
 target_include_directories(test_dbus PRIVATE src/core)
 target_link_libraries(test_dbus PRIVATE -Wl,--whole-archive sim7600_platform -Wl,--no-whole-archive PkgConfig::CMOCKA)

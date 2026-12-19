@@ -29,54 +29,36 @@ typedef struct {
 } cli_outcome;
 
 static void print_help(const char *argv0) {
+    char text[4096];
     const char *name = (argv0 != NULL && argv0[0] != '\0') ? argv0 : "sim7600-messenger";
-    printf("%s %s\n", name, SIM_APP_VERSION);
-    printf("Usage: sim7600-messenger [--port PATH] [--baud RATE] [--help] [--version] [<command> [args...]]\n\n");
-    printf("SMS, calls, and modem tools for the Waveshare SIM7600A-H.\n");
-    printf("This is not an emergency telephone.\n");
-    printf("Global options stay in front of the command.\n\n");
-    printf("Commands:\n");
-    printf("  status\n");
-    printf("  send <number> <text...>\n");
-    printf("  messages [number]\n");
-    printf("  sync\n");
-    printf("  delete-messages <number>\n");
-    printf("  contacts\n");
-    printf("  save-contact <number> <name...>\n");
-    printf("  seen <number>\n");
-    printf("  calls\n");
-    printf("  dial <number>\n");
-    printf("  answer\n");
-    printf("  voicemail\n");
-    printf("  hangup\n");
-    printf("  dtmf <key>\n");
-    printf("  decline\n");
-    printf("  pin <pin>\n");
-    printf("  puk <puk> <new-pin>\n");
-    printf("  phonebook-import\n");
-    printf("  phonebook-write <number> <name...>\n");
-    printf("  phonebook-delete <number>\n");
-    printf("  data-up\n");
-    printf("  data-down\n");
-    printf("  gps-start\n");
-    printf("  gps-stop\n");
-    printf("  ussd <code>\n");
-    printf("  ussd-cancel\n");
-    printf("  http <url> [body]\n");
-    printf("  http-console <command...>\n");
-    printf("  ftp <list|get|put> <remote> [local]\n");
-    printf("  mail-send <to> <subject> <body> [attachment]\n");
-    printf("  mail-list\n");
-    printf("  mail-read <index>\n");
-    printf("  mail-delete <index>\n");
-    printf("  socket-open <link> <host> <port>\n");
-    printf("  socket-listen <link> <port>\n");
-    printf("  socket-send <link> <text...>\n");
-    printf("  socket-close <link>\n");
-    printf("  socket-escape\n");
-    printf("  audio <hat|pi> [playback capture]\n");
-    printf("  volume <0-5>\n");
-    printf("  search <text...>\n");
+    cli_usage(text, sizeof text);
+    printf("%s %s\n%s", name, SIM_APP_VERSION, text);
+}
+
+static void show_fail(const cli_opts *opt, char *fail, size_t fail_n, const char *message) {
+    if (fail != NULL && fail_n > 0) {
+        sim_copy(fail, fail_n, message != NULL ? message : "");
+    }
+    if (opt == NULL || !opt->verbose) {
+        fprintf(stderr, "%s\n", message != NULL ? message : "");
+    }
+}
+
+static int finish_ok(const cli_opts *opt) {
+    fflush(stdout);
+    if (opt != NULL && opt->verbose) {
+        fprintf(stderr, "done ok\n");
+    }
+    return 0;
+}
+
+static int finish_fail(const cli_opts *opt, const char *message) {
+    fflush(stdout);
+    if (opt != NULL && opt->verbose) {
+        const char *text = (message != NULL && message[0] != '\0') ? message : "failed";
+        fprintf(stderr, "done %s\n", text);
+    }
+    return 1;
 }
 
 static int64_t mono_now(const platform *io) {
@@ -238,6 +220,21 @@ static int command_finished(int command, const session_event *ev) {
     case CLI_DECLINE:
         return ev->kind == EV_CALL && ev->n1 == 0;
     case CLI_DTMF:
+    case CLI_MUTE:
+    case CLI_SPEAKER:
+    case CLI_HOLD:
+    case CLI_JOIN:
+    case CLI_REJECT_WAITING:
+    case CLI_TRANSFER:
+    case CLI_FORWARD:
+    case CLI_CALLER_ID:
+    case CLI_CALL_WAITING:
+    case CLI_BARRING:
+    case CLI_AIRPLANE:
+    case CLI_NETWORK:
+    case CLI_OPERATOR:
+    case CLI_HANDSET:
+    case CLI_IDENTITY:
         return ev->kind == EV_REFRESH;
     case CLI_DATA_UP:
     case CLI_DATA_DOWN:
@@ -270,12 +267,12 @@ static int command_finished(int command, const session_event *ev) {
     }
 }
 
-static int wait_connected(const cli_opts *opt, messenger_client *client, const platform *io) {
+static int wait_connected(const cli_opts *opt, messenger_client *client, const platform *io, char *fail, size_t fail_n) {
     int64_t t0;
     int spins = 0;
     int pin_gate = opt->command == CLI_PIN || opt->command == CLI_PUK;
     if (client == NULL || !messenger_client_up(client)) {
-        fprintf(stderr, "%s\n", MESSENGER_DOWN);
+        show_fail(opt, fail, fail_n, MESSENGER_DOWN);
         return -1;
     }
     t0 = mono_now(io);
@@ -289,14 +286,14 @@ static int wait_connected(const cli_opts *opt, messenger_client *client, const p
             return 0;
         }
         if (info.error[0] != '\0') {
-            fprintf(stderr, "%s\n", info.error);
+            show_fail(opt, fail, fail_n, info.error);
             return -1;
         }
         if (rc == 1 && (ev.kind == EV_PIN || ev.kind == EV_PUK)) {
             if (pin_gate) {
                 return 0;
             }
-            fprintf(stderr, "%s\n", ev.text[0] != '\0' ? ev.text : "SIM PIN required");
+            show_fail(opt, fail, fail_n, ev.text[0] != '\0' ? ev.text : "SIM PIN required");
             return -1;
         }
         if (rc == 0) {
@@ -304,11 +301,12 @@ static int wait_connected(const cli_opts *opt, messenger_client *client, const p
             spins++;
         }
     }
-    fprintf(stderr, "timed out\n");
+    show_fail(opt, fail, fail_n, "timed out");
     return -1;
 }
 
-static int wait_command(const cli_opts *opt, messenger_client *client, const platform *io, int64_t before, cli_outcome *out) {
+static int wait_command(const cli_opts *opt, messenger_client *client, const platform *io, int64_t before, cli_outcome *out,
+                       char *fail, size_t fail_n) {
     int64_t t0 = mono_now(io);
     int spins = 0;
     memset(out, 0, sizeof *out);
@@ -319,14 +317,14 @@ static int wait_command(const cli_opts *opt, messenger_client *client, const pla
         int rc = messenger_poll(client, &ev);
         if (rc == 1 && (ev.kind == EV_ERROR || ev.kind == EV_DISCONNECTED || ev.kind == EV_PIN || ev.kind == EV_PUK)) {
             sim_copy(out->error, sizeof out->error, ev.text[0] != '\0' ? ev.text : "modem error");
-            fprintf(stderr, "%s\n", out->error);
+            show_fail(opt, fail, fail_n, out->error);
             return -1;
         }
         if (opt->command == CLI_SEND) {
             char status[16];
             if (sms_terminal(client, opt, before, status, sizeof status)) {
                 if (!sim_eq(status, "sent")) {
-                    fprintf(stderr, "%s\n", status[0] != '\0' ? status : "SMS was not sent");
+                    show_fail(opt, fail, fail_n, status[0] != '\0' ? status : "SMS was not sent");
                     return -1;
                 }
                 return 0;
@@ -348,23 +346,23 @@ static int wait_command(const cli_opts *opt, messenger_client *client, const pla
             spins++;
         }
     }
-    fprintf(stderr, "timed out\n");
+    show_fail(opt, fail, fail_n, "timed out");
     return -1;
 }
 
-static int print_messages(messenger_client *client, const char *peer) {
+static int print_messages(messenger_client *client, const char *peer, const cli_opts *opt, char *fail, size_t fail_n) {
     store_message *rows;
     char norm[SIM_NUM_MAX];
     int n;
     int i;
     rows = calloc((size_t)CLI_LIST_MAX, sizeof *rows);
     if (rows == NULL) {
-        fprintf(stderr, "out of memory\n");
+        show_fail(opt, fail, fail_n, "out of memory");
         return -1;
     }
     n = messenger_messages(client, filter_peer(peer, norm, sizeof norm), rows, CLI_LIST_MAX);
     if (n < 0) {
-        fprintf(stderr, "Could not read messages\n");
+        show_fail(opt, fail, fail_n, "Could not read messages");
         free(rows);
         return -1;
     }
@@ -375,18 +373,18 @@ static int print_messages(messenger_client *client, const char *peer) {
     return 0;
 }
 
-static int print_contacts(messenger_client *client) {
+static int print_contacts(messenger_client *client, const cli_opts *opt, char *fail, size_t fail_n) {
     store_contact *rows;
     int n;
     int i;
     rows = calloc((size_t)CLI_LIST_MAX, sizeof *rows);
     if (rows == NULL) {
-        fprintf(stderr, "out of memory\n");
+        show_fail(opt, fail, fail_n, "out of memory");
         return -1;
     }
     n = messenger_contacts(client, rows, CLI_LIST_MAX);
     if (n < 0) {
-        fprintf(stderr, "Could not read contacts\n");
+        show_fail(opt, fail, fail_n, "Could not read contacts");
         free(rows);
         return -1;
     }
@@ -397,18 +395,18 @@ static int print_contacts(messenger_client *client) {
     return 0;
 }
 
-static int print_calls(messenger_client *client) {
+static int print_calls(messenger_client *client, const cli_opts *opt, char *fail, size_t fail_n) {
     store_call *rows;
     int n;
     int i;
     rows = calloc((size_t)CLI_LIST_MAX, sizeof *rows);
     if (rows == NULL) {
-        fprintf(stderr, "out of memory\n");
+        show_fail(opt, fail, fail_n, "out of memory");
         return -1;
     }
     n = messenger_calls(client, rows, CLI_LIST_MAX);
     if (n < 0) {
-        fprintf(stderr, "Could not read calls\n");
+        show_fail(opt, fail, fail_n, "Could not read calls");
         free(rows);
         return -1;
     }
@@ -433,18 +431,18 @@ static void print_status(messenger_client *client) {
     print_record(rssi, registered, info.data_ip, info.error, 4);
 }
 
-static int print_search(messenger_client *client) {
+static int print_search(messenger_client *client, const cli_opts *opt, char *fail, size_t fail_n) {
     store_message *rows;
     int n;
     int i;
     rows = calloc((size_t)CLI_LIST_MAX, sizeof *rows);
     if (rows == NULL) {
-        fprintf(stderr, "out of memory\n");
+        show_fail(opt, fail, fail_n, "out of memory");
         return -1;
     }
     n = messenger_search(client, rows, CLI_LIST_MAX);
     if (n < 0) {
-        fprintf(stderr, "Could not read search results\n");
+        show_fail(opt, fail, fail_n, "Could not read search results");
         free(rows);
         return -1;
     }
@@ -487,7 +485,29 @@ static void print_tool(messenger_client *client, const cli_outcome *out) {
     }
 }
 
-static int print_result(const cli_opts *opt, messenger_client *client, const cli_outcome *out) {
+static void print_identity(messenger_client *client) {
+    session_info info;
+    unsigned rev = 0;
+    messenger_snapshot(client, &info, &rev);
+    printf("imei %s\n", info.imei);
+    printf("iccid %s\n", info.iccid);
+    printf("clock %s\n", info.clock);
+}
+
+static void print_manual_reply(const char *message) {
+    size_t n;
+    if (message == NULL || message[0] == '\0') {
+        fputc('\n', stdout);
+        return;
+    }
+    fputs(message, stdout);
+    n = strlen(message);
+    if (message[n - 1] != '\n') {
+        fputc('\n', stdout);
+    }
+}
+
+static int print_result(const cli_opts *opt, messenger_client *client, const cli_outcome *out, char *fail, size_t fail_n) {
     session_info info;
     unsigned rev = 0;
     switch (opt->command) {
@@ -498,13 +518,18 @@ static int print_result(const cli_opts *opt, messenger_client *client, const cli
         printf("sent %s\n", opt->extra);
         return 0;
     case CLI_MESSAGES:
-        return print_messages(client, opt->extra);
+        return print_messages(client, opt->extra, opt, fail, fail_n);
     case CLI_CONTACTS:
-        return print_contacts(client);
+        return print_contacts(client, opt, fail, fail_n);
     case CLI_CALLS:
-        return print_calls(client);
+        return print_calls(client, opt, fail, fail_n);
     case CLI_SEARCH:
-        return print_search(client);
+        return print_search(client, opt, fail, fail_n);
+    case CLI_IDENTITY:
+        print_identity(client);
+        return 0;
+    case CLI_RETRY:
+        return 0;
     case CLI_GPS_START:
     case CLI_GPS_STOP:
         messenger_snapshot(client, &info, &rev);
@@ -526,33 +551,49 @@ static int run_cli(const cli_opts *opt, messenger_client *client, const platform
     sim_request req;
     cli_outcome outcome;
     char err[160];
+    char fail[160];
     int64_t before = 0;
-    int rc = 1;
+    const char *message;
     memset(&outcome, 0, sizeof outcome);
-    if (wait_connected(opt, client, io) != 0) {
-        return 1;
+    fail[0] = '\0';
+    if (opt->verbose) {
+        fprintf(stderr, "command %s\n", cli_command_name(opt->command));
+    }
+    if (wait_connected(opt, client, io, fail, sizeof fail) != 0) {
+        return finish_fail(opt, fail);
     }
     if (cli_request(opt, &req) != SIM_OK) {
-        fprintf(stderr, "invalid command\n");
-        return 1;
+        show_fail(opt, fail, sizeof fail, "invalid command");
+        return finish_fail(opt, fail);
     }
     if (opt->command == CLI_SEND) {
         before = latest_message_id(client);
     }
     if (req.kind != 0) {
+        if (opt->verbose) {
+            fprintf(stderr, "request %s\n", cli_command_name(opt->command));
+        }
         err[0] = '\0';
         if (messenger_request(client, &req, err, sizeof err) != SIM_OK) {
-            fprintf(stderr, "%s\n", err[0] != '\0' ? err : "The modem is busy");
-            return 1;
+            message = err[0] != '\0' ? err : "The modem is busy";
+            show_fail(opt, fail, sizeof fail, message);
+            return finish_fail(opt, fail);
         }
-        if (wait_command(opt, client, io, before, &outcome) != 0) {
-            return 1;
+        if (opt->command == CLI_RETRY) {
+            return finish_ok(opt);
+        }
+        if (opt->command == CLI_MANUAL) {
+            print_manual_reply(err);
+            return finish_ok(opt);
+        }
+        if (wait_command(opt, client, io, before, &outcome, fail, sizeof fail) != 0) {
+            return finish_fail(opt, fail);
         }
     }
-    if (print_result(opt, client, &outcome) == 0) {
-        rc = 0;
+    if (print_result(opt, client, &outcome, fail, sizeof fail) != 0) {
+        return finish_fail(opt, fail);
     }
-    return rc;
+    return finish_ok(opt);
 }
 
 int main(int argc, char **argv) {

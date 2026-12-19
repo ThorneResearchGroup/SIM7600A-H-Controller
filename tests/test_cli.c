@@ -1,4 +1,5 @@
 #include <cmocka.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "sim7600/cli.h"
@@ -281,10 +282,59 @@ static void test_cli_send(void **state) {
 
 #undef CHECK
 
+static void test_verbose_cli(void **state) {
+    cli_opts opt;
+    sim_request req;
+    char usage[4096];
+    char *retry[] = {"prog", "-v", "retry", NULL};
+    char *identity[] = {"prog", "--verbose", "identity", NULL};
+    char *handset[] = {"prog", "handset", NULL};
+    char *manual[] = {"prog", "manual", "stk", "AT+STK=1", NULL};
+    char *manual_none[] = {"prog", "manual", NULL};
+    (void)state;
+
+    assert_int_equal(cli_parse(3, retry, 1000, &opt), SIM_OK);
+    assert_int_equal(opt.verbose, 1);
+    assert_int_equal(opt.command, CLI_RETRY);
+    assert_int_equal(cli_request(&opt, &req), SIM_OK);
+    assert_int_equal(req.kind, REQ_RETRY);
+    assert_string_equal(req.text, "");
+    assert_string_equal(req.extra, "");
+    assert_int_equal(req.n1, 0);
+
+    assert_int_equal(cli_parse(3, identity, 1000, &opt), SIM_OK);
+    assert_int_equal(opt.verbose, 1);
+    assert_int_equal(opt.command, CLI_IDENTITY);
+    assert_int_equal(cli_request(&opt, &req), SIM_OK);
+    assert_int_equal(req.kind, REQ_IDENTITY);
+
+    assert_int_equal(cli_parse(2, handset, 1000, &opt), SIM_OK);
+    assert_int_equal(opt.command, CLI_HANDSET);
+    assert_int_equal(cli_request(&opt, &req), SIM_OK);
+    assert_int_equal(req.kind, REQ_HANDSET);
+
+    assert_int_equal(cli_parse(4, manual, 1000, &opt), SIM_OK);
+    assert_int_equal(opt.command, CLI_MANUAL);
+    assert_int_equal(cli_request(&opt, &req), SIM_OK);
+    assert_int_equal(req.kind, REQ_MANUAL);
+    assert_string_equal(req.text, "stk");
+    assert_string_equal(req.extra, "AT+STK=1");
+    assert_int_equal(req.n1, 0);
+
+    assert_int_equal(cli_parse(2, manual_none, 1000, &opt), SIM_ERR);
+    assert_string_equal(opt.error, "missing family");
+
+    cli_usage(usage, sizeof usage);
+    assert_non_null(strstr(usage, "-v"));
+    assert_non_null(strstr(usage, "manual <family>"));
+    printf("verbose cli\n");
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_cli),
         cmocka_unit_test(test_cli_send),
+        cmocka_unit_test(test_verbose_cli),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

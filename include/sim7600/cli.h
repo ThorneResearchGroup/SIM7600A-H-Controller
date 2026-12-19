@@ -60,12 +60,17 @@ enum {
     CLI_SEARCH,
     CLI_AIRPLANE,
     CLI_NETWORK,
-    CLI_OPERATOR
+    CLI_OPERATOR,
+    CLI_RETRY,
+    CLI_HANDSET,
+    CLI_IDENTITY,
+    CLI_MANUAL
 };
 
 typedef struct {
     int help;
     int version;
+    int verbose;
     int baud;
     char port[SIM_PATH_MAX];
     char error[160];
@@ -80,6 +85,8 @@ typedef struct {
 
 sim_status cli_parse(int argc, char **argv, unsigned uid, cli_opts *out);
 sim_status cli_request(const cli_opts *opt, sim_request *req);
+const char *cli_command_name(int command);
+void cli_usage(char *dst, size_t n);
 int chat_status_changed(const char *previous, const char *current);
 int call_hold_chld(const char *waiting);
 int cli_sms_row_matches(const char *direction, const char *row_peer, const char *row_body, const char *want_peer,

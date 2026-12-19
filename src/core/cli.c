@@ -95,74 +95,164 @@ static int has_prefix(const char *arg, const char *prefix, const char **rest) {
     return 1;
 }
 
+static const struct {
+    const char *name;
+    int id;
+} command_table[] = {
+    {"status", CLI_STATUS},
+    {"send", CLI_SEND},
+    {"picture", CLI_PICTURE},
+    {"messages", CLI_MESSAGES},
+    {"sync", CLI_SYNC},
+    {"delete-messages", CLI_DELETE_MESSAGES},
+    {"contacts", CLI_CONTACTS},
+    {"save-contact", CLI_SAVE_CONTACT},
+    {"seen", CLI_SEEN},
+    {"calls", CLI_CALLS},
+    {"dial", CLI_DIAL},
+    {"answer", CLI_ANSWER},
+    {"voicemail", CLI_VOICEMAIL},
+    {"hangup", CLI_HANGUP},
+    {"dtmf", CLI_DTMF},
+    {"mute", CLI_MUTE},
+    {"speaker", CLI_SPEAKER},
+    {"hold", CLI_HOLD},
+    {"join", CLI_JOIN},
+    {"reject-waiting", CLI_REJECT_WAITING},
+    {"transfer", CLI_TRANSFER},
+    {"decline", CLI_DECLINE},
+    {"pin", CLI_PIN},
+    {"puk", CLI_PUK},
+    {"phonebook-import", CLI_IMPORT_PB},
+    {"phonebook-write", CLI_WRITE_PB},
+    {"phonebook-delete", CLI_DELETE_PB},
+    {"data-up", CLI_DATA_UP},
+    {"data-down", CLI_DATA_DOWN},
+    {"gps-start", CLI_GPS_START},
+    {"gps-stop", CLI_GPS_STOP},
+    {"ussd", CLI_USSD},
+    {"ussd-cancel", CLI_USSD_CANCEL},
+    {"http", CLI_HTTP},
+    {"http-console", CLI_HTTP_CONSOLE},
+    {"ftp", CLI_FTP},
+    {"mail-send", CLI_MAIL_SEND},
+    {"mail-list", CLI_MAIL_LIST},
+    {"mail-read", CLI_MAIL_READ},
+    {"mail-delete", CLI_MAIL_DELETE},
+    {"socket-open", CLI_SOCKET_OPEN},
+    {"socket-listen", CLI_SOCKET_LISTEN},
+    {"socket-send", CLI_SOCKET_SEND},
+    {"socket-close", CLI_SOCKET_CLOSE},
+    {"socket-escape", CLI_SOCKET_ESCAPE},
+    {"audio", CLI_AUDIO},
+    {"volume", CLI_VOLUME},
+    {"forward", CLI_FORWARD},
+    {"caller-id", CLI_CALLER_ID},
+    {"call-waiting", CLI_CALL_WAITING},
+    {"barring", CLI_BARRING},
+    {"search", CLI_SEARCH},
+    {"airplane", CLI_AIRPLANE},
+    {"network", CLI_NETWORK},
+    {"operator", CLI_OPERATOR},
+    {"retry", CLI_RETRY},
+    {"handset", CLI_HANDSET},
+    {"identity", CLI_IDENTITY},
+    {"manual", CLI_MANUAL},
+};
+
 static int command_id(const char *name) {
-    static const struct {
-        const char *name;
-        int id;
-    } table[] = {
-        {"status", CLI_STATUS},
-        {"send", CLI_SEND},
-        {"picture", CLI_PICTURE},
-        {"messages", CLI_MESSAGES},
-        {"sync", CLI_SYNC},
-        {"delete-messages", CLI_DELETE_MESSAGES},
-        {"contacts", CLI_CONTACTS},
-        {"save-contact", CLI_SAVE_CONTACT},
-        {"seen", CLI_SEEN},
-        {"calls", CLI_CALLS},
-        {"dial", CLI_DIAL},
-        {"answer", CLI_ANSWER},
-        {"voicemail", CLI_VOICEMAIL},
-        {"hangup", CLI_HANGUP},
-        {"dtmf", CLI_DTMF},
-        {"mute", CLI_MUTE},
-        {"speaker", CLI_SPEAKER},
-        {"hold", CLI_HOLD},
-        {"join", CLI_JOIN},
-        {"reject-waiting", CLI_REJECT_WAITING},
-        {"transfer", CLI_TRANSFER},
-        {"decline", CLI_DECLINE},
-        {"pin", CLI_PIN},
-        {"puk", CLI_PUK},
-        {"phonebook-import", CLI_IMPORT_PB},
-        {"phonebook-write", CLI_WRITE_PB},
-        {"phonebook-delete", CLI_DELETE_PB},
-        {"data-up", CLI_DATA_UP},
-        {"data-down", CLI_DATA_DOWN},
-        {"gps-start", CLI_GPS_START},
-        {"gps-stop", CLI_GPS_STOP},
-        {"ussd", CLI_USSD},
-        {"ussd-cancel", CLI_USSD_CANCEL},
-        {"http", CLI_HTTP},
-        {"http-console", CLI_HTTP_CONSOLE},
-        {"ftp", CLI_FTP},
-        {"mail-send", CLI_MAIL_SEND},
-        {"mail-list", CLI_MAIL_LIST},
-        {"mail-read", CLI_MAIL_READ},
-        {"mail-delete", CLI_MAIL_DELETE},
-        {"socket-open", CLI_SOCKET_OPEN},
-        {"socket-listen", CLI_SOCKET_LISTEN},
-        {"socket-send", CLI_SOCKET_SEND},
-        {"socket-close", CLI_SOCKET_CLOSE},
-        {"socket-escape", CLI_SOCKET_ESCAPE},
-        {"audio", CLI_AUDIO},
-        {"volume", CLI_VOLUME},
-        {"forward", CLI_FORWARD},
-        {"caller-id", CLI_CALLER_ID},
-        {"call-waiting", CLI_CALL_WAITING},
-        {"barring", CLI_BARRING},
-        {"search", CLI_SEARCH},
-        {"airplane", CLI_AIRPLANE},
-        {"network", CLI_NETWORK},
-        {"operator", CLI_OPERATOR},
-    };
     size_t i;
-    for (i = 0; i < sizeof table / sizeof table[0]; i++) {
-        if (sim_eq(name, table[i].name)) {
-            return table[i].id;
+    for (i = 0; i < sizeof command_table / sizeof command_table[0]; i++) {
+        if (sim_eq(name, command_table[i].name)) {
+            return command_table[i].id;
         }
     }
     return -1;
+}
+
+const char *cli_command_name(int command) {
+    size_t i;
+    if (command == CLI_GUI) {
+        return "window";
+    }
+    for (i = 0; i < sizeof command_table / sizeof command_table[0]; i++) {
+        if (command_table[i].id == command) {
+            return command_table[i].name;
+        }
+    }
+    return "unknown";
+}
+
+void cli_usage(char *dst, size_t n) {
+    static const char text[] =
+        "Usage: sim7600-messenger [-v] [--port PATH] [--baud RATE] [--help] [--version] [<command> [args...]]\n"
+        "\n"
+        "SMS, calls, and modem tools for the Waveshare SIM7600A-H.\n"
+        "This is not an emergency telephone.\n"
+        "Global options stay in front of the command.\n"
+        "-v and --verbose print one command line, one request line when a request is sent, and one done line on stderr.\n"
+        "\n"
+        "Commands:\n"
+        "  status\n"
+        "  send <number> <text...>\n"
+        "  picture <number> <path> [text...]\n"
+        "  messages [number]\n"
+        "  sync\n"
+        "  delete-messages <number>\n"
+        "  contacts\n"
+        "  save-contact <number> <name...>\n"
+        "  seen <number>\n"
+        "  calls\n"
+        "  dial <number>\n"
+        "  answer\n"
+        "  voicemail\n"
+        "  hangup\n"
+        "  dtmf <key>\n"
+        "  mute <on|off>\n"
+        "  speaker <on|off>\n"
+        "  hold\n"
+        "  join\n"
+        "  reject-waiting\n"
+        "  transfer\n"
+        "  decline\n"
+        "  pin <pin>\n"
+        "  puk <puk> <new-pin>\n"
+        "  phonebook-import\n"
+        "  phonebook-write <number> <name...>\n"
+        "  phonebook-delete <number>\n"
+        "  data-up\n"
+        "  data-down\n"
+        "  gps-start\n"
+        "  gps-stop\n"
+        "  ussd <code>\n"
+        "  ussd-cancel\n"
+        "  http <url> [body]\n"
+        "  http-console <command...>\n"
+        "  ftp <list|get|put> <remote> [local]\n"
+        "  mail-send <to> <subject> <body> [attachment]\n"
+        "  mail-list\n"
+        "  mail-read <index>\n"
+        "  mail-delete <index>\n"
+        "  socket-open <link> <host> <port>\n"
+        "  socket-listen <link> <port>\n"
+        "  socket-send <link> <text...>\n"
+        "  socket-close <link>\n"
+        "  socket-escape\n"
+        "  audio <hat|pi> [playback capture]\n"
+        "  volume <0-5>\n"
+        "  forward <all|busy|unanswered> <on|off> [number]\n"
+        "  caller-id <hide|show|default>\n"
+        "  call-waiting <on|off>\n"
+        "  barring <out|in|intl> <on|off> <password>\n"
+        "  search <text...>\n"
+        "  airplane <on|off>\n"
+        "  network <auto|lte|3g|2g>\n"
+        "  operator <auto|plmn>\n"
+        "  retry\n"
+        "  handset\n"
+        "  identity\n"
+        "  manual <family> [command...]\n";
+    sim_copy(dst, n, text);
 }
 
 static int no_more(int argc, int at, cli_opts *out) {
@@ -336,6 +426,9 @@ static int parse_rest(int id, int argc, char **argv, int at, cli_opts *out) {
     case CLI_USSD_CANCEL:
     case CLI_MAIL_LIST:
     case CLI_SOCKET_ESCAPE:
+    case CLI_RETRY:
+    case CLI_HANDSET:
+    case CLI_IDENTITY:
         return no_more(argc, at, out);
     case CLI_SEND:
         return number_then_join(argc, argv, at, out, out->extra, sizeof out->extra, out->text, sizeof out->text,
@@ -691,6 +784,18 @@ static int parse_rest(int id, int argc, char **argv, int at, cli_opts *out) {
         return no_more(argc, at + 1, out);
     case CLI_SEARCH:
         return join_from(argc, argv, at, out->text, sizeof out->text, out, "missing text");
+    case CLI_MANUAL:
+        if (need_tok(argc, argv, at, out, "missing family", &tok) != 0) {
+            return -1;
+        }
+        if (copy_fit(out->text, sizeof out->text, tok, out) != 0) {
+            return -1;
+        }
+        if (at + 1 >= argc) {
+            out->extra[0] = '\0';
+            return 0;
+        }
+        return join_from(argc, argv, at + 1, out->extra, sizeof out->extra, out, "missing command");
     default:
         fail(out, "unknown command");
         return -1;
@@ -728,6 +833,10 @@ sim_status cli_parse(int argc, char **argv, unsigned uid, cli_opts *out) {
         }
         if (sim_eq(argv[i], "--version")) {
             out->version = 1;
+            continue;
+        }
+        if (sim_eq(argv[i], "-v") || sim_eq(argv[i], "--verbose")) {
+            out->verbose = 1;
             continue;
         }
         if (sim_eq(argv[i], "--port")) {
@@ -1038,6 +1147,21 @@ sim_status cli_request(const cli_opts *opt, sim_request *req) {
     case CLI_OPERATOR:
         req->kind = REQ_OPERATOR;
         fill_text(req, opt);
+        return SIM_OK;
+    case CLI_RETRY:
+        req->kind = REQ_RETRY;
+        return SIM_OK;
+    case CLI_HANDSET:
+        req->kind = REQ_HANDSET;
+        return SIM_OK;
+    case CLI_IDENTITY:
+        req->kind = REQ_IDENTITY;
+        return SIM_OK;
+    case CLI_MANUAL:
+        req->kind = REQ_MANUAL;
+        fill_text(req, opt);
+        fill_extra(req, opt);
+        req->n1 = 0;
         return SIM_OK;
     case CLI_SEARCH:
         req->kind = REQ_SEARCH;

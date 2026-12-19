@@ -1,0 +1,3 @@
+service: rss_kb 21500 cpu_1s 0
+helper: rss_kb 29528 cpu_1s 0
+window: not measurable

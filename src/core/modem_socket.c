@@ -118,8 +118,21 @@ static void links_ready(void) {
     link_ready = 1;
 }
 
+const char *data_modem_addr(void);
+
 static int link_ok(int link) {
     return link >= 0 && link < MODEM_LINKS_DEFAULT;
+}
+
+static int modem_bind_addr(struct in_addr *out) {
+    const char *ip = data_modem_addr();
+    if (out == NULL || ip == NULL || inet_pton(AF_INET, ip, out) != 1) {
+        return 0;
+    }
+    if (out->s_addr == htonl(INADDR_ANY)) {
+        return 0;
+    }
+    return 1;
 }
 
 static void close_link(int link) {
@@ -213,7 +226,10 @@ static sim_status listen_fd(int port, int udp, int *out_fd) {
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
     memset(&addr, 0, sizeof addr);
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (!modem_bind_addr(&addr.sin_addr)) {
+        close(fd);
+        return SIM_ERR;
+    }
     addr.sin_port = htons((uint16_t)port);
     if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
         close(fd);

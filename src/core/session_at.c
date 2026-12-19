@@ -21,6 +21,45 @@
 #include <string.h>
 #include <sys/stat.h>
 
+void data_note_addr(const char *ip);
+
+static session *hold_session;
+static const char *k_pause =
+    "Transparent mode seizes the AT port. Send +++ to leave it. "
+    "SMS, calls, data-mode changes, GNSS, USSD, HTTP, FTP, and mail stay paused until then.";
+
+static void remember_session(session *s) {
+    hold_session = s;
+}
+
+int session_at_hold(const at_engine *at) {
+    session *s = hold_session;
+    const session_event *last;
+    if (s == NULL || at == NULL || s->at != at || !s->want_transparent) {
+        return 0;
+    }
+    /* The refused-open error stays in the slot after pop_event. That is not a live hold. */
+    last = &s->evs[(s->ev_tail + EV_Q - 1) % EV_Q];
+    if (last->kind == EV_ERROR && sim_eq(last->text, "Transparent mode is not available on this computer")) {
+        s->want_transparent = 0;
+        return 0;
+    }
+    if (!at_paused(at)) {
+        at_set_transparent(s->at, 1);
+    }
+    if (!s->info.paused) {
+        s->info.paused = 1;
+        emit(s, EV_PAUSED, k_pause, NULL, 0, 0, 0);
+    }
+    return 1;
+}
+
+void session_at_clear(const at_engine *at) {
+    if (hold_session != NULL && hold_session->at == at) {
+        hold_session = NULL;
+    }
+}
+
 void contact_label(session *s, const char *number, char *out, size_t n) {
     store_contact *rows;
     int count;
@@ -564,8 +603,10 @@ static void on_line(session *s, const char *line) {
         }
         return;
     }
-    if (tag == TAG_CGPADDR) {
-        parse_cgpaddr(line, s->info.data_ip, sizeof s->info.data_ip);
+    if (tag == TAG_CGPADDR || sim_has(line, "+CGPADDR:") || sim_has(line, "+IPADDR:")) {
+        if (parse_cgpaddr(line, s->info.data_ip, sizeof s->info.data_ip) == SIM_OK) {
+            data_note_addr(s->info.data_ip);
+        }
         return;
     }
     if (tag == TAG_CMGS) {
@@ -1033,6 +1074,7 @@ static void on_error(session *s, const at_event *ev) {
             s->info.data_up = 0;
             s->info.data_internal = 0;
             s->info.data_ip[0] = '\0';
+            data_note_addr(NULL);
         }
         s->mms_on = 0;
         free_stage(s);
@@ -1100,6 +1142,8 @@ static void on_error(session *s, const at_event *ev) {
 }
 
 void handle_at(session *s, const at_event *ev) {
+    remember_session(s);
+    session_at_hold(s->at);
     if (ev->kind == AT_LINE) {
         on_line(s, ev->text);
         return;
@@ -1152,13 +1196,11 @@ void handle_at(session *s, const at_event *ev) {
     }
 }
 
-static const char *k_pause =
-    "Transparent mode seizes the AT port. Send +++ to leave it. "
-    "SMS, calls, data-mode changes, GNSS, USSD, HTTP, FTP, and mail stay paused until then.";
-
 void script_finished(session *s) {
     int act = s->act;
     int64_t now = 0;
+    remember_session(s);
+    session_at_hold(s->at);
     s->script_n = 0;
     s->script_i = 0;
     s->payload_len = 0;
@@ -1194,6 +1236,7 @@ void script_finished(session *s) {
             s->info.data_up = 0;
             s->info.data_internal = 0;
             s->info.data_ip[0] = '\0';
+            data_note_addr(NULL);
             emit(s, EV_DATA, "Data link is down", NULL, 0, 0, 0);
         } else if (s->data_internal_goal) {
             if (s->internal_kind == 1 && !s->info.data_up) {
@@ -1314,7 +1357,12 @@ void script_finished(session *s) {
             s->next_gps = now <= 0 ? 2000 : now + 2000;
         }
         sync_gnss_thread(s);
-        emit(s, EV_GPS, NULL, NULL, 0, s->info.gps.valid, 0);
+        if (s->gps_goal && s->gnss_fd >= 0 && s->io.start_gnss != NULL && !s->gnss_running) {
+            s->info.gps_on = 0;
+            emit(s, EV_ERROR, "gpsd is not available", NULL, 0, 0, 0);
+        } else {
+            emit(s, EV_GPS, NULL, NULL, 0, s->info.gps.valid, 0);
+        }
     } else if (act == ACT_USSD) {
         emit(s, EV_USSD, s->info.ussd, NULL, 0, 0, 0);
     } else if (act == ACT_HTTP) {
@@ -1330,11 +1378,6 @@ void script_finished(session *s) {
     } else if (act == ACT_MAIL) {
         emit(s, EV_MAIL, s->info.last_tool, NULL, 0, 0, 0);
     } else if (act == ACT_SOCK) {
-        if (s->want_transparent) {
-            at_set_transparent(s->at, 1);
-            s->info.paused = 1;
-            emit(s, EV_PAUSED, k_pause, NULL, 0, 0, 0);
-        }
         emit(s, EV_SOCKET, s->listen_note ? sock_cgnat_note() : s->info.last_tool, NULL, 0, 0, 0);
         s->listen_note = 0;
     } else if (act == ACT_PB) {
@@ -1413,6 +1456,7 @@ void script_finished(session *s) {
                 s->info.data_up = 0;
                 s->info.data_internal = 0;
                 s->info.data_ip[0] = '\0';
+                data_note_addr(NULL);
             }
             s->mms_on = 0;
             s->mms_fetch = 0;

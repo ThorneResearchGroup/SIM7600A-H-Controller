@@ -61,6 +61,11 @@ void test_voicemail_wav(void **state) {
     assert_non_null(fp);
     assert_int_equal(fread(hdr, 1, sizeof hdr, fp), sizeof hdr);
     fclose(fp);
+    {
+        struct stat st;
+        assert_int_equal(stat(wavpath, &st), 0);
+        assert_int_equal(st.st_mode & 0777, 0600);
+    }
     rate = (unsigned)hdr[24] | ((unsigned)hdr[25] << 8) | ((unsigned)hdr[26] << 16) | ((unsigned)hdr[27] << 24);
     data_bytes = (unsigned)hdr[40] | ((unsigned)hdr[41] << 8) | ((unsigned)hdr[42] << 16) | ((unsigned)hdr[43] << 24);
     assert_int_equal(rate, 8000);

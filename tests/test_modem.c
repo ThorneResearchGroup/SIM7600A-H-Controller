@@ -512,7 +512,14 @@ static void test_modem_commands(void **state) {
     assert_string_equal(cmd, "AT+CCFC=0,3,\"15551212\",129");
     assert_int_equal(ccfc_command(2, 2, NULL, cmd, sizeof cmd), SIM_OK);
     assert_string_equal(cmd, "AT+CCFC=2,2");
-    assert_int_equal(ccfc_command(3, 0, NULL, cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(ccfc_command(3, 0, NULL, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CCFC=3,0");
+    assert_int_equal(ccfc_command(3, 2, NULL, cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CCFC=3,2");
+    assert_int_equal(ccfc_command(3, 3, "+15551212", cmd, sizeof cmd), SIM_OK);
+    assert_string_equal(cmd, "AT+CCFC=3,3,\"+15551212\",145");
+    assert_int_equal(ccfc_command(4, 0, NULL, cmd, sizeof cmd), SIM_DENIED);
+    assert_int_equal(ccfc_command(-1, 0, NULL, cmd, sizeof cmd), SIM_DENIED);
     assert_int_equal(ccfc_command(0, 1, NULL, cmd, sizeof cmd), SIM_DENIED);
     assert_int_equal(ccfc_command(0, 3, NULL, cmd, sizeof cmd), SIM_DENIED);
     assert_int_equal(ccfc_command(0, 3, "", cmd, sizeof cmd), SIM_DENIED);

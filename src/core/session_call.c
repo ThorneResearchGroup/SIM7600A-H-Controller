@@ -15,8 +15,10 @@
 #include "sim7600/wav.h"
 
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,49 +52,198 @@ int refs_have(const char *refs, int mr) {
 }
 
 #define VM_MAX_BYTES 960000u
+#define VM_KEEP_BYTES 8000u
+#define VM_GAP_SAMPLES 1600
+#define VM_TONE_SAMPLES 8000
+#define VM_SILENCE_SAMPLES (8000 * 5)
+#define VM_SILENCE_PEAK 64
+#define VM_GREETING "data/voicemail-greeting.wav"
 
-void commit_voicemail(session *s) {
-    wav_file *file;
-    size_t bytes;
-    char path[SIM_PATH_MAX];
-    char when[40];
-    const char *peer;
-    int on;
-    file = s->vm;
-    bytes = s->vm_bytes;
-    on = s->vm_on;
-    sim_copy(path, sizeof path, s->vm_path);
-    s->vm = NULL;
-    s->vm_bytes = 0;
-    s->vm_on = 0;
-    s->vm_path[0] = '\0';
-    if (!on && file == NULL) {
-        return;
-    }
-    if (file != NULL) {
-        wav_set_rate(file, 8000);
-        (void)wav_finish(file);
-    }
-    if (bytes == 0) {
-        if (path[0] != '\0') {
-            (void)remove(path);
-        }
-        emit(s, EV_ERROR, "Voicemail was empty", NULL, 0, 0, 0);
-        return;
-    }
-    peer = s->info.call_peer[0] != '\0' ? s->info.call_peer : "unknown";
-    iso_now(s, when, sizeof when);
-    if (when[0] == '\0') {
-        sim_copy(when, sizeof when, "1970-01-01T00:00:00Z");
-    }
-    if (s->db == NULL || store_add_voicemail(s->db, peer, path, when, NULL) != SIM_OK) {
-        emit(s, EV_ERROR, "Could not save voicemail", NULL, 0, 0, 0);
-        return;
-    }
-    emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
+enum { VM_OFF = 0, VM_RING = 1, VM_ANN = 2, VM_REC = 3, VM_LIVE = 4 };
+enum { CF_NEED = 0, CF_QUERY = 1, CF_DISABLE = 2, CF_VERIFY = 3, CF_DONE = 4, CF_RESTORE = 5, CF_OFF = 6 };
+
+struct vm_state {
+    session *owner;
+    int phase;
+    int explicit_arm;
+    int auto_arm;
+    int tone_done;
+    int failed;
+    int closing;
+    int stop;
+    int force_pcm;
+    int missing_note;
+    size_t ann_pos;
+    int64_t silence_samples;
+    int64_t rec_start_ms;
+    int64_t ring_deadline;
+    uint8_t *greet;
+    size_t greet_n;
+    int greet_ok;
+};
+
+struct cf_state {
+    int local_on;
+    int stage;
+    int busy;
+    int still;
+    int reg_mark;
+    int enabled[4];
+    char number[4][SIM_NUM_MAX];
+};
+
+static struct vm_state vm;
+static struct cf_state cf;
+static int vm_local_force = -1;
+static int vm_ring_force = -1;
+static int vm_reg_override = -1;
+
+__attribute__((weak)) int voicemail_ring_seconds(const app_config *cfg) {
+    (void)cfg;
+    return 20;
 }
 
-void arm_voicemail(session *s) {
+__attribute__((weak)) int voicemail_local_on(const app_config *cfg) {
+    (void)cfg;
+    return 1;
+}
+
+void voicemail_test_hooks(int local, int ring, int reg) {
+    vm_local_force = local;
+    vm_ring_force = ring;
+    vm_reg_override = reg;
+}
+
+void voicemail_forget_greeting(void) {
+    sim_free(vm.greet);
+    vm.greet = NULL;
+    vm.greet_n = 0;
+    vm.greet_ok = 0;
+}
+
+int voicemail_tone_sample(int index) {
+    double wave = sin(2.0 * acos(-1.0) * 440.0 * (double)index / 8000.0);
+    double scaled = 8000.0 * wave;
+    return (int)llround(scaled);
+}
+
+static int local_enabled(const session *s) {
+    int on = voicemail_local_on(&s->cfg);
+    if (vm_local_force >= 0) {
+        on = vm_local_force;
+    }
+    return on ? 1 : 0;
+}
+
+static int ring_wait_seconds(const session *s) {
+    int sec = voicemail_ring_seconds(&s->cfg);
+    if (vm_ring_force >= 0) {
+        sec = vm_ring_force;
+    }
+    if (sec < 5 || sec > 45) {
+        return 20;
+    }
+    return sec;
+}
+
+static int reg_now(const session *s) {
+    if (vm_reg_override >= 0) {
+        return vm_reg_override;
+    }
+    return s->info.registered;
+}
+
+static void vm_bind(session *s) {
+    uint8_t *greet;
+    size_t greet_n;
+    int greet_ok;
+    if (s == NULL || vm.owner == s) {
+        return;
+    }
+    greet = vm.greet;
+    greet_n = vm.greet_n;
+    greet_ok = vm.greet_ok;
+    memset(&vm, 0, sizeof vm);
+    memset(&cf, 0, sizeof cf);
+    vm.greet = greet;
+    vm.greet_n = greet_n;
+    vm.greet_ok = greet_ok;
+    vm.owner = s;
+}
+
+static uint32_t rd_le16(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+}
+
+static uint32_t rd_le32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int load_greeting(void) {
+    FILE *fp;
+    unsigned char hdr[44];
+    uint32_t rate;
+    uint32_t bytes;
+    uint8_t *buf;
+    if (vm.greet_ok && vm.greet != NULL) {
+        return 0;
+    }
+    vm.greet_ok = 0;
+    sim_free(vm.greet);
+    vm.greet = NULL;
+    vm.greet_n = 0;
+    fp = fopen(VM_GREETING, "rb");
+    if (fp == NULL) {
+        return -1;
+    }
+    if (fread(hdr, 1, sizeof hdr, fp) != sizeof hdr || memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WAVE", 4) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    rate = rd_le32(hdr + 24);
+    bytes = rd_le32(hdr + 40);
+    if (rd_le16(hdr + 20) != 1 || rd_le16(hdr + 22) != 1 || rd_le16(hdr + 34) != 16 || rate != 8000u) {
+        fclose(fp);
+        return -1;
+    }
+    if (bytes == 0 || bytes >= 240000u || (bytes % 2u) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    buf = sim_alloc(bytes);
+    if (buf == NULL || fread(buf, 1, bytes, fp) != bytes) {
+        sim_free(buf);
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+    vm.greet = buf;
+    vm.greet_n = bytes;
+    vm.greet_ok = 1;
+    return 0;
+}
+
+static int pcm_ready(session *s) {
+    const char *path;
+    int fd = -1;
+    path = s->pcm_path[0] != '\0' ? s->pcm_path : s->cfg.pcm_port;
+    if (path[0] == '\0' || s->io.serial_open == NULL) {
+        return 0;
+    }
+    if (s->io.serial_open(s->io.ctx, path, s->cfg.baud, &fd) != 0 || fd < 0) {
+        return 0;
+    }
+    if (s->io.serial_close != NULL) {
+        s->io.serial_close(s->io.ctx, fd);
+    }
+    return 1;
+}
+
+static int pcm_route_on(const session *s) {
+    return s->cfg.audio_pi || (vm.owner == s && vm.force_pcm);
+}
+
+static void vm_create_file(session *s) {
     char dir[SIM_PATH_MAX];
     char path[SIM_PATH_MAX];
     int64_t stamp = 0;
@@ -135,6 +286,414 @@ void arm_voicemail(session *s) {
     s->vm_on = 1;
 }
 
+static void vm_discard_file(session *s) {
+    wav_file *file = s->vm;
+    char path[SIM_PATH_MAX];
+    sim_copy(path, sizeof path, s->vm_path);
+    s->vm = NULL;
+    s->vm_bytes = 0;
+    s->vm_on = 0;
+    s->vm_path[0] = '\0';
+    if (file != NULL) {
+        (void)wav_finish(file);
+    }
+    if (path[0] != '\0') {
+        (void)remove(path);
+    }
+}
+
+static int cf_enabled_saved(void) {
+    int reason;
+    for (reason = 1; reason <= 3; reason++) {
+        if (cf.enabled[reason] && cf.number[reason][0] != '\0') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int cf_parse_on(const char *text, int reason, int save) {
+    int enabled = 0;
+    char number[SIM_NUM_MAX];
+    const char *p = text;
+    number[0] = '\0';
+    if (p == NULL) {
+        p = "";
+    }
+    while (*p != '\0') {
+        if (strncmp(p, "on", 2) == 0 && (p[2] == '\0' || p[2] == '\n' || p[2] == ' ')) {
+            enabled = 1;
+            if (p[2] == ' ' && number[0] == '\0') {
+                const char *end = strchr(p + 3, '\n');
+                size_t n = end != NULL ? (size_t)(end - (p + 3)) : strlen(p + 3);
+                if (n >= sizeof number) {
+                    n = sizeof number - 1;
+                }
+                memcpy(number, p + 3, n);
+                number[n] = '\0';
+            }
+        }
+        p = strchr(p, '\n');
+        if (p == NULL) {
+            break;
+        }
+        p++;
+    }
+    if (save && reason >= 1 && reason <= 3) {
+        cf.enabled[reason] = enabled;
+        if (enabled && number[0] != '\0') {
+            sim_copy(cf.number[reason], sizeof cf.number[reason], number);
+        } else {
+            cf.number[reason][0] = '\0';
+            cf.enabled[reason] = enabled && number[0] != '\0';
+        }
+    }
+    return enabled;
+}
+
+static int cf_start(session *s, int mode) {
+    int reason;
+    int n = 0;
+    commands_reset(s);
+    s->call_ok_active = 0;
+    s->call_refresh = 0;
+    s->call_result_pending[0] = '\0';
+    s->svc_note = 1;
+    s->svc_kind = 1;
+    s->svc_code = 0;
+    s->svc_text[0] = '\0';
+    for (reason = 1; reason <= 3; reason++) {
+        char cmd[96];
+        sim_status st;
+        if (mode == 0 && !cf.enabled[reason]) {
+            continue;
+        }
+        if (mode == 3 && (!cf.enabled[reason] || cf.number[reason][0] == '\0')) {
+            continue;
+        }
+        if (mode == 3) {
+            st = ccfc_command(reason, 3, cf.number[reason], cmd, sizeof cmd);
+        } else {
+            st = ccfc_command(reason, mode, NULL, cmd, sizeof cmd);
+        }
+        if (st != SIM_OK || script_add(s, cmd, TAG_NONE, 15000) != 0) {
+            continue;
+        }
+        n++;
+    }
+    if (n == 0) {
+        s->svc_note = 0;
+        s->svc_kind = 0;
+        return 0;
+    }
+    cf.busy = 1;
+    begin_filled(s, ACT_USER);
+    return 1;
+}
+
+static void cf_advance_done(session *s) {
+    cf.busy = 0;
+    s->svc_note = 0;
+    s->svc_kind = 0;
+    s->svc_text[0] = '\0';
+    if (cf.stage == CF_QUERY) {
+        cf.stage = CF_DISABLE;
+    } else if (cf.stage == CF_DISABLE) {
+        cf.stage = CF_VERIFY;
+        cf.still = 0;
+    } else if (cf.stage == CF_VERIFY) {
+        if (cf.still) {
+            emit(s, EV_ERROR, "Conditional forwarding is still on", NULL, 0, 0, 0);
+        }
+        cf.stage = CF_DONE;
+    } else if (cf.stage == CF_RESTORE) {
+        cf.stage = CF_OFF;
+    }
+}
+
+static void vm_note_ok(session *s, const char *cmd) {
+    int reg_cmd;
+    if (s == NULL || cmd == NULL) {
+        return;
+    }
+    vm_bind(s);
+    reg_cmd = sim_eq(cmd, "AT+CREG?") || sim_eq(cmd, "AT+CEREG?");
+    if (reg_cmd && local_enabled(s)) {
+        int reg = reg_now(s);
+        if (reg == 0) {
+            cf.reg_mark = 0;
+        } else if (cf.stage == CF_DONE && reg != cf.reg_mark) {
+            cf.reg_mark = reg;
+            cf.stage = CF_NEED;
+        }
+    }
+    if (!cf.busy || strncmp(cmd, "AT+CCFC=", 8) != 0) {
+        return;
+    }
+    {
+        int reason = atoi(cmd + 8);
+        int save = cf.stage == CF_QUERY;
+        int enabled = cf_parse_on(s->svc_text, reason, save);
+        if (cf.stage == CF_VERIFY && enabled) {
+            cf.still = 1;
+        }
+        s->svc_text[0] = '\0';
+    }
+    if (s->script_i + 1 >= s->script_n) {
+        cf_advance_done(s);
+    }
+}
+
+static void vm_hangup(session *s) {
+    char cmd[16];
+    vm.stop = 0;
+    (void)hangup_command(cmd, sizeof cmd);
+    sim_copy(s->call_result_pending, sizeof s->call_result_pending, "ended");
+    s->call_ok_active = 0;
+    commands_reset(s);
+    script_add(s, cmd, TAG_NONE, 15000);
+    script_pcm_reg(s, 0, 15000);
+    s->usb_reg = 0;
+    s->voice_reg_on = 0;
+    s->voice_reg_out = script_has_pcm(s, 0);
+    begin_filled(s, ACT_CALL);
+}
+
+static int vm_try_answer(session *s) {
+    char cmd[8];
+    int64_t now;
+    if (vm.owner != s || vm.phase != VM_RING || s->info.call_state != 1 || s->info.call_answered) {
+        return 0;
+    }
+    if (s->info.call_waiting[0] != '\0') {
+        return 0;
+    }
+    if (s->io.mono_ms == NULL) {
+        return 0;
+    }
+    now = s->io.mono_ms(s->io.ctx);
+    if (now < vm.ring_deadline) {
+        return 0;
+    }
+    if (load_greeting() != 0 || !pcm_ready(s)) {
+        if (!vm.missing_note) {
+            emit(s, EV_ERROR, "Voicemail recorder unavailable", NULL, 0, 0, 0);
+            vm.missing_note = 1;
+        }
+        return 0;
+    }
+    vm.auto_arm = 1;
+    vm.force_pcm = 1;
+    vm.missing_note = 0;
+    answer_command(cmd, sizeof cmd);
+    s->call_ok_active = 1;
+    s->call_result_pending[0] = '\0';
+    commands_reset(s);
+    script_add(s, cmd, TAG_NONE, 30000);
+    begin_filled(s, ACT_CALL);
+    return 1;
+}
+
+static void cf_poll(session *s) {
+    int on = local_enabled(s);
+    if (cf.busy && s->phase == PH_READY) {
+        cf_advance_done(s);
+    }
+    if (on != cf.local_on) {
+        cf.local_on = on;
+        if (!on) {
+            if (vm.phase == VM_RING) {
+                vm.phase = VM_OFF;
+            }
+            cf.stage = CF_RESTORE;
+        } else {
+            cf.stage = CF_NEED;
+        }
+    }
+    if (s->info.call_state != 0 || cf.busy) {
+        return;
+    }
+    if (!on && cf.stage != CF_RESTORE) {
+        return;
+    }
+    if (cf.stage == CF_DONE || cf.stage == CF_OFF) {
+        return;
+    }
+    if (cf.stage == CF_NEED || cf.stage == CF_QUERY) {
+        cf.stage = CF_QUERY;
+        if (!cf_start(s, 2)) {
+            cf.stage = CF_DISABLE;
+        } else {
+            return;
+        }
+    }
+    if (cf.stage == CF_DISABLE) {
+        if (!cf_start(s, 0)) {
+            cf.stage = CF_VERIFY;
+            cf.still = 0;
+        } else {
+            return;
+        }
+    }
+    if (cf.stage == CF_VERIFY) {
+        cf.still = 0;
+        if (!cf_start(s, 2)) {
+            cf.stage = CF_DONE;
+        }
+        return;
+    }
+    if (cf.stage == CF_RESTORE) {
+        if (!cf_enabled_saved() || !cf_start(s, 3)) {
+            cf.stage = CF_OFF;
+        }
+    }
+}
+
+static void vm_poll(session *s) {
+    if (s->phase != PH_READY || !s->info.connected || s->pin_wait || s->info.paused || s->req_count > 0) {
+        return;
+    }
+    if (s->at != NULL && at_busy(s->at)) {
+        return;
+    }
+    vm_bind(s);
+    if (vm.stop && vm.owner == s && s->info.call_state == 2) {
+        vm_hangup(s);
+        return;
+    }
+    if (vm_try_answer(s)) {
+        return;
+    }
+    cf_poll(s);
+}
+
+static void vm_fill_announcement(session *s, uint8_t *dst, int frame_n) {
+    int i;
+    size_t greet_samples = vm.greet_n / 2u;
+    size_t gap_end = greet_samples + (size_t)VM_GAP_SAMPLES;
+    size_t tone_end = gap_end + (size_t)VM_TONE_SAMPLES;
+    memset(dst, 0, (size_t)frame_n);
+    if (vm.phase != VM_ANN) {
+        return;
+    }
+    for (i = 0; i + 1 < frame_n; i += 2) {
+        int sample = 0;
+        size_t idx = vm.ann_pos;
+        if (idx < greet_samples && vm.greet != NULL) {
+            sample = (int)vm.greet[idx * 2u] | ((int)vm.greet[idx * 2u + 1u] << 8);
+            if (sample & 0x8000) {
+                sample -= 65536;
+            }
+        } else if (idx >= gap_end && idx < tone_end) {
+            sample = voicemail_tone_sample((int)(idx - gap_end));
+        }
+        dst[i] = (uint8_t)(sample & 0xff);
+        dst[i + 1] = (uint8_t)((sample >> 8) & 0xff);
+        vm.ann_pos++;
+    }
+    if (vm.ann_pos >= tone_end) {
+        vm.phase = VM_REC;
+        vm.tone_done = 1;
+        vm.silence_samples = 0;
+        vm.rec_start_ms = 0;
+        if (s->io.mono_ms != NULL) {
+            vm.rec_start_ms = s->io.mono_ms(s->io.ctx);
+        }
+    }
+}
+
+static void vm_release_freed(void) {
+    if (!vm.closing) {
+        vm.owner = NULL;
+    }
+}
+
+static void take_vm_call(session *s) {
+    int keep = vm.tone_done && s->vm_bytes >= VM_KEEP_BYTES;
+    if (!keep) {
+        vm_discard_file(s);
+    } else {
+        vm.closing = 1;
+        commit_voicemail(s);
+        vm.closing = 0;
+    }
+    vm.phase = VM_LIVE;
+    vm.tone_done = 0;
+    vm.stop = 0;
+    vm.auto_arm = 0;
+    vm.explicit_arm = 0;
+}
+
+void commit_voicemail(session *s) {
+    wav_file *file;
+    size_t bytes;
+    char path[SIM_PATH_MAX];
+    char when[40];
+    const char *peer;
+    int on;
+    int keep;
+    vm_bind(s);
+    if (!vm.closing && vm.owner == s && (vm.phase == VM_ANN || vm.phase == VM_REC)) {
+        vm.failed = 1;
+        if (s->db != NULL && s->info.call_id > 0) {
+            iso_now(s, when, sizeof when);
+            store_finish_call(s->db, s->info.call_id, "failed", when);
+        }
+    }
+    file = s->vm;
+    bytes = s->vm_bytes;
+    on = s->vm_on;
+    sim_copy(path, sizeof path, s->vm_path);
+    s->vm = NULL;
+    s->vm_bytes = 0;
+    s->vm_on = 0;
+    s->vm_path[0] = '\0';
+    if (!on && file == NULL) {
+        vm_release_freed();
+        return;
+    }
+    if (file != NULL) {
+        wav_set_rate(file, 8000);
+        (void)wav_finish(file);
+    }
+    keep = vm.tone_done && bytes >= VM_KEEP_BYTES;
+    if (!keep) {
+        if (path[0] != '\0') {
+            (void)remove(path);
+        }
+        if (bytes == 0 && !vm.failed) {
+            emit(s, EV_ERROR, "Voicemail was empty", NULL, 0, 0, 0);
+        }
+        vm_release_freed();
+        return;
+    }
+    peer = s->info.call_peer[0] != '\0' ? s->info.call_peer : "unknown";
+    iso_now(s, when, sizeof when);
+    if (when[0] == '\0') {
+        sim_copy(when, sizeof when, "1970-01-01T00:00:00Z");
+    }
+    if (s->db == NULL || store_add_voicemail(s->db, peer, path, when, NULL) != SIM_OK) {
+        emit(s, EV_ERROR, "Could not save voicemail", NULL, 0, 0, 0);
+        vm_release_freed();
+        return;
+    }
+    emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
+    vm_release_freed();
+}
+
+void arm_voicemail(session *s) {
+    vm_bind(s);
+    vm.explicit_arm = 1;
+    vm.phase = VM_ANN;
+    vm.ann_pos = 0;
+    vm.tone_done = 0;
+    vm.failed = 0;
+    vm.stop = 0;
+    vm.silence_samples = 0;
+    (void)load_greeting();
+    vm_create_file(s);
+}
+
 void close_pcm_port(session *s) {
     stop_pcm_thread(s);
     if (s->pcm_fd >= 0 && s->io.serial_close != NULL) {
@@ -150,7 +709,21 @@ void close_pcm_port(session *s) {
 void finish_call(session *s, const char *result) {
     char when[40];
     char why[16];
-    sim_copy(why, sizeof why, result != NULL && result[0] != '\0' ? result : "ended");
+    const char *use = result;
+    vm_bind(s);
+    if (vm.owner == s && s->info.call_answered && (vm.phase == VM_ANN || vm.phase == VM_REC)) {
+        if (vm.failed) {
+            use = "failed";
+        } else if (result != NULL && sim_eq(result, "declined")) {
+            use = "declined";
+        } else if (!vm.tone_done || s->vm_bytes < VM_KEEP_BYTES) {
+            use = "missed";
+        } else {
+            use = "voicemail";
+        }
+    }
+    vm.closing = 1;
+    sim_copy(why, sizeof why, use != NULL && use[0] != '\0' ? use : "ended");
     if (s->info.call_id <= 0 && s->db != NULL) {
         int64_t id = 0;
         iso_now(s, when, sizeof when);
@@ -165,6 +738,15 @@ void finish_call(session *s, const char *result) {
     }
     close_pcm_port(s);
     commit_voicemail(s);
+    vm.closing = 0;
+    vm.phase = VM_OFF;
+    vm.explicit_arm = 0;
+    vm.auto_arm = 0;
+    vm.force_pcm = 0;
+    vm.stop = 0;
+    vm.tone_done = 0;
+    vm.ann_pos = 0;
+    vm.missing_note = 0;
     s->pcm_reg_ok = 0;
     s->usb_arm = 0;
     s->usb_hold = 1;
@@ -188,7 +770,7 @@ void finish_call(session *s, const char *result) {
 
 static void open_pcm(session *s) {
     int fd = -1;
-    if (!s->cfg.audio_pi || s->pcm_path[0] == '\0' || s->pcm_fd >= 0) {
+    if (!pcm_route_on(s) || s->pcm_path[0] == '\0' || s->pcm_fd >= 0) {
         return;
     }
     if (s->io.serial_open == NULL || s->io.serial_open(s->io.ctx, s->pcm_path, s->cfg.baud, &fd) != 0 || fd < 0) {
@@ -211,8 +793,29 @@ static void start_call_pcm(session *s) {
 }
 
 void call_active(session *s) {
+    int starting;
+    vm_bind(s);
+    starting = vm.explicit_arm || vm.auto_arm;
     s->info.call_state = 2;
     s->info.call_answered = 1;
+    if (starting) {
+        vm.explicit_arm = 0;
+        vm.auto_arm = 0;
+        vm.phase = VM_ANN;
+        vm.ann_pos = 0;
+        vm.tone_done = 0;
+        vm.failed = 0;
+        vm.stop = 0;
+        vm.silence_samples = 0;
+        if (s->vm == NULL) {
+            vm_create_file(s);
+        }
+    } else if (vm.phase == VM_ANN || vm.phase == VM_REC) {
+        take_vm_call(s);
+    } else if (vm.phase == VM_RING) {
+        vm.phase = VM_OFF;
+        vm.missing_note = 0;
+    }
     start_call_pcm(s);
     emit(s, EV_CALL, s->info.call_peer, NULL, 0, 2, s->info.call_id);
 }
@@ -227,6 +830,12 @@ void on_ring(session *s) {
     s->info.call_peer[0] = '\0';
     s->call_notified = 0;
     emit(s, EV_CALL, "", NULL, 0, 1, 0);
+    vm_bind(s);
+    if (local_enabled(s) && s->io.mono_ms != NULL && s->info.call_waiting[0] == '\0') {
+        vm.phase = VM_RING;
+        vm.missing_note = 0;
+        vm.ring_deadline = s->io.mono_ms(s->io.ctx) + (int64_t)ring_wait_seconds(s) * 1000;
+    }
 }
 
 void on_clip(session *s, const char *line) {
@@ -314,7 +923,7 @@ int script_has_pcm(const session *s, int on) {
 
 static void on_voice_line(session *s, int kind) {
     if (kind == 1) {
-        if (!s->cfg.audio_pi) {
+        if (!pcm_route_on(s)) {
             return;
         }
         if (s->pcm_path[0] == '\0' && s->cfg.pcm_port[0] == '\0') {
@@ -490,6 +1099,7 @@ void note_call_ok(session *s) {
         }
         s->call_refresh = 1;
     }
+    vm_note_ok(s, cmd);
 }
 
 static int pcm_frame_bytes(const session *s) {
@@ -513,7 +1123,11 @@ int pcm_setup_error_advances(session *s) {
 }
 
 void script_pcm_reg(session *s, int on, int timeout_ms) {
-    if (!s->cfg.audio_pi) {
+    if (!on && vm.owner == s && !vm.explicit_arm && s->call_ok_active && s->call_result_pending[0] == '\0' &&
+        (vm.phase == VM_ANN || vm.phase == VM_REC)) {
+        return;
+    }
+    if (!pcm_route_on(s)) {
         return;
     }
     if (s->pcm_path[0] == '\0' && s->cfg.pcm_port[0] == '\0') {
@@ -562,7 +1176,7 @@ void sync_gnss_thread(session *s) {
 }
 
 static void start_pcm_thread(session *s) {
-    if (s->pcm_running || s->io.start_pcm == NULL || s->info.call_state != 2 || !s->cfg.audio_pi || s->pcm_fd < 0) {
+    if (s->pcm_running || s->io.start_pcm == NULL || s->info.call_state != 2 || !pcm_route_on(s) || s->pcm_fd < 0) {
         return;
     }
     atomic_store(&session_pcm_uplink_stop, 0);
@@ -584,7 +1198,7 @@ void stop_pcm_thread(session *s) {
 }
 
 void sync_pcm_thread(session *s) {
-    if (s->info.call_state != 2 || !s->cfg.audio_pi) {
+    if (s->info.call_state != 2 || !pcm_route_on(s)) {
         stop_pcm_thread(s);
         return;
     }
@@ -606,9 +1220,11 @@ void maybe_usb_audio(session *s) {
     }
     if (s->usb_reg == 1 && (s->usb_hold || s->pcm_reg_ok)) {
         s->usb_reg = 0;
+        vm_poll(s);
         return;
     }
     if (s->usb_reg != 1 && s->usb_reg != 2) {
+        vm_poll(s);
         return;
     }
     turn_on = s->usb_reg == 1;
@@ -659,9 +1275,31 @@ int session_on_pcm(session *s, const void *frame, size_t n) {
     if ((int)n != frame_n) {
         return 0;
     }
-    if (s->vm_on && s->vm != NULL && s->vm_bytes + n <= VM_MAX_BYTES) {
+    vm_bind(s);
+    if (vm.owner == s && vm.phase == VM_REC && s->vm_on && s->vm != NULL && s->vm_bytes + n <= VM_MAX_BYTES) {
         if (wav_write(s->vm, frame, n) == SIM_OK) {
             s->vm_bytes += n;
+        } else {
+            vm.failed = 1;
+            vm.stop = 1;
+        }
+    }
+    if (vm.owner == s && vm.phase == VM_REC) {
+        int peak = pcm_sample_peak(frame, n);
+        int64_t now = 0;
+        if (peak <= VM_SILENCE_PEAK) {
+            vm.silence_samples += (int64_t)(n / 2u);
+        } else {
+            vm.silence_samples = 0;
+        }
+        if (vm.silence_samples >= VM_SILENCE_SAMPLES || s->vm_bytes >= VM_MAX_BYTES) {
+            vm.stop = 1;
+        }
+        if (s->io.mono_ms != NULL) {
+            now = s->io.mono_ms(s->io.ctx);
+        }
+        if (vm.rec_start_ms > 0 && now >= vm.rec_start_ms + 60000) {
+            vm.stop = 1;
         }
     }
     if (!s->info.call_speaker_muted && s->io.pcm_write != NULL) {
@@ -686,7 +1324,10 @@ int session_pcm_uplink(session *s, int *peak) {
     }
     frame_n = pcm_frame_bytes(s);
     memset(cap, 0, (size_t)frame_n);
-    if (!s->info.call_muted && s->io.pcm_read != NULL) {
+    vm_bind(s);
+    if (vm.owner == s && (vm.phase == VM_ANN || vm.phase == VM_REC)) {
+        vm_fill_announcement(s, cap, frame_n);
+    } else if (!s->info.call_muted && s->io.pcm_read != NULL) {
         got = s->io.pcm_read(s->io.ctx, cap, (size_t)frame_n);
         if (got != frame_n) {
             memset(cap, 0, (size_t)frame_n);

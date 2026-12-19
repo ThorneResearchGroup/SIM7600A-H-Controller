@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 struct wav_file {
     FILE *fp;
@@ -72,6 +73,7 @@ wav_file *wav_create(const char *path, int rate_hz) {
         remove(path);
         return NULL;
     }
+    (void)chmod(path, 0600);
     return w;
 }
 

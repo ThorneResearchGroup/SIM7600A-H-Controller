@@ -24,7 +24,14 @@ void sim_fmt(char *dst, size_t n, const char *fmt, ...) {
         return;
     }
     va_start(ap, fmt);
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+#endif
     (void)vsnprintf(dst, n, fmt, ap);
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
     va_end(ap);
 }
 

@@ -2,6 +2,36 @@
 
 #include "app_internal.h"
 
+static GtkWidget *set_vm_local;
+static GtkWidget *set_ring_seconds;
+
+void single_window_attach(void *ui);
+int window_is_single(const Ui *ui);
+void window_show_page(Ui *ui, const char *name);
+void window_set_page(Ui *ui, const char *name, GtkWidget *child);
+void refresh_forward_owners(Ui *ui);
+
+static void on_vm_local(GtkSwitch *sw, GParamSpec *pspec, gpointer user) {
+    Ui *ui = user;
+    (void)pspec;
+    if (ui->handset_hold) {
+        return;
+    }
+    g_mutex_lock(&ui->req_mu);
+    ui->cfg->voicemail_local = gtk_switch_get_active(sw) ? 1 : 0;
+    ui->cfg_dirty = 1;
+    g_mutex_unlock(&ui->req_mu);
+    refresh_forward_owners(ui);
+}
+
+static void on_ring_seconds(GtkSpinButton *spin, gpointer user) {
+    Ui *ui = user;
+    g_mutex_lock(&ui->req_mu);
+    ui->cfg->ring_seconds = gtk_spin_button_get_value_as_int(spin);
+    ui->cfg_dirty = 1;
+    g_mutex_unlock(&ui->req_mu);
+}
+
 static void on_volume(GtkRange *range, gpointer user) {
     Ui *ui = user;
     sim_request req;
@@ -267,11 +297,18 @@ static void on_apply_settings(GtkButton *button, gpointer user) {
     if (ui->set_mms_proxy != NULL) {
         copy_entry(ui->cfg->mms_proxy, sizeof ui->cfg->mms_proxy, ui->set_mms_proxy);
     }
+    if (set_vm_local != NULL) {
+        ui->cfg->voicemail_local = gtk_switch_get_active(GTK_SWITCH(set_vm_local)) ? 1 : 0;
+    }
+    if (set_ring_seconds != NULL) {
+        ui->cfg->ring_seconds = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(set_ring_seconds));
+    }
     ui->cfg->audio_pi = gtk_check_button_get_active(GTK_CHECK_BUTTON(ui->set_audio_pi)) ? 1 : 0;
     copy_choice(ui->cfg->playback, sizeof ui->cfg->playback, ui->set_playback);
     copy_choice(ui->cfg->capture, sizeof ui->cfg->capture, ui->set_capture);
     ui->cfg_dirty = 1;
     g_mutex_unlock(&ui->req_mu);
+    refresh_forward_owners(ui);
     show_notice(ui, "Settings saved for this session. Port changes apply on the next connection.");
 }
 
@@ -376,6 +413,7 @@ static void on_operator_auto(GtkButton *button, gpointer user) {
 void show_settings(GSimpleAction *action, GVariant *param, gpointer user) {
     Ui *ui = user;
     const char *nets[] = {"Automatic", "LTE", "3G", "2G", NULL};
+    single_window_attach(ui);
     const char *auth[] = {"None", "PAP", "CHAP", NULL};
     const char *routes[] = {"LAN preferred", "LTE preferred", "Never default", NULL};
     const char *quits[] = {"Leave the link", "Hang up", NULL};
@@ -416,6 +454,8 @@ void show_settings(GSimpleAction *action, GVariant *param, gpointer user) {
         ui->set_cert = gtk_entry_new();
         ui->set_key = gtk_entry_new();
         ui->set_mailbox = gtk_entry_new();
+        set_vm_local = gtk_switch_new();
+        set_ring_seconds = gtk_spin_button_new_with_range(5, 45, 1);
         ui->set_mmsc = gtk_entry_new();
         ui->set_mms_proxy = gtk_entry_new();
         ui->set_airplane = gtk_switch_new();
@@ -452,8 +492,14 @@ void show_settings(GSimpleAction *action, GVariant *param, gpointer user) {
         gtk_editable_set_text(GTK_EDITABLE(ui->set_ca), ui->cfg->tls_ca);
         gtk_editable_set_text(GTK_EDITABLE(ui->set_cert), ui->cfg->tls_cert);
         gtk_editable_set_text(GTK_EDITABLE(ui->set_key), ui->cfg->tls_key);
-        gtk_entry_set_placeholder_text(GTK_ENTRY(ui->set_mailbox), "Voicemail number");
+        gtk_entry_set_placeholder_text(GTK_ENTRY(ui->set_mailbox), "Carrier mailbox number");
         gtk_editable_set_text(GTK_EDITABLE(ui->set_mailbox), ui->cfg->mailbox);
+        ui->handset_hold = 1;
+        gtk_switch_set_active(GTK_SWITCH(set_vm_local), voicemail_local_on(ui->cfg));
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(set_ring_seconds), voicemail_ring_seconds(ui->cfg));
+        ui->handset_hold = 0;
+        g_signal_connect(set_vm_local, "notify::active", G_CALLBACK(on_vm_local), ui);
+        g_signal_connect(set_ring_seconds, "value-changed", G_CALLBACK(on_ring_seconds), ui);
         gtk_entry_set_placeholder_text(GTK_ENTRY(ui->set_mmsc), "http://mmsc");
         gtk_editable_set_text(GTK_EDITABLE(ui->set_mmsc), ui->cfg->mmsc);
         gtk_entry_set_placeholder_text(GTK_ENTRY(ui->set_mms_proxy), "host:port");
@@ -498,7 +544,9 @@ void show_settings(GSimpleAction *action, GVariant *param, gpointer user) {
             gtk_box_append(GTK_BOX(modem_body), labeled("AT port", ui->set_port));
             gtk_box_append(GTK_BOX(modem_body), labeled("GNSS port", ui->set_gnss));
             gtk_box_append(GTK_BOX(modem_body), labeled("PCM port", ui->set_pcm));
-            gtk_box_append(GTK_BOX(modem_body), labeled("Mailbox", ui->set_mailbox));
+            gtk_box_append(GTK_BOX(modem_body), labeled("Carrier mailbox", ui->set_mailbox));
+            gtk_box_append(GTK_BOX(modem_body), labeled("Local voicemail", set_vm_local));
+            gtk_box_append(GTK_BOX(modem_body), labeled("Ring seconds", set_ring_seconds));
             gtk_box_append(GTK_BOX(audio_body), ui->set_audio_hat);
             gtk_box_append(GTK_BOX(audio_body), ui->set_audio_pi);
             gtk_box_append(GTK_BOX(audio_body), labeled("Playback", ui->set_playback));
@@ -535,10 +583,19 @@ void show_settings(GSimpleAction *action, GVariant *param, gpointer user) {
         }
         gtk_box_append(GTK_BOX(box), apply);
         refresh_audio_choices(ui);
-        remember_tool(ui, &ui->settings_window, "Settings", scrolled(box), 520, 640);
+        if (window_is_single(ui)) {
+            window_set_page(ui, "settings", scrolled(box));
+            ui->settings_window = ui->main_window;
+        } else {
+            remember_tool(ui, &ui->settings_window, "Settings", scrolled(box), 520, 640);
+        }
     } else {
         refresh_audio_choices(ui);
-        gtk_window_present(GTK_WINDOW(ui->settings_window));
+        if (window_is_single(ui)) {
+            window_show_page(ui, "settings");
+        } else {
+            gtk_window_present(GTK_WINDOW(ui->settings_window));
+        }
     }
     {
         sim_request req = req_kind(REQ_HANDSET);

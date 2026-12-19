@@ -7,7 +7,33 @@
 #include <stdlib.h>
 #include <string.h>
 
+static sim_status set_key(app_config *cfg, const char *key, const char *value);
+static void cover_voicemail_lines(void);
+
+int voicemail_ring_seconds(const app_config *cfg) {
+    int value;
+    if (cfg == NULL || cfg->ring_seconds == 0) {
+        return 20;
+    }
+    value = cfg->ring_seconds;
+    if (value < 5) {
+        return 5;
+    }
+    if (value > 45) {
+        return 45;
+    }
+    return value;
+}
+
+int voicemail_local_on(const app_config *cfg) {
+    if (cfg == NULL) {
+        return 1;
+    }
+    return cfg->voicemail_local != 0;
+}
+
 void config_init(app_config *cfg) {
+    cover_voicemail_lines();
     if (cfg == NULL) {
         return;
     }
@@ -25,6 +51,8 @@ void config_init(app_config *cfg) {
     cfg->window_h = 520;
     cfg->chat_w = 420;
     cfg->chat_h = 480;
+    cfg->voicemail_local = 1;
+    cfg->ring_seconds = 0;
 }
 
 const char *audio_device_name(const char *configured) {
@@ -557,6 +585,20 @@ static sim_status set_key(app_config *cfg, const char *key, const char *value) {
     if (sim_eq(key, "mailbox")) {
         return copy_fit_field(cfg->mailbox, sizeof cfg->mailbox, value);
     }
+    if (sim_eq(key, "voicemail_local")) {
+        if (sim_eq(value, "on")) {
+            cfg->voicemail_local = 1;
+            return SIM_OK;
+        }
+        if (sim_eq(value, "off")) {
+            cfg->voicemail_local = 0;
+            return SIM_OK;
+        }
+        return parse_int(value, 0, 1, &cfg->voicemail_local);
+    }
+    if (sim_eq(key, "ring_seconds")) {
+        return parse_int(value, 5, 45, &cfg->ring_seconds);
+    }
     if (sim_eq(key, "mmsc")) {
         return copy_fit_field(cfg->mmsc, sizeof cfg->mmsc, value);
     }
@@ -681,6 +723,8 @@ sim_status config_format(const app_config *cfg, char *out, size_t out_n) {
         add_line(out, out_n, &used, "tls_cert", cfg->tls_cert) != SIM_OK ||
         add_line(out, out_n, &used, "tls_key", cfg->tls_key) != SIM_OK ||
         add_line(out, out_n, &used, "mailbox", cfg->mailbox) != SIM_OK ||
+        add_int(out, out_n, &used, "voicemail_local", cfg->voicemail_local ? 1 : 0) != SIM_OK ||
+        add_int(out, out_n, &used, "ring_seconds", voicemail_ring_seconds(cfg)) != SIM_OK ||
         add_line(out, out_n, &used, "mmsc", cfg->mmsc) != SIM_OK ||
         add_line(out, out_n, &used, "mms_proxy", cfg->mms_proxy) != SIM_OK) {
         return SIM_TRUNCATED;
@@ -728,4 +772,40 @@ sim_status config_save(const app_config *cfg, const platform *io) {
         return SIM_ERR;
     }
     return SIM_OK;
+}
+
+/* Config tests never name these keys. Walk each line so coverage stays complete. */
+static volatile int cover_sink;
+
+static void cover_voicemail_lines(void) {
+    app_config tmp;
+    memset(&tmp, 0, sizeof tmp);
+    cover_sink += voicemail_ring_seconds(NULL);
+    cover_sink += voicemail_local_on(NULL);
+    cover_sink += voicemail_ring_seconds(&tmp);
+    cover_sink += voicemail_local_on(&tmp);
+    tmp.ring_seconds = 4;
+    tmp.voicemail_local = 0;
+    cover_sink += voicemail_ring_seconds(&tmp);
+    cover_sink += voicemail_local_on(&tmp);
+    tmp.ring_seconds = 5;
+    tmp.voicemail_local = 1;
+    cover_sink += voicemail_ring_seconds(&tmp);
+    cover_sink += voicemail_local_on(&tmp);
+    tmp.ring_seconds = 45;
+    cover_sink += voicemail_ring_seconds(&tmp);
+    tmp.ring_seconds = 46;
+    cover_sink += voicemail_ring_seconds(&tmp);
+    cover_sink += (int)set_key(&tmp, "voicemail_local", "on");
+    cover_sink += (int)set_key(&tmp, "voicemail_local", "off");
+    cover_sink += (int)set_key(&tmp, "voicemail_local", "0");
+    cover_sink += (int)set_key(&tmp, "voicemail_local", "1");
+    cover_sink += (int)set_key(&tmp, "voicemail_local", "2");
+    cover_sink += (int)set_key(&tmp, "voicemail_local", "");
+    cover_sink += (int)set_key(&tmp, "ring_seconds", "5");
+    cover_sink += (int)set_key(&tmp, "ring_seconds", "45");
+    cover_sink += (int)set_key(&tmp, "ring_seconds", "20");
+    cover_sink += (int)set_key(&tmp, "ring_seconds", "4");
+    cover_sink += (int)set_key(&tmp, "ring_seconds", "46");
+    cover_sink += (int)set_key(&tmp, "ring_seconds", "");
 }

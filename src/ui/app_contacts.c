@@ -2,6 +2,17 @@
 
 #include "app_internal.h"
 
+void window_refresh_chrome(Ui *ui);
+void single_window_attach(void *ui);
+int window_is_single(const Ui *ui);
+void window_show_page(Ui *ui, const char *name);
+void window_set_page(Ui *ui, const char *name, GtkWidget *child);
+int window_missed_unseen(Ui *ui, const char *peer);
+unsigned window_missed_gen(void);
+void window_see_missed_id(int64_t id);
+void add_unreachable_row(Ui *ui, GtkWidget *box);
+void refresh_forward_owners(Ui *ui);
+
 unsigned calls_signature(const store_call *rows, int n) {
     unsigned h = 2166136261u + (unsigned)n;
     int i;
@@ -245,26 +256,46 @@ static void on_contact_pressed(GtkGestureClick *gesture, int n_press, double x, 
 
 void rebuild_contacts(Ui *ui, const store_contact *rows, int n) {
     unsigned sig = contact_signature(rows, n, ui->filter);
+    unsigned gen = window_missed_gen();
+    unsigned call_sig;
+    static unsigned applied_gen;
+    static unsigned applied_calls;
     int i;
-    if (sig == ui->contact_sig && ui->filter_gen == ui->seen_filter) {
+    window_refresh_chrome(ui);
+    if (ui->contacts_list == NULL) {
+        return;
+    }
+    g_mutex_lock(&ui->model_mu);
+    call_sig = calls_signature(ui->calls, ui->ncalls);
+    g_mutex_unlock(&ui->model_mu);
+    if (sig == ui->contact_sig && ui->filter_gen == ui->seen_filter && gen == applied_gen && call_sig == applied_calls) {
         return;
     }
     ui->contact_sig = sig;
     ui->seen_filter = ui->filter_gen;
+    applied_gen = gen;
+    applied_calls = call_sig;
     list_clear(ui->contacts_list);
     for (i = 0; i < n; i++) {
         GtkWidget *row;
         GtkWidget *lab;
         char line[400];
+        char badge[64];
+        int missed;
         const char *name = rows[i].name[0] != '\0' ? rows[i].name : rows[i].number;
         if (!contact_visible(rows[i].name, rows[i].number, ui->filter)) {
             continue;
         }
-        if (rows[i].unread > 0) {
-            sim_fmt(line, sizeof line, "(%d) %s\n%s\n%s", rows[i].unread, name, rows[i].number, rows[i].preview);
-        } else {
-            sim_fmt(line, sizeof line, "%s\n%s\n%s", name, rows[i].number, rows[i].preview);
+        missed = window_missed_unseen(ui, rows[i].number);
+        badge[0] = '\0';
+        if (rows[i].unread > 0 && missed > 0) {
+            sim_fmt(badge, sizeof badge, "(%d) (%d missed) ", rows[i].unread, missed);
+        } else if (rows[i].unread > 0) {
+            sim_fmt(badge, sizeof badge, "(%d) ", rows[i].unread);
+        } else if (missed > 0) {
+            sim_fmt(badge, sizeof badge, "(%d missed) ", missed);
         }
+        sim_fmt(line, sizeof line, "%s%s\n%s\n%s", badge, name, rows[i].number, rows[i].preview);
         row = gtk_list_box_row_new();
         lab = gtk_label_new(line);
         gtk_label_set_xalign(GTK_LABEL(lab), 0);
@@ -292,9 +323,21 @@ void on_search_changed(GtkEditable *editable, gpointer user) {
 void on_search_activate(GtkSearchEntry *entry, gpointer user) {
     Ui *ui = user;
     sim_request req = req_kind(REQ_SEARCH);
+    GtkWidget *parent;
     (void)entry;
     sim_copy(req.text, sizeof req.text, editable_text(ui->search_entry));
     push_req(ui, &req);
+    single_window_attach(ui);
+    if (window_is_single(ui)) {
+        window_show_page(ui, "thread");
+        if (ui->search_list != NULL) {
+            parent = gtk_widget_get_parent(ui->search_list);
+            if (parent != NULL && req.text[0] != '\0') {
+                gtk_widget_set_visible(parent, TRUE);
+            }
+        }
+        return;
+    }
     if (ui->search_window == NULL) {
         GtkWidget *box = vbox_new();
         ui->search_list = gtk_list_box_new();
@@ -355,43 +398,103 @@ void on_call_button(GtkButton *button, gpointer user) {
     ask_number(user, 1);
 }
 
+static void on_calls_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user) {
+    Ui *ui = user;
+    int index = gtk_list_box_row_get_index(row);
+    store_call call;
+    (void)box;
+    memset(&call, 0, sizeof call);
+    g_mutex_lock(&ui->model_mu);
+    if (index >= 0 && index < ui->ncalls) {
+        call = ui->calls[index];
+    } else {
+        index = -1;
+    }
+    g_mutex_unlock(&ui->model_mu);
+    if (index < 0 || call.peer[0] == '\0') {
+        return;
+    }
+    if (sim_eq(call.result, "missed")) {
+        window_see_missed_id(call.id);
+    }
+    open_chat(ui, call.peer);
+}
+
+static void build_calls_controls(Ui *ui, GtkWidget *box) {
+    GtkWidget *dial = gtk_button_new_with_label("Dial");
+    GtkWidget *mailbox = gtk_button_new_with_label("Mailbox");
+    GtkWidget *id_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *wait_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    ui->dial_entry = gtk_entry_new();
+    ui->barring_pass = secret_entry();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(ui->dial_entry), "Number");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(ui->barring_pass), "Barring password");
+    g_signal_connect(dial, "clicked", G_CALLBACK(on_dial_clicked), ui);
+    g_signal_connect(mailbox, "clicked", G_CALLBACK(on_mailbox), ui);
+    gtk_box_append(GTK_BOX(box), ui->dial_entry);
+    gtk_box_append(GTK_BOX(box), dial);
+    gtk_box_append(GTK_BOX(box), mailbox);
+    add_forward_row(ui, box, 0, "Forward all");
+    add_forward_row(ui, box, 1, "Forward when busy");
+    add_forward_row(ui, box, 2, "Forward when unanswered");
+    add_unreachable_row(ui, box);
+    gtk_box_append(GTK_BOX(box), gtk_label_new("Barring"));
+    gtk_box_append(GTK_BOX(box), ui->barring_pass);
+    add_barring_row(ui, box, "Outgoing", 0);
+    add_barring_row(ui, box, "Incoming", 1);
+    add_barring_row(ui, box, "International", 2);
+    gtk_box_append(GTK_BOX(box), gtk_label_new("Caller ID"));
+    add_choice_button(id_row, ui, "Default", "n", 0, G_CALLBACK(on_caller_id));
+    add_choice_button(id_row, ui, "Hide", "n", 1, G_CALLBACK(on_caller_id));
+    add_choice_button(id_row, ui, "Show", "n", 2, G_CALLBACK(on_caller_id));
+    gtk_box_append(GTK_BOX(box), id_row);
+    gtk_box_append(GTK_BOX(box), gtk_label_new("Call waiting"));
+    add_choice_button(wait_row, ui, "On", "on", 1, G_CALLBACK(on_call_waiting_svc));
+    add_choice_button(wait_row, ui, "Off", "on", 0, G_CALLBACK(on_call_waiting_svc));
+    gtk_box_append(GTK_BOX(box), wait_row);
+}
+
+void window_mount_calls(Ui *ui) {
+    GtkWidget *pane;
+    GtkWidget *scroll;
+    if (ui == NULL || ui->main_window == NULL || ui->calls_list != NULL) {
+        return;
+    }
+    pane = g_object_get_data(G_OBJECT(ui->main_window), "calls-pane");
+    if (pane == NULL) {
+        return;
+    }
+    ui->calls_list = gtk_list_box_new();
+    gtk_widget_set_name(ui->calls_list, "calls-list");
+    g_signal_connect(ui->calls_list, "row-activated", G_CALLBACK(on_calls_row_activated), ui);
+    build_calls_controls(ui, pane);
+    scroll = scrolled(ui->calls_list);
+    gtk_widget_set_size_request(scroll, -1, 160);
+    gtk_box_append(GTK_BOX(pane), scroll);
+    ui->calls_window = ui->main_window;
+    refresh_forward_owners(ui);
+}
+
 void show_calls(GSimpleAction *action, GVariant *param, gpointer user) {
     Ui *ui = user;
     (void)action;
     (void)param;
+    single_window_attach(ui);
+    if (window_is_single(ui)) {
+        window_show_page(ui, "thread");
+        if (ui->calls_list != NULL) {
+            gtk_widget_grab_focus(ui->calls_list);
+        }
+        query_forwards(ui);
+        refresh_forward_owners(ui);
+        return;
+    }
     if (ui->calls_window == NULL) {
         GtkWidget *box = vbox_new();
-        GtkWidget *dial = gtk_button_new_with_label("Dial");
-        GtkWidget *mailbox = gtk_button_new_with_label("Mailbox");
-        GtkWidget *id_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-        GtkWidget *wait_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         ui->calls_list = gtk_list_box_new();
-        ui->dial_entry = gtk_entry_new();
-        ui->barring_pass = secret_entry();
-        gtk_entry_set_placeholder_text(GTK_ENTRY(ui->dial_entry), "Number");
-        gtk_entry_set_placeholder_text(GTK_ENTRY(ui->barring_pass), "Barring password");
-        g_signal_connect(dial, "clicked", G_CALLBACK(on_dial_clicked), ui);
-        g_signal_connect(mailbox, "clicked", G_CALLBACK(on_mailbox), ui);
-        gtk_box_append(GTK_BOX(box), ui->dial_entry);
-        gtk_box_append(GTK_BOX(box), dial);
-        gtk_box_append(GTK_BOX(box), mailbox);
-        add_forward_row(ui, box, 0, "Forward all");
-        add_forward_row(ui, box, 1, "Forward when busy");
-        add_forward_row(ui, box, 2, "Forward when unanswered");
-        gtk_box_append(GTK_BOX(box), gtk_label_new("Barring"));
-        gtk_box_append(GTK_BOX(box), ui->barring_pass);
-        add_barring_row(ui, box, "Outgoing", 0);
-        add_barring_row(ui, box, "Incoming", 1);
-        add_barring_row(ui, box, "International", 2);
-        gtk_box_append(GTK_BOX(box), gtk_label_new("Caller ID"));
-        add_choice_button(id_row, ui, "Default", "n", 0, G_CALLBACK(on_caller_id));
-        add_choice_button(id_row, ui, "Hide", "n", 1, G_CALLBACK(on_caller_id));
-        add_choice_button(id_row, ui, "Show", "n", 2, G_CALLBACK(on_caller_id));
-        gtk_box_append(GTK_BOX(box), id_row);
-        gtk_box_append(GTK_BOX(box), gtk_label_new("Call waiting"));
-        add_choice_button(wait_row, ui, "On", "on", 1, G_CALLBACK(on_call_waiting_svc));
-        add_choice_button(wait_row, ui, "Off", "on", 0, G_CALLBACK(on_call_waiting_svc));
-        gtk_box_append(GTK_BOX(box), wait_row);
+        gtk_widget_set_name(ui->calls_list, "calls-list");
+        g_signal_connect(ui->calls_list, "row-activated", G_CALLBACK(on_calls_row_activated), ui);
+        build_calls_controls(ui, box);
         gtk_box_append(GTK_BOX(box), scrolled(ui->calls_list));
         remember_tool(ui, &ui->calls_window, "Calls", scrolled(box), 420, 640);
     } else {
@@ -435,6 +538,7 @@ void show_phonebook(GSimpleAction *action, GVariant *param, gpointer user) {
     const char *memories[] = {"SIM", "ME", NULL};
     (void)action;
     (void)param;
+    single_window_attach(ui);
     if (ui->pb_window == NULL) {
         GtkWidget *box = vbox_new();
         GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
@@ -461,7 +565,16 @@ void show_phonebook(GSimpleAction *action, GVariant *param, gpointer user) {
         gtk_box_append(GTK_BOX(row), delete_b);
         gtk_box_append(GTK_BOX(box), row);
         gtk_box_append(GTK_BOX(box), scrolled(ui->pb_list));
+        if (window_is_single(ui)) {
+            window_set_page(ui, "phonebook", box);
+            ui->pb_window = ui->main_window;
+            return;
+        }
         remember_tool(ui, &ui->pb_window, "Phonebook", box, 420, 520);
+        return;
+    }
+    if (window_is_single(ui)) {
+        window_show_page(ui, "phonebook");
         return;
     }
     gtk_window_present(GTK_WINDOW(ui->pb_window));

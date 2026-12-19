@@ -270,6 +270,10 @@ static int pcm_fail(posix_state *st) {
     return -1;
 }
 
+static int bluez_source(const char *name) {
+    return strncmp(name, "bluez_input.", 12) == 0;
+}
+
 static int resolve_capture(posix_state *st, const char *capture, char *id, size_t id_n, char *route, size_t route_n) {
     const char *name = audio_device_name(capture);
     int headset = 0;
@@ -278,11 +282,15 @@ static int resolve_capture(posix_state *st, const char *capture, char *id, size_
             return -1;
         }
         sim_copy(id, id_n, name);
-        headset = prepare_headset(st, id, route, route_n);
+        if (bluez_source(id)) {
+            headset = prepare_headset(st, id, route, route_n);
+        }
     } else {
         int probed = probe_capture_name(capture, id, id_n);
         if (probed == 0) {
-            headset = prepare_headset(st, id, route, route_n);
+            if (bluez_source(id)) {
+                headset = prepare_headset(st, id, route, route_n);
+            }
         } else if (probed == -2) {
             sim_copy(id, id_n, "default");
             headset = 0;
@@ -302,7 +310,11 @@ static int resolve_capture(posix_state *st, const char *capture, char *id, size_
     return 0;
 }
 
-int posix_pcm_open(void *ctx, const char *playback, const char *capture, int rate_hz) {
+static int names_are_builtin(const char *playback, const char *capture) {
+    return sim_eq(audio_device_name(playback), "default") && sim_eq(audio_device_name(capture), "default");
+}
+
+static int open_named_pcm(void *ctx, const char *playback, const char *capture, int rate_hz) {
     posix_state *st = ctx;
     char desc[8192];
     char cap_id[CAP_NAME_MAX];
@@ -374,6 +386,17 @@ int posix_pcm_open(void *ctx, const char *playback, const char *capture, int rat
         return pcm_fail(st);
     }
     return 0;
+}
+
+int posix_pcm_open(void *ctx, const char *playback, const char *capture, int rate_hz) {
+    if (open_named_pcm(ctx, playback, capture, rate_hz) == 0) {
+        return 0;
+    }
+    /* A missing session device must not drop the call. Use the built-in output. */
+    if (names_are_builtin(playback, capture)) {
+        return -1;
+    }
+    return open_named_pcm(ctx, "default", "default", rate_hz);
 }
 
 int posix_pcm_write(void *ctx, const void *data, size_t n) {

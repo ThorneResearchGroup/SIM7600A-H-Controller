@@ -708,6 +708,7 @@ void start_one(session *s, const sim_request *req) {
         s->call_ok_active = 0;
         close_pcm_port(s);
         commands_reset(s);
+        script_pcm_reg(s, 0, 15000);
         script_add(s, cmd, TAG_NONE, 15000);
         script_pcm_reg(s, 0, 15000);
         s->usb_reg = 0;
@@ -1116,6 +1117,9 @@ void start_one(session *s, const sim_request *req) {
             sim_copy(sk.cert, sizeof sk.cert, s->cfg.tls_cert);
             sim_copy(sk.key, sizeof sk.key, s->cfg.tls_key);
             op = req->kind == REQ_SOCKET_LISTEN ? SOCK_OP_LISTEN : SOCK_OP_OPEN;
+            if (req->kind == REQ_SOCKET_OPEN && sk.transparent) {
+                s->want_transparent = 1;
+            }
             if (sk.transparent) {
                 emit(s, EV_ERROR, "Transparent mode is not available on this computer", NULL, 0, 0, 0);
                 return;

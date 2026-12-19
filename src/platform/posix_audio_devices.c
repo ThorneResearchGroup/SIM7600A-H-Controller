@@ -178,3 +178,82 @@ int posix_audio_devices(void *ctx, int capture, char ids[][128], char labels[][1
     pulse_enum_close(ml, context, op, &list);
     return 0;
 }
+
+static int helper_args(int argc, char **argv, const char **play, const char **cap) {
+    int i;
+    int saw_play = 0;
+    int saw_cap = 0;
+    *play = "default";
+    *cap = "default";
+    if (argc <= 1) {
+        return 0;
+    }
+    if (argv == NULL) {
+        return -1;
+    }
+    for (i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        if (arg == NULL) {
+            return -1;
+        }
+        if (sim_eq(arg, "--audio-helper")) {
+            continue;
+        }
+        if (sim_eq(arg, "--playback")) {
+            if (i + 1 >= argc || argv[i + 1] == NULL || argv[i + 1][0] == '\0') {
+                return -1;
+            }
+            *play = argv[++i];
+            saw_play = 1;
+            continue;
+        }
+        if (sim_eq(arg, "--capture")) {
+            if (i + 1 >= argc || argv[i + 1] == NULL || argv[i + 1][0] == '\0') {
+                return -1;
+            }
+            *cap = argv[++i];
+            saw_cap = 1;
+            continue;
+        }
+        if (arg[0] == '-') {
+            return -1;
+        }
+        if (!saw_play) {
+            *play = arg;
+            saw_play = 1;
+            continue;
+        }
+        if (!saw_cap) {
+            *cap = arg;
+            saw_cap = 1;
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+__attribute__((weak)) int audio_helper_fail_state;
+
+int audio_helper_main(int argc, char **argv) {
+    const char *play;
+    const char *cap;
+    posix_state *st;
+    char buf[64];
+    if (helper_args(argc, argv, &play, &cap) != 0) {
+        return 2;
+    }
+    st = posix_state_new();
+    if (st == NULL || audio_helper_fail_state) {
+        posix_state_free(st);
+        audio_helper_fail_state = 0;
+        return 1;
+    }
+    /* Seat playback and capture only. The AT port stays with the daemon. */
+    (void)posix_pcm_open(st, play, cap, 8000);
+    while (read(STDIN_FILENO, buf, sizeof buf) > 0) {
+    }
+    posix_pcm_close(st);
+    posix_state_free(st);
+    return 0;
+}

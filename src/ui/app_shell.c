@@ -88,12 +88,22 @@ static void on_about(GSimpleAction *action, GVariant *param, gpointer user) {
     push_req(ui, &req);
 }
 
+void attach_raw_page(void *box);
+
 static void show_commands(GSimpleAction *action, GVariant *param, gpointer user) {
     Ui *ui = user;
+    static GtkWidget *commands_window;
+    GtkWidget *box;
     (void)action;
     (void)param;
-    single_window_attach(ui);
-    window_set_named_visible(ui, "raw-page", TRUE);
+    if (commands_window != NULL) {
+        gtk_window_present(GTK_WINDOW(commands_window));
+        return;
+    }
+    box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    g_object_set_data(G_OBJECT(box), "ui", ui);
+    attach_raw_page(box);
+    remember_tool(ui, &commands_window, "Commands", box, 480, 280);
 }
 
 static int extra_is_phone(const char *extra) {
@@ -892,7 +902,6 @@ static void build_main(Ui *ui) {
         height = ui->cfg->window_h;
     }
     ui->main_window = gtk_application_window_new(ui->app);
-    messenger_style_window(ui->main_window);
     gtk_window_set_title(GTK_WINDOW(ui->main_window), "SIM7600 Messenger");
     gtk_window_set_default_size(GTK_WINDOW(ui->main_window), width, height);
     header = gtk_header_bar_new();
@@ -919,7 +928,7 @@ static void build_main(Ui *ui) {
     gtk_box_append(GTK_BOX(ui->banner), retry);
     gtk_box_append(GTK_BOX(ui->banner), ui->pin_button);
     gtk_widget_set_visible(ui->pin_button, FALSE);
-    ui->status_label = gtk_label_new("Offline");
+    ui->status_label = gtk_label_new("No SIM number    No operator    not registered    signal unknown");
     gtk_label_set_wrap(GTK_LABEL(ui->status_label), TRUE);
     gtk_label_set_xalign(GTK_LABEL(ui->status_label), 0);
     ui->pause_label = gtk_label_new(k_pause_text);
@@ -928,9 +937,9 @@ static void build_main(Ui *ui) {
     gtk_widget_set_visible(ui->pause_label, FALSE);
     ui->search_entry = gtk_search_entry_new();
 #if GTK_CHECK_VERSION(4, 10, 0)
-    gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(ui->search_entry), "Find a contact");
+    gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(ui->search_entry), "Search contacts");
 #else
-    gtk_widget_set_tooltip_text(ui->search_entry, "Find a contact");
+    gtk_widget_set_tooltip_text(ui->search_entry, "Search contacts");
 #endif
     g_signal_connect(ui->search_entry, "changed", G_CALLBACK(on_search_changed), ui);
     g_signal_connect(ui->search_entry, "activate", G_CALLBACK(on_search_activate), ui);

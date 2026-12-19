@@ -552,83 +552,6 @@ void window_set_page(Ui *ui, const char *name, GtkWidget *child) {
     gtk_stack_set_visible_child_name(stack, name);
 }
 
-/* The parent holds the only reference. Keep one across unparent or GTK finalizes the widget.
- * Viewport and scrolled window also store the child aside from the sibling list. */
-static void detach_kept(GtkWidget *child) {
-    GtkWidget *old = gtk_widget_get_parent(child);
-    if (old == NULL) {
-        return;
-    }
-    gtk_widget_unparent(child);
-    if (GTK_IS_VIEWPORT(old) && gtk_viewport_get_child(GTK_VIEWPORT(old)) == child) {
-        gtk_viewport_set_child(GTK_VIEWPORT(old), NULL);
-    } else if (GTK_IS_SCROLLED_WINDOW(old) && gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(old)) == child) {
-        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(old), NULL);
-    }
-}
-
-static void reparent_box(GtkWidget *child, GtkWidget *box) {
-    GtkWidget *old;
-    if (child == NULL || box == NULL) {
-        return;
-    }
-    old = gtk_widget_get_parent(child);
-    if (old == box) {
-        return;
-    }
-    g_object_ref(child);
-    detach_kept(child);
-    gtk_box_append(GTK_BOX(box), child);
-    g_object_unref(child);
-}
-
-static GtkWidget *scrolled_kept(GtkWidget *child) {
-    GtkWidget *window;
-    g_object_ref(child);
-    detach_kept(child);
-    window = scrolled(child);
-    g_object_unref(child);
-    return window;
-}
-
-static const char k_messenger_css[] =
-    "window.messenger { background-color: #f3f6fb; }\n"
-    "window.messenger headerbar { background: #0078d7; color: #ffffff; }\n"
-    "window.messenger headerbar title { color: #ffffff; }\n"
-    "window.messenger headerbar button { background-color: rgba(255,255,255,0.16); color: #ffffff; border-radius: 4px; }\n"
-    "window.messenger list { background-color: #ffffff; }\n"
-    "window.messenger row:hover { background-color: #e8f2fc; }\n"
-    "window.messenger row:selected { background-color: #cce4f7; }\n"
-    "window.messenger .contact-name { font-weight: 700; color: #1a1a1a; }\n"
-    "window.messenger .contact-preview { color: #6b7280; font-size: 12px; }\n"
-    "window.messenger .message-you { color: #0078d7; font-weight: 700; }\n"
-    "window.messenger .message-them { color: #7a2e8a; font-weight: 700; }\n"
-    "window.messenger .message-body { color: #1a1a1a; }\n"
-    "window.messenger .message-time { color: #6b7280; font-size: 11px; }\n"
-    "window.messenger .hint { color: #6b7280; font-size: 11px; }\n"
-    "window.messenger .thread-title { color: #1a1a1a; font-size: 16px; font-weight: 700; }\n"
-    "window.messenger textview { background-color: #ffffff; color: #1a1a1a; }\n";
-
-void messenger_style_window(GtkWidget *window) {
-    static int loaded;
-    if (!loaded) {
-        GtkCssProvider *css = gtk_css_provider_new();
-        GdkDisplay *display = gdk_display_get_default();
-        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-        gtk_css_provider_load_from_data(css, k_messenger_css, -1);
-        G_GNUC_END_IGNORE_DEPRECATIONS
-        if (display != NULL) {
-            gtk_style_context_add_provider_for_display(display, GTK_STYLE_PROVIDER(css),
-                                                       GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-            loaded = 1;
-        }
-        g_object_unref(css);
-    }
-    if (window != NULL) {
-        gtk_widget_add_css_class(window, "messenger");
-    }
-}
-
 static GtkWidget *find_named(GtkWidget *widget, const char *name) {
     const char *got;
     GtkWidget *child;
@@ -669,29 +592,6 @@ static int text_keeps_banner(const char *text) {
     }
     return sim_has(text, "Empty store") || sim_has(text, "Modem missing") || sim_has(text, "modem missing") ||
            sim_has(text, "Service is not running") || sim_has(text, "service down");
-}
-
-static void presence_line(const session_info *info, char *out, size_t n) {
-    int home = info->connected && info->registered == 1;
-    int roam = info->connected && info->registered == 5;
-    const char *oper = info->operator_name;
-    if (!home && !roam) {
-        sim_copy(out, n, "Offline");
-        return;
-    }
-    if (roam && oper[0] == '\0') {
-        sim_copy(out, n, "Online · roaming");
-        return;
-    }
-    if (roam) {
-        sim_fmt(out, n, "Online · %s · roaming", oper);
-        return;
-    }
-    if (oper[0] == '\0') {
-        sim_copy(out, n, "Online");
-        return;
-    }
-    sim_fmt(out, n, "Online · %s", oper);
 }
 
 static void detail_line(const Ui *ui, const session_info *info, char *out, size_t n) {
@@ -736,15 +636,13 @@ static void detail_line(const Ui *ui, const session_info *info, char *out, size_
 }
 
 static void apply_presence(Ui *ui) {
-    char face[160];
     char detail[768];
     if (ui == NULL || ui->status_label == NULL) {
         return;
     }
-    presence_line(&ui->info, face, sizeof face);
     detail_line(ui, &ui->info, detail, sizeof detail);
-    gtk_label_set_text(GTK_LABEL(ui->status_label), face);
-    gtk_widget_set_tooltip_text(ui->status_label, detail);
+    gtk_label_set_text(GTK_LABEL(ui->status_label), detail);
+    gtk_widget_set_tooltip_text(ui->status_label, NULL);
 }
 
 static void keep_banner(Ui *ui) {
@@ -757,79 +655,7 @@ static void keep_banner(Ui *ui) {
 }
 
 void single_window_attach(void *ui) {
-    Ui *u = ui;
-    GtkWidget *root;
-    GtkWidget *paned;
-    GtkWidget *calls_pane;
-    GtkWidget *raw;
-    GtkWidget *search_scroll;
-    GtkStack *stack;
-    GtkWidget *thread;
-    GtkWidget *contacts_scroll;
-    void *panel;
-    if (u == NULL || u->main_window == NULL || u->contacts_list == NULL || u->status_label == NULL) {
-        return;
-    }
-    if (g_object_get_data(G_OBJECT(u->main_window), "single-window") != NULL) {
-        return;
-    }
-    messenger_style_window(u->main_window);
-    root = vbox_new();
-    gtk_widget_set_name(root, "single-window");
-    reparent_box(u->banner, root);
-    reparent_box(u->status_label, root);
-    reparent_box(u->pause_label, root);
-    reparent_box(u->search_entry, root);
-#if GTK_CHECK_VERSION(4, 10, 0)
-    if (u->search_entry != NULL) {
-        gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(u->search_entry), "Find a contact");
-    }
-#endif
-    stack = GTK_STACK(gtk_stack_new());
-    gtk_widget_set_vexpand(GTK_WIDGET(stack), TRUE);
-    gtk_widget_set_hexpand(GTK_WIDGET(stack), TRUE);
-    thread = window_thread_column(u);
-    gtk_stack_add_named(stack, thread, "thread");
-    contacts_scroll = scrolled_kept(u->contacts_list);
-    gtk_widget_set_size_request(contacts_scroll, 280, -1);
-    paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
-    gtk_paned_set_start_child(GTK_PANED(paned), contacts_scroll);
-    gtk_paned_set_end_child(GTK_PANED(paned), GTK_WIDGET(stack));
-    gtk_paned_set_resize_start_child(GTK_PANED(paned), FALSE);
-    gtk_paned_set_shrink_start_child(GTK_PANED(paned), FALSE);
-    gtk_paned_set_resize_end_child(GTK_PANED(paned), TRUE);
-    gtk_widget_set_vexpand(paned, TRUE);
-    gtk_box_append(GTK_BOX(root), paned);
-    calls_pane = vbox_new();
-    gtk_widget_set_name(calls_pane, "calls");
-    g_object_set_data(G_OBJECT(u->main_window), "calls-pane", calls_pane);
-    g_object_set_data(G_OBJECT(u->main_window), "window-stack", stack);
-    gtk_widget_set_visible(calls_pane, FALSE);
-    gtk_box_append(GTK_BOX(root), calls_pane);
-    if (u->search_list == NULL) {
-        u->search_list = gtk_list_box_new();
-    }
-    search_scroll = scrolled_kept(u->search_list);
-    gtk_widget_set_visible(search_scroll, FALSE);
-    gtk_widget_set_size_request(search_scroll, -1, 120);
-    gtk_box_append(GTK_BOX(root), search_scroll);
-    reparent_box(u->notice_label, root);
-    raw = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-    gtk_widget_set_name(raw, "raw-page");
-    attach_raw_page(raw);
-    gtk_widget_set_visible(raw, FALSE);
-    gtk_box_append(GTK_BOX(root), raw);
-    panel = call_panel_widget(u);
-    if (panel != NULL) {
-        gtk_widget_set_visible(GTK_WIDGET(panel), FALSE);
-        gtk_box_append(GTK_BOX(root), GTK_WIDGET(panel));
-    }
-    window_mount_calls(u);
-    g_object_set_data(G_OBJECT(u->main_window), "single-window", u->main_window);
-    gtk_window_set_child(GTK_WINDOW(u->main_window), root);
-    if (u->cfg != NULL && u->cfg->window_w <= 320) {
-        gtk_window_set_default_size(GTK_WINDOW(u->main_window), 980, 700);
-    }
+    (void)ui;
 }
 
 void window_refresh_chrome(Ui *ui) {

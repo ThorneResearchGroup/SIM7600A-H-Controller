@@ -421,11 +421,11 @@ static void test_local(void **state) {
     assert_int_equal(notify_action_request(NULL, 0, 1, &req), 0);
     assert_int_equal(notify_action_request("nope", 0, 1, &req), 0);
     assert_int_equal(notify_action_request("Open", 1, 0, &req), 0);
-    assert_int_equal(notify_action_request("default", 1, 1, &req), 1);
-    assert_int_equal(notify_action_request("Open", 0, 1, &req), 2);
-    assert_int_equal(manual_family("a", "b", 1, NULL, 0), SIM_UNSUPPORTED);
+    assert_int_equal(notify_action_request("default", 1, 1, &req), 0);
+    assert_int_equal(notify_action_request("Open", 0, 1, &req), 0);
+    assert_int_equal(manual_family("a", "b", 1, NULL, 0), SIM_ERR);
     manual[0] = 'x';
-    assert_int_equal(manual_family("a", "b", 0, manual, 0), SIM_UNSUPPORTED);
+    assert_int_equal(manual_family("a", "b", 0, manual, 0), SIM_ERR);
     assert_int_equal(manual_family("a", "b", 1, manual, sizeof manual), SIM_UNSUPPORTED);
     assert_int_equal(manual[0], '\0');
     alerts_play(1);

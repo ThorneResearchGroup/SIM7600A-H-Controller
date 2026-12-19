@@ -2,6 +2,13 @@
 
 #include "app_internal.h"
 
+void single_window_attach(void *ui);
+int window_is_single(const Ui *ui);
+void window_show_page(Ui *ui, const char *name);
+void window_see_missed_peer(Ui *ui, const char *peer);
+void window_see_missed_id(int64_t id);
+void window_refresh_thread(Ui *ui);
+
 static void on_chat_focus(GtkEventControllerFocus *controller, gpointer user) {
     ChatUi *chat = user;
     (void)controller;
@@ -40,6 +47,10 @@ static void send_chat(ChatUi *chat) {
     char *text;
     sim_request req;
     if (chat->composer == NULL) {
+        return;
+    }
+    if (chat->peer[0] == '\0') {
+        show_notice(chat->ui, "That number is not valid");
         return;
     }
     text = buffer_text(chat->composer);
@@ -272,6 +283,35 @@ static void ensure_chat_window(Ui *ui, int slot, const char *number) {
     mark_seen(ui, number, 0);
 }
 
+static void bind_embedded_chat(Ui *ui, const char *number) {
+    ChatUi *chat = &ui->chat_ui[0];
+    GtkWidget *view = g_object_get_data(G_OBJECT(ui->main_window), "thread-composer");
+    int i;
+    chat->ui = ui;
+    chat->slot = 0;
+    sim_copy(chat->peer, sizeof chat->peer, number);
+    chat->log = g_object_get_data(G_OBJECT(ui->main_window), "thread-log");
+    chat->counter = g_object_get_data(G_OBJECT(ui->main_window), "thread-counter");
+    if (GTK_IS_TEXT_VIEW(view)) {
+        chat->composer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
+    }
+    chat->window = ui->main_window;
+    chat->shown_sig[0] = '\0';
+    g_mutex_lock(&ui->req_mu);
+    for (i = 0; i < UI_CHATS; i++) {
+        ui->opens[i].open = 0;
+        ui->opens[i].peer[0] = '\0';
+    }
+    sim_copy(ui->opens[0].peer, sizeof ui->opens[0].peer, number);
+    ui->opens[0].open = 1;
+    g_mutex_unlock(&ui->req_mu);
+    window_show_page(ui, "thread");
+    gtk_window_present(GTK_WINDOW(ui->main_window));
+    mark_seen(ui, number, 0);
+    window_see_missed_peer(ui, number);
+    window_refresh_thread(ui);
+}
+
 void open_chat(Ui *ui, const char *number) {
     char norm[SIM_NUM_MAX];
     char kept[SIM_NUM_MAX];
@@ -280,6 +320,11 @@ void open_chat(Ui *ui, const char *number) {
     int i;
     if (!normalize_number(number, norm, sizeof norm)) {
         show_notice(ui, "That number is not valid");
+        return;
+    }
+    single_window_attach(ui);
+    if (window_is_single(ui)) {
+        bind_embedded_chat(ui, norm);
         return;
     }
     kept[0] = '\0';
@@ -350,12 +395,96 @@ static GtkWidget *log_label(const char *text) {
 static void on_play_voicemail(GtkButton *button, gpointer user) {
     Ui *ui = user;
     const char *path = g_object_get_data(G_OBJECT(button), "path");
+    const char *peer = g_object_get_data(G_OBJECT(button), "peer");
+    if (peer != NULL) {
+        mark_seen(ui, peer, 0);
+    }
     if (ui == NULL || ui->io == NULL || ui->io->play_wav == NULL || path == NULL || path[0] == '\0') {
         return;
     }
     if (ui->io->play_wav(ui->io->ctx, path, ui->cfg->playback) != 0) {
         show_notice(ui, "Could not play voicemail");
     }
+}
+
+static void on_row_peer(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user) {
+    const char *peer;
+    (void)n_press;
+    (void)x;
+    (void)y;
+    peer = g_object_get_data(G_OBJECT(gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture))), "peer");
+    if (user != NULL && peer != NULL) {
+        mark_seen(user, peer, 0);
+    }
+}
+
+static void on_missed_row(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user) {
+    int64_t *id;
+    (void)user;
+    (void)n_press;
+    (void)x;
+    (void)y;
+    id = g_object_get_data(G_OBJECT(gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture))), "missed-id");
+    if (id != NULL) {
+        window_see_missed_id(*id);
+    }
+}
+
+static void watch_peer(GtkWidget *widget, Ui *ui, const char *peer) {
+    GtkGesture *click = gtk_gesture_click_new();
+    g_object_set_data_full(G_OBJECT(widget), "peer", g_strdup(peer != NULL ? peer : ""), g_free);
+    g_signal_connect(click, "released", G_CALLBACK(on_row_peer), ui);
+    gtk_widget_add_controller(widget, GTK_EVENT_CONTROLLER(click));
+}
+
+enum { THREAD_MSG = 0, THREAD_MISSED = 1, THREAD_VOICEMAIL = 2 };
+
+typedef struct {
+    int kind;
+    int index;
+} ThreadSlot;
+
+static int voicemail_message_present(const UiChat *chat) {
+    int i;
+    if (chat == NULL) {
+        return 0;
+    }
+    for (i = 0; i < chat->nmsgs; i++) {
+        if (chat->msgs[i].audio[0] != '\0' || sim_eq(chat->msgs[i].body, "Voicemail")) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int thread_model_rows(const UiChat *chat, const store_call *calls, int ncalls, ThreadSlot *out, int max) {
+    int n = 0;
+    int i;
+    int have_vm;
+    if (chat == NULL || out == NULL || max <= 0) {
+        return 0;
+    }
+    for (i = 0; i < chat->nmsgs && n < max; i++) {
+        out[n].kind = THREAD_MSG;
+        out[n].index = i;
+        n++;
+    }
+    have_vm = voicemail_message_present(chat);
+    for (i = 0; i < ncalls && n < max; i++) {
+        if (!numbers_same(calls[i].peer, chat->peer)) {
+            continue;
+        }
+        if (sim_eq(calls[i].result, "missed")) {
+            out[n].kind = THREAD_MISSED;
+            out[n].index = i;
+            n++;
+        } else if (sim_eq(calls[i].result, "voicemail") && !have_vm) {
+            out[n].kind = THREAD_VOICEMAIL;
+            out[n].index = i;
+            n++;
+        }
+    }
+    return n;
 }
 
 static void box_clear(GtkWidget *box) {
@@ -367,13 +496,58 @@ static void box_clear(GtkWidget *box) {
     }
 }
 
+static void append_call_line(GtkWidget *view, Ui *ui, const store_call *call, int missed) {
+    char when[40];
+    char line[180];
+    GtkWidget *lab;
+    format_local(call->started, when, sizeof when);
+    if (missed) {
+        sim_fmt(line, sizeof line, "%s  %s  Missed\nMissed call", when, call->peer);
+    } else {
+        sim_fmt(line, sizeof line, "%s  %s  Voicemail\nVoicemail", when, call->peer);
+    }
+    lab = log_label(line);
+    if (missed) {
+        int64_t *id = g_new(int64_t, 1);
+        GtkGesture *click = gtk_gesture_click_new();
+        *id = call->id;
+        g_object_set_data_full(G_OBJECT(lab), "missed-id", id, g_free);
+        g_signal_connect(click, "released", G_CALLBACK(on_missed_row), ui);
+        gtk_widget_add_controller(lab, GTK_EVENT_CONTROLLER(click));
+    } else {
+        watch_peer(lab, ui, call->peer);
+    }
+    gtk_box_append(GTK_BOX(view), lab);
+}
+
 void fill_log(Ui *ui, GtkWidget *view, const UiChat *chat) {
+    ThreadSlot slots[UI_MSG + UI_CALLS];
+    store_call calls[UI_CALLS];
+    int ncalls = 0;
+    int nslots;
     int i;
+    if (ui != NULL) {
+        g_mutex_lock(&ui->model_mu);
+        ncalls = ui->ncalls;
+        if (ncalls > UI_CALLS) {
+            ncalls = UI_CALLS;
+        }
+        if (ncalls > 0) {
+            memcpy(calls, ui->calls, (size_t)ncalls * sizeof *calls);
+        }
+        g_mutex_unlock(&ui->model_mu);
+    }
+    nslots = thread_model_rows(chat, calls, ncalls, slots, UI_MSG + UI_CALLS);
     box_clear(view);
-    for (i = 0; i < chat->nmsgs; i++) {
+    for (i = 0; i < nslots; i++) {
+        if (slots[i].kind != THREAD_MSG) {
+            append_call_line(view, ui, &calls[slots[i].index], slots[i].kind == THREAD_MISSED);
+            continue;
+        }
+        {
         char when[40];
         char status[32];
-        const store_message *msg = &chat->msgs[i];
+        const store_message *msg = &chat->msgs[slots[i].index];
         const char *who = sim_eq(msg->direction, "out") ? "You" : msg->peer;
         GString *text = g_string_new("");
         GdkTexture *tex = NULL;
@@ -393,7 +567,9 @@ void fill_log(Ui *ui, GtkWidget *view, const UiChat *chat) {
             g_string_printf(text, "%s  %s  %s\nVoicemail", when, who, status);
             gtk_widget_set_valign(play, GTK_ALIGN_END);
             g_object_set_data_full(G_OBJECT(play), "path", g_strdup(msg->audio), g_free);
+            g_object_set_data_full(G_OBJECT(play), "peer", g_strdup(msg->peer), g_free);
             g_signal_connect(play, "clicked", G_CALLBACK(on_play_voicemail), ui);
+            watch_peer(row, ui, msg->peer);
             gtk_box_append(GTK_BOX(row), log_label(text->str));
             gtk_box_append(GTK_BOX(row), play);
             gtk_box_append(GTK_BOX(view), row);
@@ -402,9 +578,109 @@ void fill_log(Ui *ui, GtkWidget *view, const UiChat *chat) {
             gtk_box_append(GTK_BOX(view), log_label(text->str));
         }
         g_string_free(text, TRUE);
+        }
     }
     scroll_log_bottom(view);
     if (g_idle_add(scroll_log_idle, g_object_ref(view)) == 0) {
         g_object_unref(view);
     }
+}
+
+GtkWidget *window_thread_column(Ui *ui) {
+    ChatUi *chat = &ui->chat_ui[0];
+    GtkWidget *box = vbox_new();
+    GtkWidget *composer;
+    GtkWidget *buttons;
+    GtkWidget *name;
+    GtkEventController *keys;
+    GtkEventController *focus;
+    gtk_widget_set_name(box, "thread");
+    chat->ui = ui;
+    chat->slot = 0;
+    chat->shown_sig[0] = '\0';
+    chat->log = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_name(chat->log, "thread");
+    gtk_widget_set_hexpand(chat->log, TRUE);
+    gtk_widget_set_valign(chat->log, GTK_ALIGN_START);
+    chat->counter = gtk_label_new("GSM   units 0   parts 0");
+    gtk_label_set_xalign(GTK_LABEL(chat->counter), 0);
+    composer = gtk_text_view_new();
+    chat->composer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(composer));
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(composer), GTK_WRAP_WORD_CHAR);
+    gtk_widget_set_size_request(composer, -1, 72);
+    name = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(name), "Contact name");
+    buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    {
+        GtkWidget *save = gtk_button_new_with_label("Save name");
+        GtkWidget *call = gtk_button_new_with_label("Call");
+        GtkWidget *del = gtk_button_new_with_label("Delete messages");
+        GtkWidget *picture = gtk_button_new_with_label("Picture");
+        GtkWidget *send = gtk_button_new_with_label("Send");
+        g_object_set_data(G_OBJECT(save), "name", name);
+        g_signal_connect(save, "clicked", G_CALLBACK(on_chat_save_name), chat);
+        g_signal_connect(call, "clicked", G_CALLBACK(on_chat_call), chat);
+        g_signal_connect(del, "clicked", G_CALLBACK(on_chat_delete), chat);
+        g_signal_connect(picture, "clicked", G_CALLBACK(on_chat_picture), chat);
+        g_signal_connect(send, "clicked", G_CALLBACK(on_chat_send), chat);
+        gtk_box_append(GTK_BOX(buttons), name);
+        gtk_box_append(GTK_BOX(buttons), save);
+        gtk_box_append(GTK_BOX(buttons), call);
+        gtk_box_append(GTK_BOX(buttons), del);
+        gtk_box_append(GTK_BOX(buttons), picture);
+        gtk_box_append(GTK_BOX(buttons), send);
+    }
+    gtk_box_append(GTK_BOX(box), scrolled(chat->log));
+    gtk_box_append(GTK_BOX(box), chat->counter);
+    gtk_box_append(GTK_BOX(box), composer);
+    gtk_box_append(GTK_BOX(box), buttons);
+    keys = gtk_event_controller_key_new();
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(on_composer_key), chat);
+    gtk_widget_add_controller(composer, keys);
+    focus = gtk_event_controller_focus_new();
+    g_signal_connect(focus, "enter", G_CALLBACK(on_chat_focus), chat);
+    g_signal_connect(focus, "leave", G_CALLBACK(on_chat_leave), chat);
+    gtk_widget_add_controller(box, focus);
+    g_signal_connect(chat->composer, "changed", G_CALLBACK(on_compose_changed), chat);
+    g_object_set_data(G_OBJECT(ui->main_window), "thread-log", chat->log);
+    g_object_set_data(G_OBJECT(ui->main_window), "thread-counter", chat->counter);
+    g_object_set_data(G_OBJECT(ui->main_window), "thread-composer", composer);
+    chat->window = ui->main_window;
+    return box;
+}
+
+void window_refresh_thread(Ui *ui) {
+    static unsigned last_sig;
+    static char last_peer[SIM_NUM_MAX];
+    ChatUi *chat;
+    UiChat *copy;
+    unsigned sig;
+    int force = 0;
+    if (ui == NULL || !window_is_single(ui)) {
+        return;
+    }
+    chat = &ui->chat_ui[0];
+    if (chat->log == NULL || chat->peer[0] == '\0') {
+        return;
+    }
+    g_mutex_lock(&ui->model_mu);
+    sig = calls_signature(ui->calls, ui->ncalls);
+    g_mutex_unlock(&ui->model_mu);
+    if (!sim_eq(last_peer, chat->peer)) {
+        force = 1;
+        sim_copy(last_peer, sizeof last_peer, chat->peer);
+    }
+    if (!force && sig == last_sig) {
+        return;
+    }
+    last_sig = sig;
+    copy = g_new(UiChat, 1);
+    g_mutex_lock(&ui->model_mu);
+    *copy = ui->chats[0];
+    g_mutex_unlock(&ui->model_mu);
+    if (copy->peer[0] == '\0') {
+        sim_copy(copy->peer, sizeof copy->peer, chat->peer);
+    }
+    fill_log(ui, chat->log, copy);
+    g_free(copy);
 }

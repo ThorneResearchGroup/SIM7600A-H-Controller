@@ -40,6 +40,8 @@ typedef struct {
     char tls_cert[SIM_PATH_MAX];
     char tls_key[SIM_PATH_MAX];
     char mailbox[SIM_NUM_MAX];
+    int voicemail_local;
+    int ring_seconds;
     char mmsc[256];
     char mms_proxy[128];
     char data_dir[SIM_PATH_MAX];
@@ -55,6 +57,8 @@ sim_status config_parse(app_config *cfg, const char *text);
 sim_status config_format(const app_config *cfg, char *out, size_t out_n);
 sim_status config_load(app_config *cfg, const platform *io, const char *path);
 sim_status config_save(const app_config *cfg, const platform *io);
+int voicemail_ring_seconds(const app_config *cfg);
+int voicemail_local_on(const app_config *cfg);
 const char *audio_device_name(const char *configured);
 int audio_source_is_monitor(const char *name);
 int audio_capture_source(const char *configured, const char *default_source, const char *const *sources, int count,

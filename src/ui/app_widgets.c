@@ -435,3 +435,291 @@ GtkWidget *tls_row(Ui *ui, const char *name, GtkWidget *entry, const char *tls_n
     gtk_box_append(GTK_BOX(row), button);
     return row;
 }
+
+void window_mount_calls(Ui *ui);
+GtkWidget *window_thread_column(Ui *ui);
+void window_refresh_thread(Ui *ui);
+void refresh_forward_owners(Ui *ui);
+
+__attribute__((weak)) void *call_panel_widget(void *ui) {
+    (void)ui;
+    return NULL;
+}
+
+__attribute__((weak)) void attach_raw_page(void *box) {
+    (void)box;
+}
+
+static int64_t g_seen_missed[256];
+static int g_seen_n;
+static unsigned g_seen_gen;
+
+static int missed_is_seen(int64_t id) {
+    int i;
+    for (i = 0; i < g_seen_n; i++) {
+        if (g_seen_missed[i] == id) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+unsigned window_missed_gen(void) {
+    return g_seen_gen;
+}
+
+void window_see_missed_id(int64_t id) {
+    if (id <= 0 || missed_is_seen(id)) {
+        return;
+    }
+    if (g_seen_n >= (int)(sizeof g_seen_missed / sizeof g_seen_missed[0])) {
+        g_seen_n = 0;
+    }
+    g_seen_missed[g_seen_n++] = id;
+    g_seen_gen++;
+}
+
+void window_see_missed_peer(Ui *ui, const char *peer) {
+    int64_t ids[UI_CALLS];
+    int n = 0;
+    int i;
+    if (ui == NULL || peer == NULL || peer[0] == '\0') {
+        return;
+    }
+    g_mutex_lock(&ui->model_mu);
+    for (i = 0; i < ui->ncalls && n < UI_CALLS; i++) {
+        if (sim_eq(ui->calls[i].result, "missed") && numbers_same(ui->calls[i].peer, peer)) {
+            ids[n++] = ui->calls[i].id;
+        }
+    }
+    g_mutex_unlock(&ui->model_mu);
+    for (i = 0; i < n; i++) {
+        window_see_missed_id(ids[i]);
+    }
+}
+
+int window_missed_unseen(Ui *ui, const char *peer) {
+    int n = 0;
+    int i;
+    if (ui == NULL || peer == NULL) {
+        return 0;
+    }
+    g_mutex_lock(&ui->model_mu);
+    for (i = 0; i < ui->ncalls; i++) {
+        if (!sim_eq(ui->calls[i].result, "missed") || !numbers_same(ui->calls[i].peer, peer)) {
+            continue;
+        }
+        if (!missed_is_seen(ui->calls[i].id)) {
+            n++;
+        }
+    }
+    g_mutex_unlock(&ui->model_mu);
+    return n;
+}
+
+int window_is_single(const Ui *ui) {
+    if (ui == NULL || ui->main_window == NULL) {
+        return 0;
+    }
+    return g_object_get_data(G_OBJECT(ui->main_window), "single-window") != NULL;
+}
+
+static GtkStack *window_stack(const Ui *ui) {
+    if (!window_is_single(ui)) {
+        return NULL;
+    }
+    return g_object_get_data(G_OBJECT(ui->main_window), "window-stack");
+}
+
+void window_show_page(Ui *ui, const char *name) {
+    GtkStack *stack = window_stack(ui);
+    if (stack == NULL || name == NULL || gtk_stack_get_child_by_name(stack, name) == NULL) {
+        return;
+    }
+    gtk_stack_set_visible_child_name(stack, name);
+}
+
+void window_set_page(Ui *ui, const char *name, GtkWidget *child) {
+    GtkStack *stack = window_stack(ui);
+    if (stack == NULL || name == NULL || child == NULL) {
+        return;
+    }
+    if (gtk_stack_get_child_by_name(stack, name) == NULL) {
+        gtk_stack_add_named(stack, child, name);
+    }
+    gtk_stack_set_visible_child_name(stack, name);
+}
+
+static void reparent_box(GtkWidget *child, GtkWidget *box) {
+    GtkWidget *old;
+    if (child == NULL || box == NULL) {
+        return;
+    }
+    old = gtk_widget_get_parent(child);
+    if (old == box) {
+        return;
+    }
+    if (old != NULL) {
+        gtk_widget_unparent(child);
+    }
+    gtk_box_append(GTK_BOX(box), child);
+}
+
+static int note_is_on(const char *text) {
+    return text != NULL && text[0] == 'o' && text[1] == 'n' && (text[2] == '\0' || text[2] == ' ');
+}
+
+static int text_keeps_banner(const char *text) {
+    if (text == NULL || text[0] == '\0') {
+        return 0;
+    }
+    return sim_has(text, "Empty store") || sim_has(text, "Modem missing") || sim_has(text, "modem missing") ||
+           sim_has(text, "Service is not running") || sim_has(text, "service down");
+}
+
+static void extend_status(Ui *ui) {
+    const char *cur;
+    char next[768];
+    char extra[768];
+    const char *svc;
+    if (ui == NULL || ui->status_label == NULL) {
+        return;
+    }
+    cur = gtk_label_get_text(GTK_LABEL(ui->status_label));
+    if (cur != NULL && (sim_has(cur, "service connected") || sim_has(cur, "service down"))) {
+        return;
+    }
+    svc = ui->info.connected ? "service connected" : "service down";
+    sim_fmt(next, sizeof next, "%s    %s", cur != NULL ? cur : "", svc);
+    if (note_is_on(ui->fwd_note[0])) {
+        sim_fmt(extra, sizeof extra, "%s    Unconditional forwarding is on", next);
+        sim_copy(next, sizeof next, extra);
+    }
+    if (sim_has(ui->notice, "Voicemail recorder unavailable") || sim_has(ui->info.error, "Voicemail recorder unavailable") ||
+        sim_has(ui->info.unsupported, "Voicemail recorder unavailable")) {
+        sim_fmt(extra, sizeof extra, "%s    Voicemail recorder unavailable", next);
+        sim_copy(next, sizeof next, extra);
+    }
+    gtk_label_set_text(GTK_LABEL(ui->status_label), next);
+}
+
+static void keep_banner(Ui *ui) {
+    if (ui == NULL || ui->banner == NULL) {
+        return;
+    }
+    if (!ui->info.connected || text_keeps_banner(ui->info.error) || text_keeps_banner(ui->notice)) {
+        gtk_widget_set_visible(ui->banner, TRUE);
+    }
+}
+
+void single_window_attach(void *ui) {
+    Ui *u = ui;
+    GtkWidget *root;
+    GtkWidget *paned;
+    GtkWidget *calls_pane;
+    GtkWidget *raw;
+    GtkWidget *search_scroll;
+    GtkStack *stack;
+    GtkWidget *thread;
+    void *panel;
+    if (u == NULL || u->main_window == NULL || u->contacts_list == NULL || u->status_label == NULL) {
+        return;
+    }
+    if (g_object_get_data(G_OBJECT(u->main_window), "single-window") != NULL) {
+        return;
+    }
+    if (u->banner != NULL && gtk_widget_get_parent(u->banner) != NULL) {
+        gtk_widget_unparent(u->banner);
+    }
+    if (u->status_label != NULL && gtk_widget_get_parent(u->status_label) != NULL) {
+        gtk_widget_unparent(u->status_label);
+    }
+    if (u->pause_label != NULL && gtk_widget_get_parent(u->pause_label) != NULL) {
+        gtk_widget_unparent(u->pause_label);
+    }
+    if (u->search_entry != NULL && gtk_widget_get_parent(u->search_entry) != NULL) {
+        gtk_widget_unparent(u->search_entry);
+    }
+    if (gtk_widget_get_parent(u->contacts_list) != NULL) {
+        gtk_widget_unparent(u->contacts_list);
+    }
+    if (u->notice_label != NULL && gtk_widget_get_parent(u->notice_label) != NULL) {
+        gtk_widget_unparent(u->notice_label);
+    }
+    root = vbox_new();
+    gtk_widget_set_name(root, "single-window");
+    reparent_box(u->banner, root);
+    reparent_box(u->status_label, root);
+    reparent_box(u->pause_label, root);
+    reparent_box(u->search_entry, root);
+#if GTK_CHECK_VERSION(4, 10, 0)
+    if (u->search_entry != NULL) {
+        gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(u->search_entry), "Search contacts and messages");
+    }
+#endif
+    stack = GTK_STACK(gtk_stack_new());
+    gtk_widget_set_vexpand(GTK_WIDGET(stack), TRUE);
+    gtk_widget_set_hexpand(GTK_WIDGET(stack), TRUE);
+    thread = window_thread_column(u);
+    gtk_stack_add_named(stack, thread, "thread");
+    paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_paned_set_start_child(GTK_PANED(paned), scrolled(u->contacts_list));
+    gtk_paned_set_end_child(GTK_PANED(paned), GTK_WIDGET(stack));
+    gtk_paned_set_resize_start_child(GTK_PANED(paned), FALSE);
+    gtk_paned_set_shrink_start_child(GTK_PANED(paned), FALSE);
+    gtk_paned_set_resize_end_child(GTK_PANED(paned), TRUE);
+    gtk_widget_set_vexpand(paned, TRUE);
+    gtk_box_append(GTK_BOX(root), paned);
+    calls_pane = vbox_new();
+    gtk_widget_set_name(calls_pane, "calls");
+    g_object_set_data(G_OBJECT(u->main_window), "calls-pane", calls_pane);
+    g_object_set_data(G_OBJECT(u->main_window), "window-stack", stack);
+    gtk_box_append(GTK_BOX(root), calls_pane);
+    if (u->search_list == NULL) {
+        u->search_list = gtk_list_box_new();
+    } else if (gtk_widget_get_parent(u->search_list) != NULL) {
+        gtk_widget_unparent(u->search_list);
+    }
+    search_scroll = scrolled(u->search_list);
+    gtk_widget_set_visible(search_scroll, FALSE);
+    gtk_widget_set_size_request(search_scroll, -1, 120);
+    gtk_box_append(GTK_BOX(root), search_scroll);
+    reparent_box(u->notice_label, root);
+    raw = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_name(raw, "raw-page");
+    attach_raw_page(raw);
+    gtk_box_append(GTK_BOX(root), raw);
+    panel = call_panel_widget(u);
+    if (panel != NULL) {
+        gtk_box_append(GTK_BOX(root), GTK_WIDGET(panel));
+    }
+    window_mount_calls(u);
+    g_object_set_data(G_OBJECT(u->main_window), "single-window", u->main_window);
+    gtk_window_set_child(GTK_WINDOW(u->main_window), root);
+    if (u->cfg != NULL && u->cfg->window_w <= 320) {
+        gtk_window_set_default_size(GTK_WINDOW(u->main_window), 980, 700);
+    }
+}
+
+void window_refresh_chrome(Ui *ui) {
+    static int forwards_queried;
+    GtkWidget *search_parent;
+    single_window_attach(ui);
+    if (ui == NULL) {
+        return;
+    }
+    extend_status(ui);
+    keep_banner(ui);
+    refresh_forward_owners(ui);
+    if (!forwards_queried && ui->info.connected) {
+        forwards_queried = 1;
+        query_forwards(ui);
+    }
+    if (ui->search_list != NULL) {
+        search_parent = gtk_widget_get_parent(ui->search_list);
+        if (search_parent != NULL) {
+            gtk_widget_set_visible(search_parent, ui->search_on);
+        }
+    }
+    window_refresh_thread(ui);
+}

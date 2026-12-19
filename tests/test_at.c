@@ -4,6 +4,9 @@
 
 #include "sim7600/alloc.h"
 #include "sim7600/at.h"
+#include "sim7600/modem.h"
+
+sim_status manual_family(const char *family, const char *text, int confirmed, char *out, size_t n);
 
 typedef struct {
     int64_t now;
@@ -599,6 +602,98 @@ static void test_at_timeouts_and_io(void **state) {
     at_close(at);
 }
 
+static void test_manual_family(void **state) {
+    static const struct {
+        const char *family;
+        const char *command;
+    } rows[] = {
+        {"stk", "AT+STK?"},
+        {"filesystem", "AT+FSLS"},
+        {"tts", "AT+CTTS?"},
+        {"record", "AT+CREC?"},
+        {"ssl", "AT+CSSLCFG?"},
+        {"sleep", "AT+CSCLK?"},
+        {"band", "AT+CNBP?"},
+        {"network", "AT+CNMP?"},
+        {"clock", "AT+CCLK?"},
+        {"firmware", "AT+CGMR"},
+    };
+    static const char *danger[] = {"AT+CRESET", "AT+CMGD=1", "AT+FSDEL=a", "AT+FSRMDIR=a", "AT+CPIN=\"0000\",\"1234\"",
+                                   "AT+CPWD=\"SC\",\"0000\",\"1234\""};
+    char out[SIM_CMD_LEN];
+    char again[SIM_CMD_LEN];
+    char via[64];
+    sim_status st;
+    size_t i;
+    (void)state;
+    assert_int_equal(manual_family("stk", NULL, 0, NULL, 8), SIM_ERR);
+    assert_int_equal(manual_family("stk", NULL, 0, out, 0), SIM_ERR);
+    for (i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        assert_int_equal(manual_family(rows[i].family, NULL, 0, out, sizeof out), SIM_OK);
+        assert_string_equal(out, rows[i].command);
+        assert_null(strstr(out, "CGMM"));
+        assert_int_equal(manual_family(rows[i].family, "", 0, out, sizeof out), SIM_OK);
+        assert_string_equal(out, rows[i].command);
+    }
+    assert_int_equal(manual_family("firmware", "AT+CGMR", 0, out, sizeof out), SIM_OK);
+    assert_string_equal(out, "AT+CGMR");
+    assert_int_equal(manual_family("firmware", "AT+CGMM", 1, out, sizeof out), SIM_DENIED);
+    assert_string_equal(out, "");
+    assert_int_equal(manual_family("dual-sim", "AT+CRESET", 1, out, sizeof out), SIM_UNSUPPORTED);
+    assert_string_equal(out, "");
+    assert_int_equal(manual_family("mqtt", NULL, 0, out, sizeof out), SIM_UNSUPPORTED);
+    assert_int_equal(manual_family(NULL, NULL, 0, out, sizeof out), SIM_UNSUPPORTED);
+    st = manual_family("stk", "AT+CRESET", 0, out, sizeof out);
+    assert_int_equal(st, SIM_CONFIRM);
+    assert_int_equal(st == SIM_OK, 0);
+    assert_string_equal(out, "AT+CRESET");
+    assert_int_equal(manual_family("stk", "AT+CRESET", 1, again, sizeof again), SIM_OK);
+    assert_string_equal(again, out);
+    assert_int_equal(manual_family("stk", "AT+CRESET", 2, out, sizeof out), SIM_CONFIRM);
+    assert_string_equal(out, "AT+CRESET");
+    for (i = 0; i < sizeof danger / sizeof danger[0]; i++) {
+        assert_int_equal(manual_family("filesystem", danger[i], 0, out, sizeof out), SIM_CONFIRM);
+        assert_string_equal(out, danger[i]);
+        assert_int_equal(manual_family("filesystem", danger[i], 1, again, sizeof again), SIM_OK);
+        assert_string_equal(again, danger[i]);
+    }
+    assert_int_equal(manual_family("stk", "AT+STK=1", 0, out, sizeof out), SIM_OK);
+    assert_string_equal(out, "AT+STK=1");
+    assert_int_equal(manual_family("stk", "AT+STGI", 0, out, sizeof out), SIM_OK);
+    assert_int_equal(manual_family("filesystem", "AT+CFTRANRX", 0, out, sizeof out), SIM_OK);
+    assert_int_equal(manual_family("tts", "AT+CDTAM=1", 0, out, sizeof out), SIM_OK);
+    assert_int_equal(manual_family("record", "AT+CREC?", 0, out, sizeof out), SIM_OK);
+    assert_int_equal(manual_family("ssl", "AT+CCHSSLCFG?", 0, out, sizeof out), SIM_OK);
+    assert_int_equal(manual_family("sleep", "AT+CSCLK=0", 0, out, sizeof out), SIM_OK);
+    assert_int_equal(manual_family("band", "AT+CNBP?", 0, out, sizeof out), SIM_OK);
+    assert_int_equal(manual_family("stk", "AT+NOPE", 0, out, sizeof out), SIM_DENIED);
+    assert_int_equal(manual_family("stk", "nope", 0, out, sizeof out), SIM_DENIED);
+    assert_int_equal(manual_family("stk", "AT\r", 0, out, sizeof out), SIM_DENIED);
+    assert_int_equal(manual_family("stk", "AT\n", 0, out, sizeof out), SIM_DENIED);
+    assert_int_equal(manual_family("stk", "AT;", 0, out, sizeof out), SIM_DENIED);
+    assert_int_equal(manual_family("stk", NULL, 0, out, 1), SIM_ERR);
+    assert_int_equal(cnmp_command(38, via, sizeof via), SIM_OK);
+    assert_int_equal(manual_family("network", "38", 0, out, sizeof out), SIM_OK);
+    assert_string_equal(out, via);
+    assert_int_equal(manual_family("network", "AT+CNMP?", 0, out, sizeof out), SIM_OK);
+    assert_string_equal(out, "AT+CNMP?");
+    assert_int_equal(manual_family("network", "AT+CNMP=14", 1, out, sizeof out), SIM_OK);
+    assert_string_equal(out, "AT+CNMP=14");
+    assert_int_equal(manual_family("network", "7", 0, out, sizeof out), SIM_DENIED);
+    assert_int_equal(manual_family("network", "AT+CNMP=", 0, out, sizeof out), SIM_DENIED);
+    assert_int_equal(manual_family("network", "AT+CRESET", 0, out, sizeof out), SIM_CONFIRM);
+    assert_int_equal(manual_family("network", "AT+CRESET;", 0, out, sizeof out), SIM_DENIED);
+    assert_int_equal(manual_family("clock", "AT+CCLK?", 0, out, sizeof out), SIM_OK);
+    assert_string_equal(out, "AT+CCLK?");
+    assert_int_equal(manual_family("clock", "+CCLK: \"24/12/05,12:00:00-20\"", 0, out, sizeof out), SIM_OK);
+    assert_string_equal(out, "AT+CCLK?");
+    assert_int_equal(manual_family("clock", "+CCLK: bad", 0, out, sizeof out), SIM_ERR);
+    assert_int_equal(manual_family("clock", "AT+CRESET", 1, out, sizeof out), SIM_OK);
+    assert_string_equal(out, "AT+CRESET");
+    assert_int_equal(manual_family("clock", "AT+CRESET;", 0, out, sizeof out), SIM_DENIED);
+    assert_int_equal(manual_family("clock", "AT+NOPE", 0, out, sizeof out), SIM_DENIED);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_at_lifecycle),
@@ -606,6 +701,7 @@ int main(void) {
         cmocka_unit_test(test_at_cme_and_urc),
         cmocka_unit_test(test_at_prompt_payload_transparent),
         cmocka_unit_test(test_at_timeouts_and_io),
+        cmocka_unit_test(test_manual_family),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

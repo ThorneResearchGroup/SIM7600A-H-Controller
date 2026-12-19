@@ -98,7 +98,7 @@ sim_status ccfc_command(int reason, int mode, const char *number, char *out, siz
     if (out == NULL || n == 0) {
         return SIM_ERR;
     }
-    if (reason < 0 || reason > 2) {
+    if (reason < 0 || reason > 3) {
         return SIM_DENIED;
     }
     if (mode == 0 || mode == 2) {

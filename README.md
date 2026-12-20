@@ -51,6 +51,8 @@ Do not run it as root. A second launch raises the existing window.
 
 If the service is not running, the window shows `Service is not running` and Retry. The daemon does not run `mmcli --inhibit-device`. ModemManager keeps the modem. Voice calls and the AT command path run in the daemon.
 
+A window on another computer uses the same password. Set that password from This computer, then choose Remote, enter the HAT's IP, and connect. The daemon serves the messenger API on port 53760.
+
 `--port` and `--baud` override the saved configuration for one launch. The port string must fit in the saved port field.
 
 ## Files

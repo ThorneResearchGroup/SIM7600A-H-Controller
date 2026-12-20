@@ -13,6 +13,7 @@
 #define MESSENGER_STATE_DIR "/var/lib/sim7600-messenger"
 #define MESSENGER_CONFIG_DIR "/etc/sim7600-messenger"
 #define MESSENGER_LOCK_PATH "/run/sim7600-messenger.lock"
+#define MESSENGER_REMOTE_PORT 53760
 
 #define SOCKF_UDP 1
 #define SOCKF_LISTEN 2
@@ -160,6 +161,7 @@ typedef struct {
     int learned_proxy;
     int learned_mailbox;
     unsigned carrier_gen;
+    int remote_windows;
 } session_info;
 
 typedef struct session session;
@@ -204,6 +206,31 @@ void messenger_service_free(messenger_service *svc);
 int messenger_service_bind(messenger_service *svc, void *bus);
 int messenger_introspect_ok(const char *xml);
 void messenger_service_pump(messenger_service *svc);
+void messenger_service_set_config(messenger_service *svc, const char *dir);
+int messenger_service_add_remote(messenger_service *svc, void *bus);
+void *messenger_service_remote_bus(messenger_service *svc, int index);
+int messenger_service_remote_windows(messenger_service *svc);
+
+void remote_listen_install(void (*boot)(messenger_service *svc, const char *dir), void (*shutdown_fn)(void));
+void remote_listen_boot(messenger_service *svc, const char *dir);
+void remote_listen_close(void);
+int remote_gate_has(const char *dir);
+int remote_gate_save(const char *dir, const char *password);
+int remote_gate_check(const char *dir, const char *password);
+int remote_gate_pin_load(const char *dir, const char *ip, char *pem, size_t n);
+int remote_gate_pin_save(const char *dir, const char *ip, const char *pem);
+void call_owner_claim(session *s, void *conn, int remote);
+void call_owner_clear(session *s);
+int call_owner_is_remote(const session *s);
+void *call_owner_conn(const session *s);
+int call_owner_allows(const session *s, void *conn, int from_remote, int any_remote, int kind, int call_state,
+                      int answered);
+int call_owner_begin_vmute(session *s);
+int call_owner_end_vmute(session *s);
+void call_owner_set_down(void (*fn)(session *sess, const void *bytes, size_t len));
+void call_owner_down(session *s, const void *frame, size_t n);
+int call_owner_push_up(session *s, const void *frame, size_t n);
+int call_owner_take_up(session *s, void *dst, size_t n);
 
 void *messenger_bus_open(void);
 int messengerd_main(int argc, char **argv);
@@ -231,5 +258,14 @@ sim_status messenger_payload(messenger_client *c, char **data, size_t *len);
 sim_status messenger_socket_log(messenger_client *c, char **data, size_t *len);
 sim_status messenger_read_blob(messenger_client *c, int64_t id, unsigned char **data, size_t *len, char *err,
                                size_t err_n);
+messenger_client *messenger_client_remote(const char *ip, const char *password, const char *config_dir);
+int messenger_password_save(messenger_client *c, const char *password);
+int messenger_client_is_remote(const messenger_client *c);
+int messenger_client_owns_call(const messenger_client *c);
+void messenger_client_note_request(messenger_client *c, int kind, int status);
+void messenger_client_note_event(messenger_client *c, const session_event *ev);
+int messenger_pcm_send(messenger_client *c, const void *frame, size_t n);
+int messenger_pcm_take(messenger_client *c, void *dst, size_t n);
+void messenger_client_pcm_push(messenger_client *c, const void *frame, size_t n);
 
 #endif

@@ -650,3 +650,39 @@ void show_puk(Ui *ui, int attempts) {
     gtk_widget_set_visible(ui->puk_window, TRUE);
     gtk_window_present(GTK_WINDOW(ui->puk_window));
 }
+
+void pump_remote_audio(Ui *ui) {
+    unsigned char frame[320];
+    static int open;
+    const char *play = "";
+    const char *cap = "";
+    if (ui == NULL || ui->client == NULL || ui->io == NULL || !messenger_client_is_remote(ui->client)) {
+        return;
+    }
+    if (!messenger_client_owns_call(ui->client)) {
+        if (open && ui->io->pcm_close != NULL) {
+            ui->io->pcm_close(ui->io->ctx);
+        }
+        open = 0;
+        return;
+    }
+    if (ui->cfg != NULL) {
+        play = ui->cfg->playback;
+        cap = ui->cfg->capture;
+    }
+    if (!open && ui->io->pcm_open != NULL && ui->io->pcm_open(ui->io->ctx, play, cap, 8000) == 0) {
+        open = 1;
+    }
+    while (messenger_pcm_take(ui->client, frame, sizeof frame) == 1) {
+        if (ui->io->pcm_write != NULL) {
+            (void)ui->io->pcm_write(ui->io->ctx, frame, sizeof frame);
+        }
+    }
+    if (open && ui->io->pcm_read != NULL) {
+        unsigned char mic[320];
+        int got = ui->io->pcm_read(ui->io->ctx, mic, sizeof mic);
+        if (got == (int)sizeof mic) {
+            (void)messenger_pcm_send(ui->client, mic, sizeof mic);
+        }
+    }
+}

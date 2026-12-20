@@ -2,6 +2,8 @@
 
 #include "app_internal.h"
 
+#include <unistd.h>
+
 void single_window_attach(void *ui);
 int window_is_single(const Ui *ui);
 void window_show_page(Ui *ui, const char *name);
@@ -399,7 +401,32 @@ static void on_play_voicemail(GtkButton *button, gpointer user) {
     if (peer != NULL) {
         mark_seen(ui, peer, 0);
     }
-    if (ui == NULL || ui->io == NULL || ui->io->play_wav == NULL || path == NULL || path[0] == '\0') {
+    if (ui == NULL || ui->io == NULL || ui->io->play_wav == NULL) {
+        return;
+    }
+    {
+        int64_t *blob = g_object_get_data(G_OBJECT(button), "blob");
+        if (blob != NULL && ui->client != NULL && messenger_client_is_remote(ui->client)) {
+            unsigned char *data = NULL;
+            size_t n = 0;
+            char err[80];
+            char *tmp = NULL;
+            GError *file_err = NULL;
+            if (messenger_read_blob(ui->client, *blob, &data, &n, err, sizeof err) == SIM_OK && data != NULL &&
+                g_file_open_tmp("sim7600-vmXXXXXX.wav", &tmp, &file_err) >= 0 &&
+                g_file_set_contents(tmp, (const char *)data, (gssize)n, &file_err)) {
+                if (ui->io->play_wav(ui->io->ctx, tmp, ui->cfg->playback) != 0) {
+                    show_notice(ui, "Could not play voicemail");
+                }
+                unlink(tmp);
+            }
+            g_clear_error(&file_err);
+            g_free(tmp);
+            g_free(data);
+            return;
+        }
+    }
+    if (path == NULL || path[0] == '\0') {
         return;
     }
     if (ui->io->play_wav(ui->io->ctx, path, ui->cfg->playback) != 0) {
@@ -555,8 +582,22 @@ void fill_log(Ui *ui, GtkWidget *view, const UiChat *chat) {
         format_local(msg->created, when, sizeof when);
         title_word(msg->status, status, sizeof status);
         if (msg->image[0] != '\0') {
-            tex = gdk_texture_new_from_filename(msg->image, &load_err);
-            g_clear_error(&load_err);
+            if (ui != NULL && ui->client != NULL && messenger_client_is_remote(ui->client)) {
+                unsigned char *blob = NULL;
+                size_t blob_n = 0;
+                char blob_err[80];
+                if (messenger_read_blob(ui->client, msg->id, &blob, &blob_n, blob_err, sizeof blob_err) == SIM_OK &&
+                    blob != NULL) {
+                    GBytes *bytes = g_bytes_new_take(blob, blob_n);
+                    tex = gdk_texture_new_from_bytes(bytes, &load_err);
+                    g_bytes_unref(bytes);
+                    g_clear_error(&load_err);
+                }
+            }
+            if (tex == NULL) {
+                tex = gdk_texture_new_from_filename(msg->image, &load_err);
+                g_clear_error(&load_err);
+            }
         }
         if (tex != NULL) {
             append_photo_row(ui, view, msg, tex, when, status);
@@ -568,6 +609,11 @@ void fill_log(Ui *ui, GtkWidget *view, const UiChat *chat) {
             gtk_widget_set_valign(play, GTK_ALIGN_END);
             g_object_set_data_full(G_OBJECT(play), "path", g_strdup(msg->audio), g_free);
             g_object_set_data_full(G_OBJECT(play), "peer", g_strdup(msg->peer), g_free);
+            if (ui != NULL && ui->client != NULL && messenger_client_is_remote(ui->client)) {
+                int64_t *id = g_new(int64_t, 1);
+                *id = msg->id;
+                g_object_set_data_full(G_OBJECT(play), "blob", id, g_free);
+            }
             g_signal_connect(play, "clicked", G_CALLBACK(on_play_voicemail), ui);
             watch_peer(row, ui, msg->peer);
             gtk_box_append(GTK_BOX(row), log_label(text->str));

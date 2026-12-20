@@ -157,6 +157,9 @@ static void note_chime(Ui *ui, const session_event *ev) {
         return;
     }
     if (ev->kind == EV_CALL && ev->n1 == 1) {
+        if (ui->info.remote_windows > 0 && (ui->client == NULL || !messenger_client_is_remote(ui->client))) {
+            return;
+        }
         if (!ui->ring_chimed) {
             play_chime(ui);
             ui->ring_chimed = 1;
@@ -661,6 +664,29 @@ static void capture_payload(Ui *ui, const session_event *ev) {
     g_free(payload);
 }
 
+static int client_busy;
+
+void app_replace_client(Ui *ui, messenger_client *next) {
+    messenger_client *old = NULL;
+    if (ui == NULL) {
+        return;
+    }
+    for (;;) {
+        g_mutex_lock(&ui->req_mu);
+        if (!client_busy) {
+            old = ui->client;
+            ui->client = next;
+            g_mutex_unlock(&ui->req_mu);
+            break;
+        }
+        g_mutex_unlock(&ui->req_mu);
+        g_usleep(2000);
+    }
+    if (old != NULL && old != next) {
+        messenger_client_free(old);
+    }
+}
+
 static int pump_session(Ui *ui, int rounds) {
     int i;
     int quit = 0;
@@ -669,6 +695,7 @@ static int pump_session(Ui *ui, int rounds) {
         if (ui->client == NULL || messenger_poll(ui->client, &ev) != 1) {
             break;
         }
+        messenger_client_note_event(ui->client, &ev);
         capture_payload(ui, &ev);
         queue_event(ui, &ev);
         if (ev.kind == EV_QUIT) {
@@ -807,6 +834,8 @@ static void publish_model(Ui *ui) {
     g_free(msgs);
 }
 
+void pump_remote_audio(Ui *ui);
+
 static gpointer worker_main(gpointer user) {
     Ui *ui = user;
     for (;;) {
@@ -815,6 +844,9 @@ static gpointer worker_main(gpointer user) {
         int have_cfg = 0;
         int have_req = 0;
         int quit;
+        g_mutex_lock(&ui->req_mu);
+        client_busy = 1;
+        g_mutex_unlock(&ui->req_mu);
         g_mutex_lock(&ui->req_mu);
         if (ui->cfg_dirty) {
             cfg = *ui->cfg;
@@ -829,6 +861,7 @@ static gpointer worker_main(gpointer user) {
         if (have_req && ui->client != NULL) {
             char err[160];
             sim_status st = messenger_request(ui->client, &req, err, sizeof err);
+            messenger_client_note_request(ui->client, req.kind, (int)st);
             if (st == SIM_BUSY) {
                 session_info info;
                 unsigned rev = 0;
@@ -839,8 +872,10 @@ static gpointer worker_main(gpointer user) {
             }
         }
         quit |= pump_session(ui, 4);
+        pump_remote_audio(ui);
         publish_model(ui);
         g_mutex_lock(&ui->req_mu);
+        client_busy = 0;
         quit = quit || ui->quit_posted || ui->closing;
         g_mutex_unlock(&ui->req_mu);
         if (quit) {
@@ -859,6 +894,8 @@ static gpointer worker_main(gpointer user) {
 const char *k_pause_text =
     "Transparent mode seizes the AT port. Send +++ to leave it. "
     "SMS, calls, data-mode changes, GNSS, USSD, HTTP, FTP, and mail stay paused until then.";
+
+void connect_choice_attach(Ui *ui, GtkWidget *box);
 
 static void build_main(Ui *ui) {
     GtkWidget *box;
@@ -925,6 +962,7 @@ static void build_main(Ui *ui) {
     gtk_window_set_titlebar(GTK_WINDOW(ui->main_window), header);
 
     box = vbox_new();
+    connect_choice_attach(ui, box);
     ui->banner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     ui->banner_label = gtk_label_new(MESSENGER_DOWN);
     retry = gtk_button_new_with_label("Retry");
@@ -981,7 +1019,6 @@ static void on_activate(GtkApplication *app, gpointer user) {
         ui->started = 1;
         ui->volume_sent = ui->cfg->volume;
         ui->audio_sent = ui->cfg->audio_pi;
-        ui->client = messenger_client_new();
         ui->bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
         if (ui->bus != NULL) {
             ui->action_sub = g_dbus_connection_signal_subscribe(

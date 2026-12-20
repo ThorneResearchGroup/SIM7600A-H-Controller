@@ -18,6 +18,25 @@
 
 static volatile sig_atomic_t g_stop;
 static volatile sig_atomic_t g_running;
+static void (*g_remote_boot)(messenger_service *svc, const char *dir);
+static void (*g_remote_close)(void);
+
+void remote_listen_install(void (*boot)(messenger_service *svc, const char *dir), void (*shutdown_fn)(void)) {
+    g_remote_boot = boot;
+    g_remote_close = shutdown_fn;
+}
+
+void remote_listen_boot(messenger_service *svc, const char *dir) {
+    if (g_remote_boot != NULL) {
+        g_remote_boot(svc, dir);
+    }
+}
+
+void remote_listen_close(void) {
+    if (g_remote_close != NULL) {
+        g_remote_close();
+    }
+}
 
 static const char *env_or(const char *key, const char *fallback) {
     const char *value = getenv(key); /* NOLINT(concurrency-mt-unsafe): read once on the daemon thread */
@@ -194,6 +213,8 @@ int messengerd_main_io(int argc, char **argv, const platform *injected) {
         release_all(lock_fd, sess, db, st, bus);
         return 1;
     }
+    messenger_service_set_config(svc, cfg.config_dir);
+    remote_listen_boot(svc, cfg.config_dir);
     no_start = getenv("SIM7600_NO_START"); /* NOLINT(concurrency-mt-unsafe): daemon start */
     if (no_start == NULL || no_start[0] == '\0') {
         sim_request req;
@@ -230,6 +251,7 @@ int messengerd_main_io(int argc, char **argv, const platform *injected) {
             usleep(20000);
         }
     }
+    remote_listen_close();
     messenger_service_free(svc);
     release_all(lock_fd, sess, db, st, bus);
     return 0;

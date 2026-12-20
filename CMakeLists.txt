@@ -21,6 +21,7 @@ pkg_check_modules(LIBGPS REQUIRED IMPORTED_TARGET libgps)
 pkg_check_modules(LIBCURL REQUIRED IMPORTED_TARGET libcurl)
 pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
 pkg_check_modules(MMGLIB REQUIRED IMPORTED_TARGET mm-glib)
+pkg_check_modules(GNUTLS REQUIRED IMPORTED_TARGET gnutls)
 
 add_library(sim7600_warnings INTERFACE)
 target_compile_options(sim7600_warnings INTERFACE
@@ -76,6 +77,8 @@ set(SIM_CORE_SOURCES
     src/core/messengerd.c
     src/core/dbus_service.c
     src/core/dbus_client.c
+    src/core/remote_gate/remote_gate.c
+    src/core/call_owner/call_owner.c
 )
 
 function(sim7600_instrument target)
@@ -181,8 +184,8 @@ file(GLOB SIM_UI_EXTRA CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/ext
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/messengerd_main.c"
     "#include \"sim7600/session.h\"\nint main(int argc, char **argv){return messengerd_main(argc, argv);}\n")
 
-add_executable(sim7600-messengerd "${CMAKE_CURRENT_BINARY_DIR}/messengerd_main.c")
-target_link_libraries(sim7600-messengerd PRIVATE -Wl,--whole-archive sim7600_platform -Wl,--no-whole-archive)
+add_executable(sim7600-messengerd "${CMAKE_CURRENT_BINARY_DIR}/messengerd_main.c" src/core/remote_listen/remote_listen.c)
+target_link_libraries(sim7600-messengerd PRIVATE -Wl,--whole-archive sim7600_platform -Wl,--no-whole-archive PkgConfig::GNUTLS)
 sim7600_instrument(sim7600-messengerd)
 
 add_executable(sim7600-messenger
@@ -204,6 +207,7 @@ add_executable(sim7600-messenger
     src/ui/app_mail.c
     src/ui/app_settings.c
     src/ui/app_shell.c
+    src/ui/connect_choice/connect_choice.c
     src/ui/tray/tray.c)
 target_link_libraries(sim7600-messenger PRIVATE sim7600_platform PkgConfig::GTK4)
 target_compile_options(sim7600-messenger PRIVATE -Wno-cast-function-type)
@@ -211,7 +215,7 @@ sim7600_instrument(sim7600-messenger)
 
 add_executable(test_photo_row tests/test_photo_row.c src/ui/app_photo.c src/ui/app_request.c)
 target_include_directories(test_photo_row PRIVATE src/ui)
-target_link_libraries(test_photo_row PRIVATE sim7600_platform PkgConfig::GTK4)
+target_link_libraries(test_photo_row PRIVATE -Wl,--whole-archive sim7600_platform -Wl,--no-whole-archive PkgConfig::GTK4)
 target_compile_options(test_photo_row PRIVATE -Wno-cast-function-type)
 sim7600_instrument(test_photo_row)
 add_test(NAME test_photo_row COMMAND test_photo_row)
@@ -235,6 +239,7 @@ add_executable(test_single_window
     src/ui/app_mail.c
     src/ui/app_settings.c
     src/ui/app_shell.c
+    src/ui/connect_choice/connect_choice.c
     src/ui/tray/tray.c)
 target_include_directories(test_single_window PRIVATE src/ui)
 target_link_libraries(test_single_window PRIVATE sim7600_platform PkgConfig::GTK4)
@@ -252,6 +257,13 @@ target_include_directories(test_dbus PRIVATE src/core)
 target_link_libraries(test_dbus PRIVATE -Wl,--whole-archive sim7600_platform -Wl,--no-whole-archive PkgConfig::CMOCKA)
 sim7600_instrument(test_dbus)
 add_test(NAME test_dbus COMMAND test_dbus)
+
+add_executable(test_dbus_remote tests/test_dbus_remote.c tests/session_fake.c src/core/remote_listen/remote_listen.c)
+target_include_directories(test_dbus_remote PRIVATE src/core)
+target_link_libraries(test_dbus_remote PRIVATE -Wl,--whole-archive sim7600_platform -Wl,--no-whole-archive PkgConfig::CMOCKA PkgConfig::GNUTLS)
+target_link_options(test_dbus_remote PRIVATE -Wl,--wrap=alerts_play)
+sim7600_instrument(test_dbus_remote)
+add_test(NAME test_dbus_remote COMMAND test_dbus_remote)
 
 add_executable(sim7600-usb-cycle src/usb_cycle_main.c)
 target_link_libraries(sim7600-usb-cycle PRIVATE sim7600_platform)

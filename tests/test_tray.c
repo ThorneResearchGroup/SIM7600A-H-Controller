@@ -147,6 +147,10 @@ static int prop_ok(GVariant *val, const char *key) {
     if (strcmp(key, "ItemIsMenu") == 0) {
         return g_variant_get_boolean(val) == FALSE;
     }
+    if (strcmp(key, "Menu") == 0) {
+        const char *path = g_variant_get_string(val, NULL);
+        return path[0] == '/' && strcmp(path, "/NO_DBUSMENU") != 0;
+    }
     if (strcmp(key, "IconPixmap") == 0) {
         return g_variant_n_children(val) == 0;
     }
@@ -186,7 +190,24 @@ static int properties_match(GDBusConnection *bus, const char *dest) {
     }
     g_variant_iter_free(iter);
     g_variant_unref(reply);
-    return seen == 9;
+    return seen == 10;
+}
+
+static int menu_get_ok(GDBusConnection *bus, const char *dest) {
+    GVariant *reply = NULL;
+    GVariant *inner = NULL;
+    const char *path;
+    int ok;
+    if (!call_wait(bus, dest, "/StatusNotifierItem", "org.freedesktop.DBus.Properties", "Get",
+                   g_variant_new("(ss)", "org.kde.StatusNotifierItem", "Menu"), G_VARIANT_TYPE("(v)"), &reply)) {
+        return 0;
+    }
+    g_variant_get(reply, "(v)", &inner);
+    path = g_variant_get_string(inner, NULL);
+    ok = path[0] == '/' && strcmp(path, "/NO_DBUSMENU") != 0 && strcmp(path, "/StatusNotifierItem/Menu") == 0;
+    g_variant_unref(inner);
+    g_variant_unref(reply);
+    return ok;
 }
 
 static int property_set_rejected(GDBusConnection *bus, const char *dest) {
@@ -284,7 +305,8 @@ int main(void) {
     if (call_method(watch_bus, item_name, "Nope", g_variant_new("()"))) {
         return fail("unknown method");
     }
-    if (!properties_match(watch_bus, item_name) || !property_set_rejected(watch_bus, item_name)) {
+    if (!properties_match(watch_bus, item_name) || !property_set_rejected(watch_bus, item_name) ||
+        !menu_get_ok(watch_bus, item_name)) {
         return fail("properties");
     }
 

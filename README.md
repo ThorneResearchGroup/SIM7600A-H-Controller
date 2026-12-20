@@ -102,6 +102,6 @@ The modem's bands depend on the HAT variant and the carrier. The SIM7600A-H prod
 
 Only one program can use the AT port. Quit other serial clients before Retry if the port is busy.
 
-Incoming multipart SMS is held in memory until the set is complete. A restart drops an incomplete set. Sync imports the modem inbox and the SIM inbox, then deletes the modem copy.
+An incomplete multipart SMS is stored in `sms_parts` and loaded when the daemon starts. A restart does not drop those parts. Sync imports the modem inbox and the SIM inbox, then deletes the modem copy.
 
 Deleting a conversation removes its messages. The contact and the call history stay.

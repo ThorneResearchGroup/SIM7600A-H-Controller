@@ -1131,13 +1131,19 @@ void session_plan_gaps(void **state) {
     assert_int_equal(session_request(modem, &req), SIM_OK);
     for (i = 0; i < 80; i++) {
         session_poll(modem, &ev);
-        if (session_messages(modem, "+15550999", messages, 8) == 1 && strcmp(messages[0].status, "failed") == 0) {
+        if (session_messages(modem, "+15550999", messages, 8) == 1 && modem->act == ACT_SMS_SEND &&
+            modem->phase == PH_WAIT && modem->script_n == 0) {
             break;
         }
     }
     assert_int_equal(session_messages(modem, "+15550999", messages, 8), 1);
-    assert_string_equal(messages[0].status, "failed");
+    assert_string_equal(messages[0].status, "sending");
     assert_string_equal(messages[0].direction, "out");
+    assert_int_equal(modem->act, ACT_SMS_SEND);
+    drop_link(modem, "Modem link failed");
+    assert_int_equal(session_messages(modem, "+15550999", messages, 8), 1);
+    assert_string_equal(messages[0].status, "sending");
+    assert_int_equal(store_update_message(db, messages[0].id, "sent", ""), SIM_OK);
     assert_int_equal(session_calls(modem, calls, 16), count);
     assert_null(strstr(fake.sent, "AT+CEER\n"));
     session_free(modem);

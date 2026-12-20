@@ -32,9 +32,14 @@ static void remember_session(session *s) {
     hold_session = s;
 }
 
+void sms_kick(session *s);
+
 int session_at_hold(const at_engine *at) {
     session *s = hold_session;
     const session_event *last;
+    if (s != NULL && s->at == at) {
+        sms_kick(s);
+    }
     if (s == NULL || at == NULL || s->at != at || !s->want_transparent) {
         return 0;
     }
@@ -871,6 +876,34 @@ static int soft_tag(int tag) {
     return 0;
 }
 
+void hold_sms(session *s, const char *note);
+int submit_sms_part(session *s);
+
+static void sms_reject_note(const char *text, int code, char *out, size_t n) {
+    if (sim_has(text, "+CMS ERROR")) {
+        sim_fmt(out, n, "CMS %d", code);
+        return;
+    }
+    if (sim_has(text, "+CME ERROR")) {
+        sim_fmt(out, n, "CME %d", code);
+        return;
+    }
+    sim_copy(out, n, "no reference");
+}
+
+static void take_sms_reference(session *s) {
+    s->sms_mrs[s->sms_part] = s->sms_mr_cur;
+    s->sms_part++;
+    if (s->sms_part >= s->sms_parts) {
+        finish_sms(s);
+        return;
+    }
+    if (submit_sms_part(s) != 0) {
+        s->sms_failed = 1;
+        finish_sms(s);
+    }
+}
+
 static int creset_step(const session *s) {
     if (s->act != ACT_INIT || s->script_i < 0 || s->script_i >= s->script_n) {
         return 0;
@@ -909,41 +942,11 @@ static void on_ok(session *s) {
         return;
     }
     if (s->act == ACT_SMS_SEND && tag == TAG_CMGS) {
-        if (s->sms_mr_cur >= 0 && s->sms_part < SIM_PARTS_MAX) {
-            s->sms_mrs[s->sms_part] = s->sms_mr_cur;
-        } else {
-            s->sms_failed = 1;
-        }
-        s->sms_part++;
-        if (s->sms_failed || s->sms_part >= s->sms_parts) {
-            finish_sms(s);
+        if (s->sms_mr_cur < 0) {
+            hold_sms(s, "no reference");
             return;
         }
-        {
-            char cmd[64];
-            int len = cmgs_tpdu_len(s->sms_hex[s->sms_part]);
-            size_t hexlen;
-            if (len < 0) {
-                s->sms_failed = 1;
-                finish_sms(s);
-                return;
-            }
-            sim_fmt(cmd, sizeof cmd, "AT+CMGS=%d", len);
-            hexlen = strlen(s->sms_hex[s->sms_part]);
-            memcpy(s->payload, s->sms_hex[s->sms_part], hexlen);
-            s->payload[hexlen] = 0x1a;
-            s->payload_len = (int)hexlen + 1;
-            s->script_n = 0;
-            s->script_i = 0;
-            s->sms_mr_cur = -1;
-            if (script_add(s, cmd, TAG_CMGS, 60000) != 0) {
-                s->sms_failed = 1;
-                finish_sms(s);
-                return;
-            }
-            s->act = ACT_SMS_SEND;
-            send_step(s);
-        }
+        take_sms_reference(s);
         return;
     }
     if (s->act == ACT_SMS_SYNC && s->sync_step == 1) {
@@ -1047,12 +1050,13 @@ static void on_error(session *s, const at_event *ev) {
         return;
     }
     if (s->act == ACT_SMS_SEND) {
-        s->sms_failed = 1;
-        if (s->sms_part < SIM_PARTS_MAX && s->sms_mr_cur >= 0) {
-            s->sms_mrs[s->sms_part] = s->sms_mr_cur;
-            s->sms_part++;
+        char note[32];
+        if (s->sms_mr_cur >= 0) {
+            take_sms_reference(s);
+            return;
         }
-        finish_sms(s);
+        sms_reject_note(ev->text, ev->code, note, sizeof note);
+        hold_sms(s, note);
         return;
     }
     if (s->act == ACT_MMS) {

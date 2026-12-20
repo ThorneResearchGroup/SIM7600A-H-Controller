@@ -21,6 +21,19 @@
 #include <string.h>
 #include <sys/stat.h>
 
+int store_load_sending(store *db, store_message *out, int max);
+
+void sms_clear_slot(session *s) {
+    memset(s->sms_hex, 0, sizeof s->sms_hex);
+    memset(s->sms_mrs, 0, sizeof s->sms_mrs);
+    s->sms_parts = 0;
+    s->sms_part = 0;
+    s->sms_mr_cur = -1;
+    s->sms_failed = 0;
+    s->sms_id = 0;
+    s->sms_peer[0] = '\0';
+}
+
 static void on_status_report(session *s, const pdu_message *msg) {
     int i;
     for (i = 0; i < 32; i++) {
@@ -227,33 +240,165 @@ void finish_sms(session *s) {
         emit(s, EV_ERROR, "Message was not sent", NULL, 0, 0, 0);
     }
     emit(s, EV_REFRESH, NULL, NULL, 0, 0, s->sms_id);
+    sms_clear_slot(s);
     go_ready(s);
 }
 
-void send_first_cmgs(session *s) {
+int submit_sms_part(session *s) {
     char cmd[64];
     int len;
     size_t hexlen;
+    const char *hex;
+    if (s->sms_part < 0 || s->sms_part >= s->sms_parts || s->sms_part >= SIM_PARTS_MAX) {
+        return -1;
+    }
+    hex = s->sms_hex[s->sms_part];
+    len = cmgs_tpdu_len(hex);
+    if (len < 0) {
+        return -1;
+    }
+    sim_fmt(cmd, sizeof cmd, "AT+CMGS=%d", len);
+    hexlen = strlen(hex);
+    commands_reset(s);
+    memcpy(s->payload, hex, hexlen);
+    s->payload[hexlen] = 0x1a;
+    s->payload_len = (int)hexlen + 1;
+    s->sms_mr_cur = -1;
+    s->sms_failed = 0;
+    script_add(s, cmd, TAG_CMGS, 60000);
+    s->act = ACT_SMS_SEND;
+    s->backoff_until = 0;
+    send_step(s);
+    return 0;
+}
+
+void hold_sms(session *s, const char *note) {
+    int64_t now = 0;
+    const char *line = "no reference";
+    if (note != NULL && note[0] != '\0') {
+        line = note;
+    }
+    log_msg(s, line);
+    s->sms_failed = 0;
+    s->sms_mr_cur = -1;
+    commands_reset(s);
+    s->phase = PH_WAIT;
+    s->act = ACT_SMS_SEND;
+    if (s->io.mono_ms != NULL) {
+        now = s->io.mono_ms(s->io.ctx);
+    }
+    s->backoff_until = now + 15000;
+}
+
+static int slot_ready(const session *s) {
+    if (s->sms_id <= 0 || s->sms_part < 0 || s->sms_part >= s->sms_parts || s->sms_part >= SIM_PARTS_MAX) {
+        return 0;
+    }
+    return s->sms_hex[s->sms_part][0] != '\0';
+}
+
+/* 1 = loaded, 0 = nothing sending, -1 = try again later. */
+static int load_oldest_sending(session *s) {
+    store_message *rows;
+    int n;
+    int i;
+    if (s->db == NULL) {
+        return 0;
+    }
+    rows = sim_alloc(sizeof(*rows) * 8);
+    if (rows == NULL) {
+        return -1;
+    }
+    n = store_load_sending(s->db, rows, 8);
+    if (n < 0) {
+        sim_free(rows);
+        return -1;
+    }
+    for (i = 0; i < n; i++) {
+        int count = 0;
+        if (pdu_build_submits(rows[i].peer, rows[i].body, 1, s->sms_hex, &count) != SIM_OK) {
+            continue;
+        }
+        s->sms_id = rows[i].id;
+        s->sms_parts = count;
+        s->sms_part = 0;
+        s->sms_failed = 0;
+        s->sms_mr_cur = -1;
+        memset(s->sms_mrs, 0, sizeof s->sms_mrs);
+        sim_copy(s->sms_peer, sizeof s->sms_peer, rows[i].peer);
+        sim_free(rows);
+        return 1;
+    }
+    sim_free(rows);
+    return 0;
+}
+
+static int sms_busy;
+
+void sms_kick(session *s) {
+    int64_t now;
+    int loaded;
+    if (s == NULL || sms_busy) {
+        return;
+    }
+    sms_busy = 1;
+    if (s->act == ACT_SMS_SEND && s->phase == PH_WAIT && s->script_n == 0) {
+        if (s->info.paused || at_busy(s->at)) {
+            sms_busy = 0;
+            return;
+        }
+        now = 0;
+        if (s->io.mono_ms != NULL) {
+            now = s->io.mono_ms(s->io.ctx);
+        }
+        if (s->backoff_until > 0 && now >= s->backoff_until) {
+            if (submit_sms_part(s) != 0) {
+                s->sms_failed = 1;
+                finish_sms(s);
+            }
+        }
+        sms_busy = 0;
+        return;
+    }
+    if (s->phase != PH_READY || s->act != ACT_NONE || !s->info.connected || s->pin_wait || s->info.paused) {
+        sms_busy = 0;
+        return;
+    }
+    if (s->catch_sms || s->sync_step != 0 || s->inbox_n != 0 || s->del_n != 0 || s->req_count != 0) {
+        sms_busy = 0;
+        return;
+    }
+    if (at_busy(s->at)) {
+        sms_busy = 0;
+        return;
+    }
+    if (!slot_ready(s)) {
+        if (s->sms_id != 0) {
+            sms_busy = 0;
+            return;
+        }
+        loaded = load_oldest_sending(s);
+        if (loaded != 1) {
+            if (loaded == 0) {
+                s->sms_id = -1;
+            }
+            sms_busy = 0;
+            return;
+        }
+    }
+    if (submit_sms_part(s) != 0) {
+        s->sms_failed = 1;
+        finish_sms(s);
+    }
+    sms_busy = 0;
+}
+
+void send_first_cmgs(session *s) {
     s->sms_part = 0;
     s->sms_failed = 0;
     s->sms_mr_cur = -1;
-    len = cmgs_tpdu_len(s->sms_hex[0]);
-    if (len < 0) {
+    if (submit_sms_part(s) != 0) {
         s->sms_failed = 1;
         finish_sms(s);
-        return;
     }
-    sim_fmt(cmd, sizeof cmd, "AT+CMGS=%d", len);
-    hexlen = strlen(s->sms_hex[0]);
-    commands_reset(s);
-    memcpy(s->payload, s->sms_hex[0], hexlen);
-    s->payload[hexlen] = 0x1a;
-    s->payload_len = (int)hexlen + 1;
-    if (script_add(s, cmd, TAG_CMGS, 60000) != 0) {
-        s->sms_failed = 1;
-        finish_sms(s);
-        return;
-    }
-    s->act = ACT_SMS_SEND;
-    send_step(s);
 }

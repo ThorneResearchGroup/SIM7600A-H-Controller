@@ -1,12 +1,20 @@
 #define _XOPEN_SOURCE 700
 #include <cmocka.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include "sim7600/alloc.h"
+#include "sim7600/config.h"
 #include "sim7600/log.h"
 #include "sim7600/ports.h"
+#include "sim7600/session.h"
+#include "sim7600/str.h"
 
 static void sim_copy_path(port_probe *rows, int i, const char *path, int iface, const char *usb);
 
@@ -1215,6 +1223,782 @@ static void test_port_grant(void **state) {
     printf("port-grant plugdev /dev/ttyUSB2\n");
 }
 
+#define HUB_DIR "/sys/bus/usb/devices/3-10:1.0"
+#define PORT1 "/sys/bus/usb/devices/3-10:1.0/3-10-port1"
+#define PORT3 "/sys/bus/usb/devices/3-10:1.0/3-10-port3"
+#define CANON1 "/sys/devices/pci0000:80/0000:80:14.0/usb3/3-10/3-10:1.0/3-10-port1"
+
+typedef struct {
+    const char *path;
+    const char *kids[6];
+    int nkids;
+    const char *canon;
+} hub_ent;
+
+typedef struct {
+    hub_ent *ents;
+    int n;
+} hub_box;
+
+static hub_ent *hub_ent_of(hub_box *b, const char *path) {
+    int i;
+    for (i = 0; i < b->n; i++) {
+        if (strcmp(b->ents[i].path, path) == 0) {
+            return &b->ents[i];
+        }
+    }
+    return NULL;
+}
+
+static int hub_list(void *ctx, const char *path, char names[][64], int max, int *count) {
+    hub_box *b = ctx;
+    hub_ent *ent = hub_ent_of(b, path);
+    int i;
+    if (ent == NULL || ent->nkids > max) {
+        *count = 0;
+        return -1;
+    }
+    for (i = 0; i < ent->nkids; i++) {
+        strncpy(names[i], ent->kids[i], 63);
+        names[i][63] = '\0';
+    }
+    *count = ent->nkids;
+    return 0;
+}
+
+static int hub_canon(void *ctx, const char *path, char *out, size_t n) {
+    hub_box *b = ctx;
+    hub_ent *ent = hub_ent_of(b, path);
+    size_t len;
+    if (ent == NULL || ent->canon == NULL) {
+        return -1;
+    }
+    len = strlen(ent->canon);
+    if (len + 1 > n) {
+        return -1;
+    }
+    memcpy(out, ent->canon, len + 1);
+    return 0;
+}
+
+static void test_modem_hub_port(void **state) {
+    hub_ent ents[4];
+    hub_box b;
+    platform io;
+    char out[SIM_PATH_MAX];
+    (void)state;
+    memset(ents, 0, sizeof ents);
+    ents[0].path = HUB_DIR;
+    ents[0].kids[0] = "3-10-port3";
+    ents[0].kids[1] = "3-10-port";
+    ents[0].kids[2] = "3-10-port1";
+    ents[0].kids[3] = "note";
+    ents[0].nkids = 4;
+    ents[1].path = "/sys/bus/usb/devices/3-10:1.0/3-10-port3/device";
+    ents[1].canon = "/sys/devices/pci0000:80/0000:80:14.0/usb3/3-10/4-2.1";
+    ents[2].path = "/sys/bus/usb/devices/3-10:1.0/3-10-port1/device";
+    ents[2].canon = "/sys/devices/pci0000:80/0000:80:14.0/usb3/3-10/3-10.1";
+    ents[3].path = "/sys/bus/usb/devices/3-10:1.0/3-10-port2/device";
+    b.ents = ents;
+    b.n = 4;
+    memset(&io, 0, sizeof io);
+    io.ctx = &b;
+    io.list_dir = hub_list;
+    io.canon_path = hub_canon;
+    assert_int_equal(ports_modem_hub_port(NULL, HUB_DIR, "3-10.1", out, sizeof out), SIM_ERR);
+    assert_int_equal(ports_modem_hub_port(&io, NULL, "3-10.1", out, sizeof out), SIM_ERR);
+    assert_int_equal(ports_modem_hub_port(&io, "/sys/bus/usb/devices", NULL, out, sizeof out), SIM_ERR);
+    assert_int_equal(ports_modem_hub_port(&io, "/sys/bus/usb/devices", "3-10.1", NULL, sizeof out), SIM_ERR);
+    assert_int_equal(ports_modem_hub_port(&io, "/sys/bus/usb/devices", "", out, sizeof out), SIM_ERR);
+    assert_int_equal(ports_modem_hub_port(&io, "/sys/bus/usb/devices", "3-10", out, sizeof out), SIM_ERR);
+    assert_int_equal(ports_modem_hub_port(&io, "/sys/bus/usb/devices", "3-10.", out, sizeof out), SIM_ERR);
+    assert_int_equal(ports_modem_hub_port(&io, "/sys/bus/usb/devices", "3-10.1a", out, sizeof out), SIM_ERR);
+    assert_int_equal(ports_modem_hub_port(&io, "/sys/bus/usb/devices", "3-10.1", out, 4), SIM_ERR);
+    assert_int_equal(ports_modem_hub_port(&io, "/sys/bus/usb/devices", "3-10.1", out, sizeof out), SIM_OK);
+    assert_string_equal(out, PORT1);
+    assert_null(strstr(out, "port3"));
+    ents[2].canon = NULL;
+    assert_int_equal(ports_modem_hub_port(&io, "/sys/bus/usb/devices", "3-10.1", out, sizeof out), SIM_ERR);
+    printf("usb cycle\n");
+}
+
+static void test_usb_cycle_due(void **state) {
+    (void)state;
+    assert_int_equal(usb_cycle_due(0, 0), 1);
+    assert_int_equal(usb_cycle_due(-5, 0), 1);
+    assert_int_equal(usb_cycle_due(1000, 0), 1);
+    assert_int_equal(usb_cycle_due(1000, -1), 0);
+    assert_int_equal(usb_cycle_due(-4, -2), 0);
+    assert_int_equal(usb_cycle_due(0, 1000), 0);
+    assert_int_equal(usb_cycle_due(-1, 1000), 0);
+    assert_int_equal(usb_cycle_due(500, 1000), 1);
+    assert_int_equal(usb_cycle_due(31000, 1000), 1);
+    assert_int_equal(usb_cycle_due(30999, 1000), 0);
+    assert_int_equal(usb_cycle_due(1000, 1000), 0);
+}
+
+typedef struct {
+    const char *from;
+    const char *to;
+    const char *read_path[6];
+    const char *read_body[6];
+    int nreads;
+    char file[SIM_PATH_MAX];
+    char body[SIM_PATH_MAX];
+    size_t body_n;
+    int file_set;
+    int mode;
+    int write_rc;
+    int spawns;
+    int spawn_rc;
+    int pid;
+    int fd;
+    int waits;
+    int wait_rc;
+    int wait_status;
+    int signals;
+    int last_sig;
+    int closes;
+    char arg[5][SIM_PATH_MAX];
+    int argc;
+} cyc_box;
+
+static int copy_out(char *out, size_t n, const char *text) {
+    size_t len = strlen(text);
+    if (len + 1 > n) {
+        return -1;
+    }
+    memcpy(out, text, len + 1);
+    return 0;
+}
+
+static int cyc_canon(void *ctx, const char *path, char *out, size_t n) {
+    cyc_box *b = ctx;
+    if (strcmp(path, PORT1) == 0) {
+        if (b->to == NULL) {
+            return -1;
+        }
+        if (strcmp(b->to, "missing") == 0) {
+            return copy_out(out, n, CANON1);
+        }
+        return copy_out(out, n, b->to);
+    }
+    if (strcmp(path, CANON1 "/device") == 0) {
+        if (b->to == NULL || strcmp(b->to, CANON1) != 0) {
+            return -1;
+        }
+        return copy_out(out, n, "/sys/bus/usb/devices/3-10.1");
+    }
+    return -1;
+}
+
+static int cyc_read(void *ctx, const char *path, char *buf, size_t n, size_t *out) {
+    cyc_box *b = ctx;
+    int i;
+    if (b->file_set && strcmp(path, b->file) == 0) {
+        if (b->body_n >= n) {
+            return -1;
+        }
+        memcpy(buf, b->body, b->body_n);
+        buf[b->body_n] = '\0';
+        *out = b->body_n;
+        return 0;
+    }
+    for (i = 0; i < b->nreads; i++) {
+        size_t len;
+        if (strcmp(path, b->read_path[i]) != 0) {
+            continue;
+        }
+        len = strlen(b->read_body[i]);
+        if (len >= n) {
+            return -1;
+        }
+        memcpy(buf, b->read_body[i], len);
+        buf[len] = '\0';
+        *out = len;
+        return 0;
+    }
+    return 1;
+}
+
+static int cyc_write(void *ctx, const char *path, const void *data, size_t n, int mode) {
+    cyc_box *b = ctx;
+    if (b->write_rc != 0) {
+        return b->write_rc;
+    }
+    if (n >= sizeof b->body) {
+        return -1;
+    }
+    memcpy(b->file, path, strlen(path) + 1);
+    memcpy(b->body, data, n);
+    b->body_n = n;
+    b->body[n] = '\0';
+    b->mode = mode;
+    b->file_set = 1;
+    return 0;
+}
+
+static void bind_cyc(cyc_box *b, platform *io) {
+    memset(io, 0, sizeof *io);
+    io->ctx = b;
+    io->canon_path = cyc_canon;
+    io->read_file = cyc_read;
+    io->write_file = cyc_write;
+}
+
+static void arm_ids(cyc_box *b, const char *vendor, const char *product) {
+    b->from = PORT1;
+    b->to = CANON1;
+    b->read_path[0] = CANON1 "/disable";
+    b->read_body[0] = "0\n";
+    b->read_path[1] = "/sys/bus/usb/devices/3-10.1/idVendor";
+    b->read_body[1] = vendor;
+    b->read_path[2] = "/sys/bus/usb/devices/3-10.1/idProduct";
+    b->read_body[2] = product;
+    b->nreads = 3;
+}
+
+static void test_usb_cycle_allowed(void **state) {
+    cyc_box b;
+    platform io;
+    (void)state;
+    memset(&b, 0, sizeof b);
+    arm_ids(&b, "1e0e\n", "9001\n");
+    bind_cyc(&b, &io);
+    assert_int_equal(usb_cycle_allowed(NULL, PORT1), SIM_ERR);
+    assert_int_equal(usb_cycle_allowed(&io, NULL), SIM_ERR);
+    assert_int_equal(usb_cycle_allowed(&io, "3-10-port1"), SIM_ERR);
+    assert_int_equal(usb_cycle_allowed(&io, "/sys/bus/usb/devices/../3-10:1.0/3-10-port1"), SIM_ERR);
+    assert_int_equal(usb_cycle_allowed(&io, "/sys/bus/usb/devices/./3-10:1.0/3-10-port1"), SIM_ERR);
+    assert_int_equal(usb_cycle_allowed(&io, "/sys/bus/usb/devices/3-10/3-10-port1"), SIM_ERR);
+    assert_int_equal(usb_cycle_allowed(&io, "/sys/bus/usb/devices/3-10:1.0/port1"), SIM_ERR);
+    assert_int_equal(usb_cycle_allowed(&io, "/sys/bus/usb/devices/3-10:1.0/3-10-port1/extra"), SIM_ERR);
+    assert_int_equal(usb_cycle_allowed(&io, "/etc/3-10:1.0/3-10-port1"), SIM_ERR);
+    assert_int_equal(usb_cycle_allowed(&io, PORT1), SIM_OK);
+    b.to = "missing";
+    assert_int_equal(usb_cycle_allowed(&io, PORT1), SIM_OK);
+    b.to = "/etc/3-10-port1";
+    assert_int_equal(usb_cycle_allowed(&io, PORT1), SIM_ERR);
+    b.to = "/sys/devices/other";
+    assert_int_equal(usb_cycle_allowed(&io, PORT1), SIM_ERR);
+    b.to = NULL;
+    assert_int_equal(usb_cycle_allowed(&io, PORT1), SIM_ERR);
+    arm_ids(&b, "18d1\n", "9001\n");
+    assert_int_equal(usb_cycle_allowed(&io, PORT1), SIM_ERR);
+    arm_ids(&b, "1e0e\n", "abcd\n");
+    assert_int_equal(usb_cycle_allowed(&io, PORT1), SIM_ERR);
+    arm_ids(&b, "1e0e\n\n", "9001\n");
+    assert_int_equal(usb_cycle_allowed(&io, PORT1), SIM_ERR);
+    b.nreads = 1;
+    b.to = CANON1;
+    assert_int_equal(usb_cycle_allowed(&io, PORT1), SIM_ERR);
+}
+
+static void test_usb_port_store(void **state) {
+    cyc_box b;
+    platform io;
+    char out[SIM_PATH_MAX];
+    char long_dir[SIM_PATH_MAX];
+    (void)state;
+    memset(&b, 0, sizeof b);
+    bind_cyc(&b, &io);
+    assert_int_equal(usb_port_remember(NULL, "/tmp/sim", PORT1), SIM_ERR);
+    assert_int_equal(usb_port_remember(&io, "", PORT1), SIM_ERR);
+    assert_int_equal(usb_port_remember(&io, "/tmp/sim", ""), SIM_ERR);
+    memset(long_dir, 'a', sizeof long_dir - 1);
+    long_dir[sizeof long_dir - 1] = '\0';
+    assert_int_equal(usb_port_remember(&io, long_dir, PORT1), SIM_ERR);
+    memset(out, 'b', sizeof out - 1);
+    out[sizeof out - 1] = '\0';
+    assert_int_equal(usb_port_remember(&io, "/tmp/sim", out), SIM_ERR);
+    assert_int_equal(usb_port_remember(&io, "/tmp/sim", PORT1), SIM_OK);
+    assert_int_equal(b.mode, 0600);
+    assert_string_equal(b.file, "/tmp/sim/usb-port");
+    assert_int_equal(b.body_n, strlen(PORT1) + 1);
+    assert_memory_equal(b.body, PORT1 "\n", strlen(PORT1) + 1);
+    assert_int_equal(usb_port_recall(&io, "/tmp/sim", out, sizeof out), SIM_OK);
+    assert_string_equal(out, PORT1);
+    b.file_set = 0;
+    assert_int_equal(usb_port_recall(&io, "/tmp/sim", out, sizeof out), SIM_ERR);
+    assert_int_equal(usb_port_recall(&io, "", out, sizeof out), SIM_ERR);
+    memcpy(b.body, "\n", 2);
+    b.body_n = 1;
+    b.file_set = 1;
+    assert_int_equal(usb_port_recall(&io, "/tmp/sim", out, sizeof out), SIM_ERR);
+    memcpy(b.body, "a\nb\n", 5);
+    b.body_n = 4;
+    assert_int_equal(usb_port_recall(&io, "/tmp/sim", out, sizeof out), SIM_ERR);
+}
+
+static int cyc_spawn(void *ctx, char *const argv[], int *pid, int *fd) {
+    cyc_box *b = ctx;
+    int i;
+    b->spawns++;
+    b->argc = 0;
+    for (i = 0; argv != NULL && argv[i] != NULL && i < 5; i++) {
+        strncpy(b->arg[i], argv[i], sizeof b->arg[i] - 1);
+        b->arg[i][sizeof b->arg[i] - 1] = '\0';
+        b->argc++;
+    }
+    if (b->spawn_rc != 0) {
+        return b->spawn_rc;
+    }
+    *pid = b->pid != 0 ? b->pid : 42;
+    *fd = b->fd != 0 ? b->fd : 7;
+    return 0;
+}
+
+static int cyc_wait(void *ctx, int pid, int timeout_ms, int *status) {
+    cyc_box *b = ctx;
+    (void)pid;
+    (void)timeout_ms;
+    b->waits++;
+    if (status != NULL) {
+        *status = b->wait_status;
+    }
+    return b->wait_rc;
+}
+
+static void cyc_close(void *ctx, int fd) {
+    cyc_box *b = ctx;
+    (void)fd;
+    b->closes++;
+}
+
+static int cyc_signal(void *ctx, int pid, int sig) {
+    cyc_box *b = ctx;
+    (void)pid;
+    b->signals++;
+    b->last_sig = sig;
+    return 0;
+}
+
+static void test_usb_cycle_spawn(void **state) {
+    cyc_box b;
+    platform io;
+    (void)state;
+    memset(&b, 0, sizeof b);
+    bind_cyc(&b, &io);
+    io.spawn = cyc_spawn;
+    io.wait_pid = cyc_wait;
+    io.close_fd = cyc_close;
+    io.signal_pid = cyc_signal;
+    assert_int_equal(usb_cycle_spawn(&io, PORT1), SIM_OK);
+    assert_int_equal(b.spawns, 1);
+    assert_int_equal(b.argc, 4);
+    assert_string_equal(b.arg[0], "sudo");
+    assert_string_equal(b.arg[1], "-n");
+    assert_string_equal(b.arg[2], "/usr/local/libexec/sim7600-usb-cycle");
+    assert_string_equal(b.arg[2], SIM7600_USB_CYCLE_HELPER);
+    assert_string_equal(b.arg[3], PORT1);
+    assert_int_equal(b.waits, 1);
+    assert_int_equal(b.signals, 0);
+    assert_int_equal(b.closes, 1);
+    b.spawn_rc = -1;
+    assert_int_equal(usb_cycle_spawn(&io, PORT1), SIM_ERR);
+    assert_int_equal(b.signals, 0);
+    b.spawn_rc = 0;
+    b.pid = -1;
+    b.fd = 7;
+    assert_int_equal(usb_cycle_spawn(&io, PORT1), SIM_ERR);
+    assert_int_equal(b.signals, 0);
+    b.pid = 9;
+    b.fd = -1;
+    assert_int_equal(usb_cycle_spawn(&io, PORT1), SIM_ERR);
+    assert_int_equal(b.signals, 1);
+    assert_int_equal(b.last_sig, SIGTERM);
+    b.fd = 4;
+    b.wait_status = 1;
+    assert_int_equal(usb_cycle_spawn(&io, PORT1), SIM_ERR);
+    assert_int_equal(b.signals, 2);
+    assert_int_equal(b.closes, 3);
+}
+
+static void test_usb_recover_gate(void **state) {
+    cyc_box b;
+    platform io;
+    int64_t last = 1000;
+    char out[SIM_PATH_MAX];
+    (void)state;
+    memset(&b, 0, sizeof b);
+    arm_ids(&b, "1e0e\n", "9001\n");
+    bind_cyc(&b, &io);
+    io.spawn = cyc_spawn;
+    io.wait_pid = cyc_wait;
+    io.close_fd = cyc_close;
+    io.signal_pid = cyc_signal;
+    assert_int_equal(usb_recover(&io, "/tmp/sim", "3-10.1", 2000, NULL, out, sizeof out), SIM_ERR);
+    assert_int_equal(usb_recover(&io, "/tmp/sim", "", 40000, &last, out, sizeof out), SIM_ERR);
+    assert_int_equal(last, 1000);
+    assert_int_equal(b.spawns, 0);
+    memcpy(b.body, PORT1 "\n", strlen(PORT1) + 1);
+    b.body_n = strlen(PORT1) + 1;
+    memcpy(b.file, "/tmp/sim/usb-port", sizeof "/tmp/sim/usb-port");
+    b.file_set = 1;
+    assert_int_equal(usb_recover(&io, "/tmp/sim", "", 2000, &last, out, sizeof out), SIM_ERR);
+    assert_int_equal(last, 1000);
+    assert_int_equal(b.spawns, 0);
+    b.to = "/sys/devices/other";
+    assert_int_equal(usb_recover(&io, "/tmp/sim", "", 40000, &last, out, sizeof out), SIM_ERR);
+    assert_int_equal(last, 1000);
+    b.to = CANON1;
+    b.spawn_rc = -1;
+    assert_int_equal(usb_recover(&io, "/tmp/sim", "", 40000, &last, out, sizeof out), SIM_ERR);
+    assert_int_equal(last, 40000);
+    assert_int_equal(b.spawns, 1);
+    b.spawn_rc = 0;
+    last = 0;
+    out[0] = '\0';
+    assert_int_equal(usb_recover(&io, "/tmp/sim", "", 1000, &last, out, sizeof out), SIM_OK);
+    assert_int_equal(last, 1000);
+    assert_string_equal(out, PORT1);
+    assert_string_equal(b.arg[3], PORT1);
+}
+
+typedef struct {
+    int64_t now;
+    int device_on;
+    int helper_spawns;
+    int opens_after;
+    int give_ok;
+    int read_i;
+    int spawn_n;
+    char saved[64];
+    char data_dir[SIM_PATH_MAX];
+    char spawn_line[12][SIM_PATH_MAX];
+    char helper_arg[5][SIM_PATH_MAX];
+    int helper_argc;
+} sess_box;
+
+static int64_t sess_now(void *ctx) {
+    sess_box *b = ctx;
+    int64_t now = b->now;
+    if (!b->device_on) {
+        b->now += 20000;
+    }
+    return now;
+}
+
+static int sess_open(void *ctx, const char *path, int baud, int *fd) {
+    sess_box *b = ctx;
+    (void)baud;
+    b->read_i = 0;
+    b->give_ok = 0;
+    if (b->helper_spawns > 0 && b->opens_after == 0) {
+        b->give_ok = 1;
+    }
+    if (b->helper_spawns > 0) {
+        b->opens_after++;
+    }
+    strncpy(b->saved, path, sizeof b->saved - 1);
+    b->saved[sizeof b->saved - 1] = '\0';
+    *fd = 4;
+    return 0;
+}
+
+static void sess_close(void *ctx, int fd) {
+    (void)ctx;
+    (void)fd;
+}
+
+static int sess_write_ser(void *ctx, int fd, const void *data, size_t n) {
+    (void)ctx;
+    (void)fd;
+    (void)data;
+    return (int)n;
+}
+
+static int sess_read_ser(void *ctx, int fd, void *data, size_t n, int timeout_ms) {
+    sess_box *b = ctx;
+    const char *ok = "\r\nOK\r\n";
+    size_t len = strlen(ok);
+    (void)fd;
+    (void)timeout_ms;
+    if (!b->give_ok) {
+        return 0;
+    }
+    b->read_i++;
+    if (b->read_i != 2 || len > n) {
+        return 0;
+    }
+    memcpy(data, ok, len);
+    return (int)len;
+}
+
+static int sess_list(void *ctx, const char *path, char names[][64], int max, int *count) {
+    sess_box *b = ctx;
+    if (max < 1) {
+        return -1;
+    }
+    *count = 0;
+    if (strcmp(path, "/sys/bus/usb/devices") == 0) {
+        if (!b->device_on) {
+            return 0;
+        }
+        strncpy(names[0], "3-10.1", 63);
+        *count = 1;
+        return 0;
+    }
+    if (strcmp(path, "/sys/bus/usb/devices/3-10.1") == 0) {
+        strncpy(names[0], "3-10.1:1.2", 63);
+        *count = 1;
+        return 0;
+    }
+    if (strcmp(path, "/sys/bus/usb/devices/3-10.1/3-10.1:1.2") == 0) {
+        strncpy(names[0], "ttyUSB2", 63);
+        *count = 1;
+        return 0;
+    }
+    if (strcmp(path, HUB_DIR) == 0) {
+        if (max < 4) {
+            return -1;
+        }
+        strncpy(names[0], "3-10-port3", 63);
+        strncpy(names[1], "3-10-port", 63);
+        strncpy(names[2], "3-10-port1", 63);
+        strncpy(names[3], "note", 63);
+        *count = 4;
+        return 0;
+    }
+    return -1;
+}
+
+static int sess_read(void *ctx, const char *path, char *buf, size_t n, size_t *out) {
+    sess_box *b = ctx;
+    const char *text = NULL;
+    size_t len;
+    if (strcmp(path, "/sys/bus/usb/devices/3-10.1/idVendor") == 0) {
+        text = "1e0e\n";
+    } else if (strcmp(path, "/sys/bus/usb/devices/3-10.1/idProduct") == 0) {
+        text = "9001\n";
+    } else if (strcmp(path, CANON1 "/disable") == 0) {
+        text = "0\n";
+    } else if (b->data_dir[0] != '\0' && strncmp(path, b->data_dir, strlen(b->data_dir)) == 0) {
+        FILE *file = fopen(path, "rb");
+        size_t got;
+        if (file == NULL) {
+            return 1;
+        }
+        got = fread(buf, 1, n - 1, file);
+        fclose(file);
+        buf[got] = '\0';
+        *out = got;
+        return 0;
+    } else {
+        return 1;
+    }
+    len = strlen(text);
+    if (len >= n) {
+        return -1;
+    }
+    memcpy(buf, text, len);
+    buf[len] = '\0';
+    *out = len;
+    return 0;
+}
+
+static int sess_write(void *ctx, const char *path, const void *data, size_t n, int mode) {
+    int fd;
+    int rc = 0;
+    ssize_t wrote;
+    (void)ctx;
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return -1;
+    }
+    wrote = write(fd, data, n);
+    if (wrote < 0 || (size_t)wrote != n || fchmod(fd, (mode_t)mode) != 0) {
+        rc = -1;
+    }
+    if (close(fd) != 0) {
+        rc = -1;
+    }
+    return rc;
+}
+
+static int sess_canon(void *ctx, const char *path, char *out, size_t n) {
+    sess_box *b = ctx;
+    const char *to = NULL;
+    size_t len;
+    if (strcmp(path, PORT1) == 0) {
+        to = CANON1;
+    } else if (strcmp(path, PORT1 "/device") == 0 || strcmp(path, CANON1 "/device") == 0) {
+        if (!b->device_on) {
+            return -1;
+        }
+        to = "/sys/bus/usb/devices/3-10.1";
+    } else if (strcmp(path, PORT3 "/device") == 0) {
+        to = "/sys/bus/usb/devices/4-2.1";
+    }
+    if (to == NULL) {
+        return -1;
+    }
+    len = strlen(to);
+    if (len + 1 > n) {
+        return -1;
+    }
+    memcpy(out, to, len + 1);
+    return 0;
+}
+
+static int sess_spawn(void *ctx, char *const argv[], int *pid, int *fd) {
+    sess_box *b = ctx;
+    size_t used = 0;
+    int i;
+    if (b->spawn_n < 12 && argv != NULL) {
+        b->spawn_line[b->spawn_n][0] = '\0';
+        for (i = 0; argv[i] != NULL; i++) {
+            size_t len = strlen(argv[i]);
+            if (used != 0 && used + 1 < SIM_PATH_MAX) {
+                b->spawn_line[b->spawn_n][used++] = ' ';
+            }
+            if (used + len >= SIM_PATH_MAX) {
+                break;
+            }
+            memcpy(b->spawn_line[b->spawn_n] + used, argv[i], len);
+            used += len;
+            b->spawn_line[b->spawn_n][used] = '\0';
+        }
+        b->spawn_n++;
+    }
+    if (argv != NULL && argv[0] != NULL && strcmp(argv[0], "sudo") == 0 && argv[2] != NULL &&
+        strcmp(argv[2], "/usr/local/libexec/sim7600-usb-cycle") == 0) {
+        b->helper_argc = 0;
+        for (i = 0; argv[i] != NULL && i < 5; i++) {
+            strncpy(b->helper_arg[i], argv[i], SIM_PATH_MAX - 1);
+            b->helper_arg[i][SIM_PATH_MAX - 1] = '\0';
+            b->helper_argc++;
+        }
+        b->helper_spawns++;
+    }
+    *pid = 42;
+    *fd = 7;
+    return 0;
+}
+
+static int sess_read_fd(void *ctx, int fd, char *buf, size_t n) {
+    const char *msg = "successfully reset\n";
+    size_t len = strlen(msg);
+    (void)ctx;
+    (void)fd;
+    if (len > n) {
+        len = n;
+    }
+    memcpy(buf, msg, len);
+    return (int)len;
+}
+
+static int sess_signal(void *ctx, int pid, int sig) {
+    (void)ctx;
+    (void)pid;
+    (void)sig;
+    return 0;
+}
+
+static int sess_wait(void *ctx, int pid, int timeout_ms, int *status) {
+    (void)ctx;
+    (void)pid;
+    (void)timeout_ms;
+    if (status != NULL) {
+        *status = 0;
+    }
+    return 0;
+}
+
+static void test_session_usb_cycle(void **state) {
+    sess_box sess;
+    platform io;
+    app_config cfg;
+    session *modem;
+    sim_request req;
+    session_event ev;
+    session_info info;
+    char dir[] = "/tmp/sim7600-usbport-XXXXXX";
+    char file[SIM_PATH_MAX];
+    char body[SIM_PATH_MAX];
+    FILE *saved;
+    int i;
+    int saw_port3 = 0;
+    (void)state;
+    assert_non_null(mkdtemp(dir));
+    memset(&sess, 0, sizeof sess);
+    sess.now = 1000;
+    sess.device_on = 1;
+    strncpy(sess.data_dir, dir, sizeof sess.data_dir - 1);
+    memset(&io, 0, sizeof io);
+    io.ctx = &sess;
+    io.mono_ms = sess_now;
+    io.serial_open = sess_open;
+    io.serial_close = sess_close;
+    io.serial_write = sess_write_ser;
+    io.serial_read = sess_read_ser;
+    io.list_dir = sess_list;
+    io.read_file = sess_read;
+    io.write_file = sess_write;
+    io.canon_path = sess_canon;
+    io.spawn = sess_spawn;
+    io.read_fd = sess_read_fd;
+    io.signal_pid = sess_signal;
+    io.wait_pid = sess_wait;
+    io.close_fd = sess_close;
+    config_init(&cfg);
+    cfg.port[0] = '\0';
+    strncpy(cfg.data_dir, dir, sizeof cfg.data_dir - 1);
+    modem = session_new(&io, &cfg, NULL);
+    assert_non_null(modem);
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_START;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    session_poll(modem, &ev);
+    assert_string_equal(sess.saved, "/dev/ttyUSB2");
+    assert_int_equal(sess.helper_spawns, 1);
+    assert_int_equal(sess.helper_argc, 4);
+    assert_string_equal(sess.helper_arg[0], "sudo");
+    assert_string_equal(sess.helper_arg[1], "-n");
+    assert_string_equal(sess.helper_arg[2], "/usr/local/libexec/sim7600-usb-cycle");
+    assert_string_equal(sess.helper_arg[3], PORT1);
+    for (i = 0; i < sess.spawn_n; i++) {
+        if (strstr(sess.spawn_line[i], "3-10-port3") != NULL) {
+            saw_port3 = 1;
+        }
+    }
+    assert_int_equal(saw_port3, 0);
+    snprintf(file, sizeof file, "%s/usb-port", dir);
+    saved = fopen(file, "rb");
+    assert_non_null(saved);
+    assert_non_null(fgets(body, sizeof body, saved));
+    fclose(saved);
+    assert_string_equal(body, PORT1 "\n");
+    sess.now = 7000;
+    session_poll(modem, &ev);
+    sess.now = 2000;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_START;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    session_poll(modem, &ev);
+    assert_int_equal(sess.helper_spawns, 1);
+    session_info_copy(modem, &info);
+    assert_string_equal(info.error, "No AT port found");
+    sess.now = 40000;
+    sess.device_on = 0;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_START;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    session_poll(modem, &ev);
+    assert_int_equal(sess.helper_spawns, 2);
+    assert_string_equal(sess.helper_arg[3], PORT1);
+    saw_port3 = 0;
+    for (i = 0; i < sess.spawn_n; i++) {
+        if (strstr(sess.spawn_line[i], "3-10-port3") != NULL) {
+            saw_port3 = 1;
+        }
+    }
+    assert_int_equal(saw_port3, 0);
+    session_free(modem);
+    remove(file);
+    rmdir(dir);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_choose),
@@ -1226,6 +2010,13 @@ int main(void) {
         cmocka_unit_test_teardown(test_ports_usb_log, clear_log_sink),
         cmocka_unit_test_teardown(test_ports_debug_stderr, clear_log_sink),
         cmocka_unit_test(test_port_grant),
+        cmocka_unit_test(test_modem_hub_port),
+        cmocka_unit_test(test_usb_cycle_due),
+        cmocka_unit_test(test_usb_cycle_allowed),
+        cmocka_unit_test(test_usb_port_store),
+        cmocka_unit_test(test_usb_cycle_spawn),
+        cmocka_unit_test(test_usb_recover_gate),
+        cmocka_unit_test(test_session_usb_cycle),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

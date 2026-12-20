@@ -566,3 +566,116 @@ sim_status ports_classify(const platform *io, const port_node *nodes, int n, int
     }
     return SIM_OK;
 }
+
+static int usb_hub_name(const char *usb_name, char *hub, size_t hub_n) {
+    const char *dot;
+    const char *p;
+    size_t hlen;
+    if (usb_name == NULL || usb_name[0] == '\0' || hub == NULL || hub_n == 0) {
+        return -1;
+    }
+    dot = strrchr(usb_name, '.');
+    if (dot == NULL || dot[1] == '\0') {
+        return -1;
+    }
+    for (p = dot + 1; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') {
+            return -1;
+        }
+    }
+    hlen = (size_t)(dot - usb_name);
+    if (hlen + 1 > hub_n) {
+        return -1;
+    }
+    memcpy(hub, usb_name, hlen);
+    hub[hlen] = '\0';
+    return 0;
+}
+
+static const char *path_base(const char *path) {
+    const char *slash;
+    if (path == NULL) {
+        return "";
+    }
+    slash = strrchr(path, '/');
+    if (slash == NULL || slash[1] == '\0') {
+        return path;
+    }
+    return slash + 1;
+}
+
+static int child_is_hub_port(const char *hub, const char *name) {
+    size_t hlen;
+    size_t i;
+    hlen = strlen(hub);
+    if (strncmp(name, hub, hlen) != 0 || strncmp(name + hlen, "-port", 5) != 0) {
+        return 0;
+    }
+    if (name[hlen + 5] == '\0') {
+        return 0;
+    }
+    for (i = hlen + 5; name[i] != '\0'; i++) {
+        if (name[i] < '0' || name[i] > '9') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+sim_status ports_modem_hub_port(const platform *io, const char *sysfs, const char *usb_name, char *out, size_t out_n) {
+    char hub[SIM_PATH_MAX];
+    char iface_name[SIM_PATH_MAX];
+    char dir[SIM_PATH_MAX];
+    char names[PORT_SCAN_CHILDREN][64];
+    int count = 0;
+    int i;
+    size_t hlen;
+    size_t slen;
+    if (io == NULL || sysfs == NULL || usb_name == NULL || out == NULL || out_n == 0) {
+        return SIM_ERR;
+    }
+    if (usb_hub_name(usb_name, hub, sizeof hub) != 0) {
+        return SIM_ERR;
+    }
+    if (io->list_dir == NULL) {
+        return SIM_ERR;
+    }
+    hlen = strlen(hub);
+    slen = strlen(sysfs);
+    if (hlen + 5 > sizeof iface_name || slen + 1 + hlen + 5 > sizeof dir) {
+        return SIM_ERR;
+    }
+    memcpy(iface_name, hub, hlen);
+    memcpy(iface_name + hlen, ":1.0", 5);
+    if (join_path(dir, sizeof dir, sysfs, iface_name, NULL) != 0) {
+        return SIM_ERR;
+    }
+    if (io->list_dir(io->ctx, dir, names, PORT_SCAN_CHILDREN, &count) != 0) {
+        return SIM_ERR;
+    }
+    for (i = 0; i < count; i++) {
+        char dev[SIM_PATH_MAX];
+        char canon[SIM_PATH_MAX];
+        if (!child_is_hub_port(hub, names[i])) {
+            continue;
+        }
+        if (join_path(dev, sizeof dev, dir, names[i], "device") != 0) {
+            continue;
+        }
+        if (io->canon_path == NULL) {
+            continue;
+        }
+        memset(canon, 0, sizeof canon);
+        if (io->canon_path(io->ctx, dev, canon, sizeof canon) != 0 || canon[0] == '\0') {
+            continue;
+        }
+        if (strcmp(path_base(canon), usb_name) != 0) {
+            continue;
+        }
+        if (join_path(out, out_n, dir, names[i], NULL) != 0) {
+            return SIM_ERR;
+        }
+        return SIM_OK;
+    }
+    return SIM_ERR;
+}

@@ -60,6 +60,45 @@ static void on_picture_destroy(GtkWidget *widget, gpointer user) {
     }
 }
 
+static void present_picture_bytes(Ui *ui, int64_t id) {
+    unsigned char *data = NULL;
+    size_t n = 0;
+    char err[80];
+    GBytes *bytes;
+    GdkTexture *tex;
+    GError *load = NULL;
+    if (ui == NULL || ui->client == NULL) {
+        return;
+    }
+    if (messenger_read_blob(ui->client, id, &data, &n, err, sizeof err) != SIM_OK || data == NULL) {
+        g_free(data);
+        return;
+    }
+    bytes = g_bytes_new_take(data, n);
+    tex = gdk_texture_new_from_bytes(bytes, &load);
+    g_bytes_unref(bytes);
+    g_clear_error(&load);
+    if (tex == NULL) {
+        return;
+    }
+    if (ui->picture_window == NULL) {
+        ui->picture_window = gtk_window_new();
+        gtk_window_set_title(GTK_WINDOW(ui->picture_window), "Picture");
+        gtk_window_set_default_size(GTK_WINDOW(ui->picture_window), 640, 480);
+        if (ui->main_window != NULL) {
+            gtk_window_set_transient_for(GTK_WINDOW(ui->picture_window), GTK_WINDOW(ui->main_window));
+        }
+        ui->picture_view = gtk_picture_new();
+        gtk_picture_set_content_fit(GTK_PICTURE(ui->picture_view), GTK_CONTENT_FIT_CONTAIN);
+        gtk_window_set_child(GTK_WINDOW(ui->picture_window), ui->picture_view);
+        g_signal_connect(ui->picture_window, "destroy", G_CALLBACK(on_picture_destroy), ui);
+    }
+    gtk_picture_set_paintable(GTK_PICTURE(ui->picture_view), GDK_PAINTABLE(tex));
+    g_object_unref(tex);
+    gtk_widget_set_visible(ui->picture_window, TRUE);
+    gtk_window_present(GTK_WINDOW(ui->picture_window));
+}
+
 static void present_picture(Ui *ui, const char *path) {
     if (ui == NULL || path == NULL || path[0] == '\0') {
         return;
@@ -84,9 +123,14 @@ static void present_picture(Ui *ui, const char *path) {
 static void on_photo_clicked(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user) {
     GtkWidget *pic = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
     const char *path = pic != NULL ? g_object_get_data(G_OBJECT(pic), "path") : NULL;
+    int64_t *blob = pic != NULL ? g_object_get_data(G_OBJECT(pic), "blob") : NULL;
     (void)n_press;
     (void)x;
     (void)y;
+    if (blob != NULL) {
+        present_picture_bytes(user, *blob);
+        return;
+    }
     present_picture(user, path);
 }
 
@@ -182,6 +226,11 @@ void append_photo_row(Ui *ui, GtkWidget *view, const store_message *msg, GdkText
     gtk_widget_set_vexpand(pic, TRUE);
     style_photo(pic);
     g_object_set_data_full(G_OBJECT(pic), "path", g_strdup(msg->image), g_free);
+    if (ui != NULL && ui->client != NULL && messenger_client_is_remote(ui->client)) {
+        int64_t *id = g_new(int64_t, 1);
+        *id = msg->id;
+        g_object_set_data_full(G_OBJECT(pic), "blob", id, g_free);
+    }
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), 1);
     g_signal_connect(click, "released", G_CALLBACK(on_photo_clicked), ui);
     gtk_widget_add_controller(pic, GTK_EVENT_CONTROLLER(click));

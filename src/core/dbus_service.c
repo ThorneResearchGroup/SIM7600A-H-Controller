@@ -13,6 +13,14 @@
 
 #define BLOB_MAX (8 * 1024 * 1024)
 #define READ_MAX 64
+#define REMOTE_MAX 8
+#define PCM_N 320
+
+struct remote_slot {
+    GDBusConnection *bus;
+    guint reg;
+    int auth;
+};
 
 static const char *k_xml =
     "<node>"
@@ -56,6 +64,19 @@ static const char *k_xml =
     "      <arg type='x' name='id' direction='in'/>"
     "      <arg type='ay' name='data' direction='out'/>"
     "    </method>"
+    "    <method name='Password'>"
+    "      <arg type='s' name='password' direction='in'/>"
+    "      <arg type='i' name='status' direction='out'/>"
+    "      <arg type='s' name='message' direction='out'/>"
+    "    </method>"
+    "    <method name='Pcm'>"
+    "      <arg type='ay' name='frame' direction='in'/>"
+    "      <arg type='i' name='status' direction='out'/>"
+    "      <arg type='s' name='message' direction='out'/>"
+    "    </method>"
+    "    <signal name='Pcm'>"
+    "      <arg type='ay' name='frame'/>"
+    "    </signal>"
     "    <signal name='Event'>"
     "      <arg type='i' name='kind'/>"
     "      <arg type='s' name='text'/>"
@@ -78,6 +99,8 @@ struct messenger_service {
     guint reg;
     guint owner;
     GDBusNodeInfo *info;
+    char config_dir[SIM_PATH_MAX];
+    struct remote_slot remotes[REMOTE_MAX];
 };
 
 int messenger_introspect_ok(const char *xml) {
@@ -340,6 +363,139 @@ static int read_file_bytes(const char *path, unsigned char **out, size_t *out_n,
     return 0;
 }
 
+static int conn_remote(GDBusConnection *bus) {
+    return g_object_get_data(G_OBJECT(bus), "sim-remote") != NULL;
+}
+
+static int conn_auth(GDBusConnection *bus) {
+    return g_object_get_data(G_OBJECT(bus), "sim-auth") != NULL;
+}
+
+static int auth_windows(const messenger_service *svc) {
+    int i;
+    int n = 0;
+    if (svc == NULL) {
+        return 0;
+    }
+    for (i = 0; i < REMOTE_MAX; i++) {
+        if (svc->remotes[i].bus != NULL && svc->remotes[i].auth) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static void on_remote_closed(GDBusConnection *bus, gboolean remote_peer, GError *error, gpointer user) {
+    messenger_service *svc = user;
+    int i;
+    (void)remote_peer;
+    (void)error;
+    for (i = 0; i < REMOTE_MAX; i++) {
+        if (svc->remotes[i].bus == bus) {
+            g_dbus_connection_unregister_object(bus, svc->remotes[i].reg);
+            g_object_unref(bus);
+            svc->remotes[i].bus = NULL;
+            svc->remotes[i].reg = 0;
+            svc->remotes[i].auth = 0;
+        }
+    }
+}
+
+static void drop_remotes(messenger_service *svc) {
+    int i;
+    for (i = 0; i < REMOTE_MAX; i++) {
+        GDBusConnection *bus = svc->remotes[i].bus;
+        guint reg = svc->remotes[i].reg;
+        svc->remotes[i].bus = NULL;
+        svc->remotes[i].reg = 0;
+        svc->remotes[i].auth = 0;
+        if (bus == NULL) {
+            continue;
+        }
+        g_dbus_connection_unregister_object(bus, reg);
+        g_dbus_connection_close_sync(bus, NULL, NULL);
+        g_object_unref(bus);
+    }
+}
+
+static void mark_auth(messenger_service *svc, GDBusConnection *bus) {
+    int i;
+    g_object_set_data(G_OBJECT(bus), "sim-auth", GINT_TO_POINTER(1));
+    for (i = 0; i < REMOTE_MAX; i++) {
+        if (svc->remotes[i].bus == bus) {
+            svc->remotes[i].auth = 1;
+        }
+    }
+}
+
+static void emit_down(session *s, const void *frame, size_t n) {
+    GDBusConnection *bus = call_owner_conn(s);
+    GVariant *ay;
+    if (bus == NULL) {
+        return;
+    }
+    ay = g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, frame, n, 1);
+    (void)g_dbus_connection_emit_signal(bus, NULL, MESSENGER_BUS_PATH, MESSENGER_BUS_IFACE, "Pcm", g_variant_new("(@ay)", ay),
+                                       NULL);
+}
+
+static void emit_event(GDBusConnection *bus, const session_event *ev) {
+    if (bus == NULL) {
+        return;
+    }
+    (void)g_dbus_connection_emit_signal(bus, NULL, MESSENGER_BUS_PATH, MESSENGER_BUS_IFACE, "Event",
+                                        g_variant_new("(issiix)", ev->kind, ev->text, ev->extra, ev->code, ev->n1, (gint64)ev->id),
+                                        NULL);
+}
+
+static void on_password(messenger_service *svc, GDBusConnection *bus, GVariant *params, GDBusMethodInvocation *inv) {
+    const char *password = "";
+    int saved;
+    g_variant_get(params, "(&s)", &password);
+    if (!conn_remote(bus)) {
+        if (password[0] == '\0') {
+            finish_is(inv, SIM_OK, "");
+            return;
+        }
+        saved = remote_gate_save(svc->config_dir, password);
+        if (saved > 0) {
+            drop_remotes(svc);
+            remote_listen_boot(svc, svc->config_dir);
+        }
+        finish_is(inv, SIM_OK, "");
+        return;
+    }
+    if (remote_gate_check(svc->config_dir, password)) {
+        mark_auth(svc, bus);
+        finish_is(inv, SIM_OK, "");
+        return;
+    }
+    finish_is(inv, SIM_DENIED, "refused");
+}
+
+static void on_pcm_method(messenger_service *svc, GDBusConnection *bus, GVariant *params, GDBusMethodInvocation *inv) {
+    GVariant *ay = NULL;
+    gsize n = 0;
+    const guchar *bytes = NULL;
+    if (!conn_remote(bus)) {
+        finish_is(inv, SIM_DENIED, "refused");
+        return;
+    }
+    if (call_owner_conn(svc->sess) != (void *)bus) {
+        finish_is(inv, SIM_DENIED, "refused");
+        return;
+    }
+    g_variant_get(params, "(@ay)", &ay);
+    bytes = g_variant_get_fixed_array(ay, &n, 1);
+    if (!call_owner_push_up(svc->sess, bytes, n)) {
+        g_variant_unref(ay);
+        finish_is(inv, SIM_DENIED, "refused");
+        return;
+    }
+    g_variant_unref(ay);
+    finish_is(inv, SIM_OK, "");
+}
+
 static void on_request(messenger_service *svc, GDBusConnection *bus, const char *sender, GVariant *params,
                        GDBusMethodInvocation *inv) {
     sim_request req;
@@ -351,13 +507,17 @@ static void on_request(messenger_service *svc, GDBusConnection *bus, const char 
     const char *extra = "";
     const char *name = "";
     const char *path = "";
-    unsigned uid;
+    unsigned uid = 0;
+    int remote;
     memset(&req, 0, sizeof req);
     g_variant_get(params, "(i&s&s&s&siii)", &kind, &text, &extra, &name, &path, &n1, &n2, &n3);
-    uid = messenger_unix_uid(bus, sender);
-    if (!messenger_uid_allowed(uid)) {
-        finish_is(inv, SIM_DENIED, "refused");
-        return;
+    remote = conn_remote(bus);
+    if (!remote) {
+        uid = messenger_unix_uid(bus, sender);
+        if (!messenger_uid_allowed(uid)) {
+            finish_is(inv, SIM_DENIED, "refused");
+            return;
+        }
     }
     req.kind = (int)kind;
     sim_copy(req.text, sizeof req.text, text);
@@ -373,9 +533,21 @@ static void on_request(messenger_service *svc, GDBusConnection *bus, const char 
         finish_is(inv, (int)st, buf);
         return;
     }
-    if (messenger_needs_seat(req.kind) && !messenger_logind_graphical(bus, uid)) {
+    if (!remote && messenger_needs_seat(req.kind) && !messenger_logind_graphical(bus, uid)) {
         finish_is(inv, SIM_DENIED, MESSENGER_SEAT_DENY);
         return;
+    }
+    if (!call_owner_allows(svc->sess, bus, remote, auth_windows(svc) > 0, req.kind, svc->sess->info.call_state,
+                           svc->sess->info.call_answered)) {
+        finish_is(inv, SIM_DENIED, "refused");
+        return;
+    }
+    if (remote && req.kind == REQ_DIAL && svc->sess->info.call_state == 0) {
+        call_owner_claim(svc->sess, bus, 1);
+    } else if (remote && (req.kind == REQ_ANSWER || req.kind == REQ_VOICEMAIL)) {
+        call_owner_claim(svc->sess, bus, 1);
+    } else if (!remote && req.kind == REQ_DIAL) {
+        call_owner_claim(svc->sess, NULL, 0);
     }
     finish_is(inv, (int)session_request(svc->sess, &req), "");
 }
@@ -388,12 +560,16 @@ static void on_blob(messenger_service *svc, GDBusConnection *bus, const char *se
     unsigned char *data = NULL;
     size_t n = 0;
     const char *err = "missing";
-    unsigned uid;
+    unsigned uid = 0;
+    int remote;
     g_variant_get(params, "(x)", &id);
-    uid = messenger_unix_uid(bus, sender);
-    if (!messenger_uid_allowed(uid)) {
-        finish_error(inv, "refused");
-        return;
+    remote = conn_remote(bus);
+    if (!remote) {
+        uid = messenger_unix_uid(bus, sender);
+        if (!messenger_uid_allowed(uid)) {
+            finish_error(inv, "refused");
+            return;
+        }
     }
     if (store_message_by_id(session_db(svc->sess), (int64_t)id, &msg) != SIM_OK) {
         finish_error(inv, "missing");
@@ -402,7 +578,7 @@ static void on_blob(messenger_service *svc, GDBusConnection *bus, const char *se
     if (msg.image[0] != '\0') {
         path = msg.image;
     } else if (msg.audio[0] != '\0') {
-        if (!messenger_logind_graphical(bus, uid)) {
+        if (!remote && !messenger_logind_graphical(bus, uid)) {
             finish_error(inv, MESSENGER_SEAT_DENY);
             return;
         }
@@ -424,8 +600,21 @@ static void on_method(GDBusConnection *connection, const gchar *sender, const gc
     messenger_service *svc = user_data;
     (void)object_path;
     (void)interface_name;
-    if (!caller_ok(connection, sender) && strcmp(method_name, "Request") != 0 && strcmp(method_name, "ReadBlob") != 0) {
+    if (strcmp(method_name, "Password") == 0) {
+        on_password(svc, connection, parameters, invocation);
+        return;
+    }
+    if (conn_remote(connection) && !conn_auth(connection)) {
         finish_error(invocation, "refused");
+        return;
+    }
+    if (!conn_remote(connection) && !caller_ok(connection, sender) && strcmp(method_name, "Request") != 0 &&
+        strcmp(method_name, "ReadBlob") != 0) {
+        finish_error(invocation, "refused");
+        return;
+    }
+    if (strcmp(method_name, "Pcm") == 0) {
+        on_pcm_method(svc, connection, parameters, invocation);
         return;
     }
     if (strcmp(method_name, "Request") == 0) {
@@ -538,13 +727,19 @@ static GVariant *on_get(GDBusConnection *connection, const gchar *sender, const 
     messenger_service *svc = user_data;
     (void)object_path;
     (void)interface_name;
-    if (!caller_ok(connection, sender)) {
+    if (conn_remote(connection)) {
+        if (!conn_auth(connection)) {
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "refused");
+            return NULL;
+        }
+    } else if (!caller_ok(connection, sender)) {
         g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "refused");
         return NULL;
     }
     if (strcmp(property_name, "Info") == 0) {
         session_info info;
         session_info_copy(svc->sess, &info);
+        info.remote_windows = auth_windows(svc);
         return g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, &info, sizeof info, 1);
     }
     if (strcmp(property_name, "Unread") == 0) {
@@ -609,6 +804,7 @@ void messenger_service_free(messenger_service *svc) {
     if (svc->info != NULL) {
         g_dbus_node_info_unref(svc->info);
     }
+    drop_remotes(svc);
     sim_free(svc);
 }
 
@@ -643,7 +839,56 @@ int messenger_service_bind(messenger_service *svc, void *bus) {
         g_clear_error(&err);
         return -1;
     }
+    call_owner_set_down(emit_down);
     return 0;
+}
+
+void messenger_service_set_config(messenger_service *svc, const char *dir) {
+    if (svc == NULL) {
+        return;
+    }
+    sim_copy(svc->config_dir, sizeof svc->config_dir, dir);
+}
+
+int messenger_service_add_remote(messenger_service *svc, void *bus) {
+    GDBusConnection *conn = bus;
+    GError *err = NULL;
+    int i;
+    guint reg;
+    if (svc == NULL || conn == NULL || svc->info == NULL) {
+        return -1;
+    }
+    for (i = 0; i < REMOTE_MAX; i++) {
+        if (svc->remotes[i].bus == NULL) {
+            break;
+        }
+    }
+    if (i >= REMOTE_MAX) {
+        return -1;
+    }
+    g_object_set_data(G_OBJECT(conn), "sim-remote", GINT_TO_POINTER(1));
+    reg = g_dbus_connection_register_object(conn, MESSENGER_BUS_PATH, svc->info->interfaces[0], &k_vtable, svc, NULL, &err);
+    if (reg == 0) {
+        g_clear_error(&err);
+        return -1;
+    }
+    g_object_ref(conn);
+    svc->remotes[i].bus = conn;
+    svc->remotes[i].reg = reg;
+    svc->remotes[i].auth = 0;
+    g_signal_connect(conn, "closed", G_CALLBACK(on_remote_closed), svc);
+    return 0;
+}
+
+void *messenger_service_remote_bus(messenger_service *svc, int index) {
+    if (svc == NULL || index < 0 || index >= REMOTE_MAX) {
+        return NULL;
+    }
+    return svc->remotes[index].bus;
+}
+
+int messenger_service_remote_windows(messenger_service *svc) {
+    return auth_windows(svc);
 }
 
 void messenger_service_pump(messenger_service *svc) {
@@ -658,14 +903,20 @@ void messenger_service_pump(messenger_service *svc) {
             break;
         }
         if (ev.kind == EV_CALL && ev.n1 == 1) {
-            alerts_play(1);
+            if (auth_windows(svc) == 0) {
+                alerts_play(1);
+            }
         } else if (ev.kind == EV_NOTIFY) {
             alerts_play(2);
         }
-        if (svc->bus != NULL) {
-            (void)g_dbus_connection_emit_signal(
-                svc->bus, NULL, MESSENGER_BUS_PATH, MESSENGER_BUS_IFACE, "Event",
-                g_variant_new("(issiix)", ev.kind, ev.text, ev.extra, ev.code, ev.n1, (gint64)ev.id), NULL);
+        emit_event(svc->bus, &ev);
+        {
+            int slot;
+            for (slot = 0; slot < REMOTE_MAX; slot++) {
+                if (svc->remotes[slot].bus != NULL && svc->remotes[slot].auth) {
+                    emit_event(svc->remotes[slot].bus, &ev);
+                }
+            }
         }
     }
 }

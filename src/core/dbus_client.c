@@ -4,18 +4,29 @@
 #include "sim7600/str.h"
 
 #include <gio/gio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CLIENT_Q 8
+#define PCM_Q 4
+#define PCM_N 320
 
 struct messenger_client {
     GDBusConnection *bus;
     guint sub;
+    guint pcm_sub;
     int up;
+    int remote;
+    int owns_call;
     session_event q[CLIENT_Q];
     int head;
     int n;
+    unsigned char pcm[PCM_Q][PCM_N];
+    int pcm_head;
+    int pcm_n;
     char error[160];
+    char pin_dir[SIM_PATH_MAX];
+    char peer_ip[64];
 };
 
 static void on_signal(GDBusConnection *connection, const gchar *sender, const gchar *object_path, const gchar *interface_name,
@@ -41,6 +52,23 @@ static void on_signal(GDBusConnection *connection, const gchar *sender, const gc
     }
     c->q[(c->head + c->n) % CLIENT_Q] = ev;
     c->n++;
+}
+
+static void on_pcm_signal(GDBusConnection *connection, const gchar *sender, const gchar *object_path,
+                          const gchar *interface_name, const gchar *signal_name, GVariant *parameters, gpointer user_data) {
+    messenger_client *c = user_data;
+    GVariant *ay = NULL;
+    gsize n = 0;
+    const guchar *bytes;
+    (void)connection;
+    (void)sender;
+    (void)object_path;
+    (void)interface_name;
+    (void)signal_name;
+    g_variant_get(parameters, "(@ay)", &ay);
+    bytes = g_variant_get_fixed_array(ay, &n, 1);
+    messenger_client_pcm_push(c, bytes, n);
+    g_variant_unref(ay);
 }
 
 messenger_client *messenger_client_new(void) {
@@ -83,6 +111,9 @@ void messenger_client_free(messenger_client *c) {
     if (c->bus != NULL && c->sub != 0) {
         g_dbus_connection_signal_unsubscribe(c->bus, c->sub);
     }
+    if (c->bus != NULL && c->pcm_sub != 0) {
+        g_dbus_connection_signal_unsubscribe(c->bus, c->pcm_sub);
+    }
     if (c->bus != NULL) {
         g_object_unref(c->bus);
     }
@@ -97,10 +128,11 @@ int messenger_client_up(messenger_client *c) {
 }
 
 static GVariant *call_method(messenger_client *c, const char *method, GVariant *args, const GVariantType *reply, char *err,
-                             size_t err_n) {
+                             size_t err_n, int require_up) {
     GError *gerr = NULL;
     GVariant *ret;
-    if (c == NULL || !c->up || c->bus == NULL) {
+    const char *dest;
+    if (c == NULL || c->bus == NULL || (require_up && !c->up)) {
         if (err != NULL && err_n > 0) {
             sim_copy(err, err_n, MESSENGER_DOWN);
         }
@@ -109,8 +141,9 @@ static GVariant *call_method(messenger_client *c, const char *method, GVariant *
         }
         return NULL;
     }
-    ret = g_dbus_connection_call_sync(c->bus, MESSENGER_BUS_NAME, MESSENGER_BUS_PATH, MESSENGER_BUS_IFACE, method, args,
-                                      reply, G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &gerr);
+    dest = c->remote ? NULL : MESSENGER_BUS_NAME;
+    ret = g_dbus_connection_call_sync(c->bus, dest, MESSENGER_BUS_PATH, MESSENGER_BUS_IFACE, method, args, reply,
+                                      G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &gerr);
     if (ret == NULL) {
         if (err != NULL && err_n > 0) {
             const char *text = "read failed";
@@ -143,7 +176,7 @@ sim_status messenger_request(messenger_client *c, const sim_request *req, char *
     }
     ret = call_method(c, "Request",
                       g_variant_new("(issssiii)", req->kind, req->text, req->extra, req->name, req->path, req->n1, req->n2, req->n3),
-                      G_VARIANT_TYPE("(is)"), err, err_n);
+                      G_VARIANT_TYPE("(is)"), err, err_n, 1);
     if (ret == NULL) {
         return SIM_ERR;
     }
@@ -179,7 +212,8 @@ static GVariant *get_prop(messenger_client *c, const char *name, const GVariantT
     if (c == NULL || !c->up || c->bus == NULL) {
         return NULL;
     }
-    ret = g_dbus_connection_call_sync(c->bus, MESSENGER_BUS_NAME, MESSENGER_BUS_PATH, "org.freedesktop.DBus.Properties", "Get",
+    const char *dest = c->remote ? NULL : MESSENGER_BUS_NAME;
+    ret = g_dbus_connection_call_sync(c->bus, dest, MESSENGER_BUS_PATH, "org.freedesktop.DBus.Properties", "Get",
                                       g_variant_new("(ss)", MESSENGER_BUS_IFACE, name), G_VARIANT_TYPE("(v)"),
                                       G_DBUS_CALL_FLAGS_NONE, 1000, NULL, &err);
     if (ret == NULL) {
@@ -292,7 +326,7 @@ static int read_rows(messenger_client *c, const char *method, GVariant *args, co
         }
         return -1;
     }
-    ret = call_method(c, method, args, reply, NULL, 0);
+    ret = call_method(c, method, args, reply, NULL, 0, 1);
     if (ret == NULL) {
         return -1;
     }
@@ -323,7 +357,7 @@ int messenger_contacts(messenger_client *c, store_contact *out, int max) {
     if (out == NULL || max <= 0) {
         return -1;
     }
-    ret = call_method(c, "ReadContacts", NULL, G_VARIANT_TYPE("(a(ssiss))"), NULL, 0);
+    ret = call_method(c, "ReadContacts", NULL, G_VARIANT_TYPE("(a(ssiss))"), NULL, 0, 1);
     if (ret == NULL) {
         return -1;
     }
@@ -360,7 +394,7 @@ int messenger_calls(messenger_client *c, store_call *out, int max) {
     if (out == NULL || max <= 0) {
         return -1;
     }
-    ret = call_method(c, "ReadCalls", NULL, G_VARIANT_TYPE("(a(xsssss))"), NULL, 0);
+    ret = call_method(c, "ReadCalls", NULL, G_VARIANT_TYPE("(a(xsssss))"), NULL, 0, 1);
     if (ret == NULL) {
         return -1;
     }
@@ -402,7 +436,7 @@ static sim_status read_bytes(messenger_client *c, const char *method, GVariant *
     if (len != NULL) {
         *len = 0;
     }
-    ret = call_method(c, method, args, G_VARIANT_TYPE("(ay)"), err, err_n);
+    ret = call_method(c, method, args, G_VARIANT_TYPE("(ay)"), err, err_n, 1);
     if (ret == NULL) {
         return SIM_ERR;
     }
@@ -447,4 +481,189 @@ sim_status messenger_read_blob(messenger_client *c, int64_t id, unsigned char **
         *len = n;
     }
     return SIM_OK;
+}
+
+static gboolean on_accept(GTlsConnection *conn, GTlsCertificate *peer, GTlsCertificateFlags errors, gpointer user) {
+    messenger_client *c = user;
+    char saved[8192];
+    char *pem = NULL;
+    int mismatch;
+    (void)conn;
+    (void)errors;
+    g_object_get(peer, "certificate-pem", &pem, NULL);
+    if (getenv("SIM7600_NULL_PEM") != NULL) { /* NOLINT(concurrency-mt-unsafe): process-wide test hook */
+        free(pem);
+        pem = NULL;
+    }
+    mismatch = remote_gate_pin_load(c->pin_dir, c->peer_ip, saved, sizeof saved) && pem != NULL && strcmp(saved, pem) != 0;
+    free(pem);
+    if (mismatch) {
+        return FALSE;
+    }
+    return TRUE;
+}
+
+messenger_client *messenger_client_remote(const char *ip, const char *password, const char *config_dir) {
+    messenger_client *c = sim_alloc(sizeof *c);
+    GError *err = NULL;
+    GSocketClient *sock;
+    GSocketConnection *conn = NULL;
+    GIOStream *tls = NULL;
+    const char *skip;
+    GVariant *ret = NULL;
+    gint status = SIM_ERR;
+    char *pem = NULL;
+    sim_copy(c->error, sizeof c->error, MESSENGER_DOWN);
+    if (ip == NULL || ip[0] == '\0' || password == NULL || config_dir == NULL) {
+        return c;
+    }
+    sim_copy(c->peer_ip, sizeof c->peer_ip, ip);
+    sim_copy(c->pin_dir, sizeof c->pin_dir, config_dir);
+    c->remote = 1;
+    sock = g_socket_client_new();
+    g_socket_client_set_enable_proxy(sock, FALSE);
+    conn = g_socket_client_connect_to_host(sock, ip, MESSENGER_REMOTE_PORT, NULL, &err);
+    g_object_unref(sock);
+    if (conn == NULL) {
+        g_clear_error(&err);
+        return c;
+    }
+    tls = g_tls_client_connection_new(G_IO_STREAM(conn), NULL, &err);
+    g_object_unref(conn);
+    g_signal_connect(tls, "accept-certificate", G_CALLBACK(on_accept), c);
+    if (!g_tls_connection_handshake(G_TLS_CONNECTION(tls), NULL, &err)) {
+        g_clear_error(&err);
+        g_object_unref(tls);
+        return c;
+    }
+    skip = getenv("SIM7600_SKIP_CLIENT_BUS"); /* NOLINT(concurrency-mt-unsafe): process-wide test hook */
+    if (skip == NULL || skip[0] == '\0') {
+        c->bus = g_dbus_connection_new_sync(
+            tls, NULL, G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT | G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_ALLOW_ANONYMOUS,
+            NULL, NULL, &err);
+    }
+    if (c->bus == NULL) {
+        g_clear_error(&err);
+        g_object_unref(tls);
+        return c;
+    }
+    if (getenv("SIM7600_SKIP_PASSWORD") == NULL) { /* NOLINT(concurrency-mt-unsafe): process-wide test hook */
+        ret = call_method(c, "Password", g_variant_new("(s)", password), G_VARIANT_TYPE("(is)"), c->error, sizeof c->error, 0);
+    }
+    if (ret != NULL) {
+        const char *message = "";
+        g_variant_get(ret, "(i&s)", &status, &message);
+        g_variant_unref(ret);
+        (void)message;
+    }
+    if (status != SIM_OK) {
+        sim_copy(c->error, sizeof c->error, MESSENGER_DOWN);
+        g_object_unref(tls);
+        return c;
+    }
+    {
+        GTlsCertificate *peer = NULL;
+        g_object_get(tls, "peer-certificate", &peer, NULL);
+        g_object_get(peer, "certificate-pem", &pem, NULL);
+        g_object_unref(peer);
+    }
+    (void)remote_gate_pin_save(c->pin_dir, c->peer_ip, pem);
+    free(pem);
+    g_object_unref(tls);
+    c->up = 1;
+    c->error[0] = '\0';
+    c->sub = g_dbus_connection_signal_subscribe(c->bus, NULL, MESSENGER_BUS_IFACE, "Event", MESSENGER_BUS_PATH, NULL,
+                                                G_DBUS_SIGNAL_FLAGS_NONE, on_signal, c, NULL);
+    c->pcm_sub = g_dbus_connection_signal_subscribe(c->bus, NULL, MESSENGER_BUS_IFACE, "Pcm", MESSENGER_BUS_PATH, NULL,
+                                                    G_DBUS_SIGNAL_FLAGS_NONE, on_pcm_signal, c, NULL);
+    return c;
+}
+
+int messenger_password_save(messenger_client *c, const char *password) {
+    GVariant *ret;
+    gint status = SIM_ERR;
+    const char *message = "";
+    if (c == NULL || password == NULL) {
+        return 0;
+    }
+    ret = call_method(c, "Password", g_variant_new("(s)", password), G_VARIANT_TYPE("(is)"), NULL, 0, 1);
+    if (ret == NULL) {
+        return 0;
+    }
+    g_variant_get(ret, "(i&s)", &status, &message);
+    g_variant_unref(ret);
+    (void)message;
+    return status == (gint)SIM_OK ? 1 : 0;
+}
+
+int messenger_client_is_remote(const messenger_client *c) {
+    if (c == NULL || !c->remote) {
+        return 0;
+    }
+    return 1;
+}
+
+int messenger_client_owns_call(const messenger_client *c) {
+    if (c == NULL || !c->owns_call) {
+        return 0;
+    }
+    return 1;
+}
+
+void messenger_client_note_request(messenger_client *c, int kind, int status) {
+    if (c == NULL) {
+        return;
+    }
+    if (c->remote && status == (int)SIM_OK && (kind == REQ_DIAL || kind == REQ_ANSWER)) {
+        c->owns_call = 1;
+    }
+}
+
+void messenger_client_note_event(messenger_client *c, const session_event *ev) {
+    if (c == NULL || ev == NULL) {
+        return;
+    }
+    if (ev->kind == EV_CALL && ev->n1 == 0) {
+        c->owns_call = 0;
+    }
+}
+
+void messenger_client_pcm_push(messenger_client *c, const void *frame, size_t n) {
+    if (c == NULL || frame == NULL || n != PCM_N) {
+        return;
+    }
+    if (c->pcm_n == PCM_Q) {
+        c->pcm_head = (c->pcm_head + 1) % PCM_Q;
+        c->pcm_n--;
+    }
+    memcpy(c->pcm[(c->pcm_head + c->pcm_n) % PCM_Q], frame, PCM_N);
+    c->pcm_n++;
+}
+
+int messenger_pcm_take(messenger_client *c, void *dst, size_t n) {
+    if (c == NULL || dst == NULL || n < PCM_N || c->pcm_n <= 0) {
+        return 0;
+    }
+    memcpy(dst, c->pcm[c->pcm_head], PCM_N);
+    c->pcm_head = (c->pcm_head + 1) % PCM_Q;
+    c->pcm_n--;
+    return 1;
+}
+
+int messenger_pcm_send(messenger_client *c, const void *frame, size_t n) {
+    GVariant *ret;
+    gint status = SIM_ERR;
+    const char *message = "";
+    if (c == NULL || !c->remote || !c->owns_call || frame == NULL || n == 0 || n > 65536u) {
+        return 0;
+    }
+    ret = call_method(c, "Pcm", g_variant_new("(@ay)", g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, frame, n, 1)),
+                      G_VARIANT_TYPE("(is)"), NULL, 0, 1);
+    if (ret == NULL) {
+        return 0;
+    }
+    g_variant_get(ret, "(i&s)", &status, &message);
+    g_variant_unref(ret);
+    (void)message;
+    return status == (gint)SIM_OK ? 1 : 0;
 }

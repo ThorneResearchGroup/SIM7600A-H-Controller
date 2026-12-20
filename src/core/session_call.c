@@ -764,6 +764,7 @@ void finish_call(session *s, const char *result) {
     s->clcc_saw_wait = 0;
     s->clcc_wait_num[0] = '\0';
     s->call_result_pending[0] = '\0';
+    call_owner_clear(s);
     emit(s, EV_CALL, s->info.call_peer, why, 0, 0, 0);
     emit(s, EV_REFRESH, NULL, NULL, 0, 0, 0);
 }
@@ -778,7 +779,7 @@ static void open_pcm(session *s) {
         return;
     }
     s->pcm_fd = fd;
-    if (s->io.pcm_open != NULL &&
+    if (!call_owner_is_remote(s) && s->io.pcm_open != NULL &&
         s->io.pcm_open(s->io.ctx, audio_device_name(s->cfg.playback), audio_device_name(s->cfg.capture), 8000) == 0) {
         s->pcm_on = 1;
     }
@@ -1133,6 +1134,13 @@ void script_pcm_reg(session *s, int on, int timeout_ms) {
     if (s->pcm_path[0] == '\0' && s->cfg.pcm_port[0] == '\0') {
         return;
     }
+    if (on) {
+        if (call_owner_begin_vmute(s)) {
+            script_add(s, "AT+VMUTE=1", TAG_NONE, timeout_ms);
+        }
+    } else if (call_owner_end_vmute(s)) {
+        script_add(s, "AT+VMUTE=0", TAG_NONE, timeout_ms);
+    }
     script_add(s, pcm_reg_command(on), TAG_NONE, timeout_ms);
 }
 
@@ -1302,6 +1310,10 @@ int session_on_pcm(session *s, const void *frame, size_t n) {
             vm.stop = 1;
         }
     }
+    if (call_owner_is_remote(s)) {
+        call_owner_down(s, frame, n);
+        return 0;
+    }
     if (!s->info.call_speaker_muted && s->io.pcm_write != NULL) {
         int wrote = s->io.pcm_write(s->io.ctx, frame, n);
         if (wrote > 0) {
@@ -1327,6 +1339,10 @@ int session_pcm_uplink(session *s, int *peak) {
     vm_bind(s);
     if (vm.owner == s && (vm.phase == VM_ANN || vm.phase == VM_REC)) {
         vm_fill_announcement(s, cap, frame_n);
+    } else if (call_owner_is_remote(s)) {
+        if (!call_owner_take_up(s, cap, (size_t)frame_n)) {
+            memset(cap, 0, (size_t)frame_n);
+        }
     } else if (!s->info.call_muted && s->io.pcm_read != NULL) {
         got = s->io.pcm_read(s->io.ctx, cap, (size_t)frame_n);
         if (got != frame_n) {

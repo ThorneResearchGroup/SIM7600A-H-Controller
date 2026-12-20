@@ -38,6 +38,8 @@ sudo cmake --install build
 
 The installed names are `sim7600-messenger`, `sim7600-messengerd`, and `sim7600-messenger.desktop`. `sim7600-messengerd` is the systemd system service. The window and the CLI are clients of that service. Quitting the window leaves the modem registered. Only the daemon opens the AT port.
 
+`sim7600-messenger-client` is the window built from source on Windows and macOS. It links GTK, GLib, and GStreamer only, with no installer and no signing. Windows uses MSYS2 or vcpkg. macOS uses Homebrew.
+
 ## Run
 
 ```bash

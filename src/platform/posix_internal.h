@@ -83,6 +83,7 @@ int posix_mkdirs(void *ctx, const char *path, int mode);
 int posix_rename(void *ctx, const char *from, const char *to);
 int posix_file_size(void *ctx, const char *path, int64_t *out);
 int posix_list_dir(void *ctx, const char *path, char names[][64], int max, int *count);
+int posix_canon_path(void *ctx, const char *path, char *out, size_t n);
 int posix_spawn(void *ctx, char *const argv[], int *pid, int *out_fd);
 int posix_read_fd(void *ctx, int fd, char *buf, size_t n);
 int posix_signal(void *ctx, int pid, int sig);

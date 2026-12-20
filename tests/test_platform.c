@@ -493,6 +493,35 @@ static void test_files_and_process(void **state) {
     posix_state_free(ps);
 }
 
+static void test_canon_path(void **state) {
+    posix_state *ps;
+    platform io;
+    char dir[] = "/tmp/sim7600-canon-XXXXXX";
+    char got[SIM_PATH_MAX];
+    char tiny[4];
+    char *expect;
+    (void)state;
+
+    ps = posix_state_new();
+    assert_non_null(ps);
+    platform_posix_init(&io, ps);
+    assert_non_null(io.canon_path);
+    assert_int_equal(io.canon_path(io.ctx, NULL, got, sizeof got), -1);
+    assert_int_equal(io.canon_path(io.ctx, "/tmp", NULL, sizeof got), -1);
+    assert_int_equal(io.canon_path(io.ctx, "/tmp", got, 0), -1);
+    assert_int_equal(io.canon_path(io.ctx, "/no/such/sim7600-canon-missing", got, sizeof got), -1);
+    assert_non_null(mkdtemp(dir));
+    expect = realpath(dir, NULL);
+    assert_non_null(expect);
+    assert_int_equal(io.canon_path(io.ctx, dir, tiny, sizeof tiny), -1);
+    assert_int_equal(io.canon_path(io.ctx, dir, got, sizeof got), 0);
+    assert_string_equal(got, expect);
+    free(expect);
+    assert_int_equal(rmdir(dir), 0);
+    posix_state_free(ps);
+    printf("canon path\n");
+}
+
 static void test_platform_sysfs_attr(void **state) {
     posix_state *ps;
     platform io;
@@ -946,6 +975,7 @@ int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_gst_call_resample),
         cmocka_unit_test(test_files_and_process),
+        cmocka_unit_test(test_canon_path),
         cmocka_unit_test(test_platform_sysfs_attr),
         cmocka_unit_test(test_platform_spawn_long_path),
         cmocka_unit_test(test_platform_spawn_stderr),

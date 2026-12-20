@@ -19,6 +19,9 @@
 #include "sim7600/session.h"
 #include "sim7600/str.h"
 
+int messenger_has_password(messenger_client *c);
+int messenger_password_check(messenger_client *c, const char *password);
+
 const uint8_t mms_retrieve_body[71];
 
 static int g_rings;
@@ -499,6 +502,9 @@ static void client_edges(void) {
     memset(frame, 9, sizeof frame);
     memset(&ev, 0, sizeof ev);
     assert_int_equal(messenger_password_save(NULL, "x"), 0);
+    assert_int_equal(messenger_has_password(NULL), 0);
+    assert_int_equal(messenger_password_check(NULL, NULL), 0);
+    assert_int_equal(messenger_password_check(NULL, "x"), 0);
     {
         sim_request req;
         memset(&req, 0, sizeof req);
@@ -528,6 +534,9 @@ static void client_edges(void) {
     assert_int_equal(messenger_client_is_remote(down), 1);
     assert_int_equal(messenger_password_save(down, NULL), 0);
     assert_int_equal(messenger_password_save(down, "x"), 0);
+    assert_int_equal(messenger_has_password(down), 0);
+    assert_int_equal(messenger_password_check(down, NULL), 0);
+    assert_int_equal(messenger_password_check(down, "x"), 0);
     messenger_client_note_request(down, REQ_DIAL, SIM_ERR);
     messenger_client_note_request(down, REQ_SEND_SMS, SIM_OK);
     assert_int_equal(messenger_client_owns_call(down), 0);
@@ -854,6 +863,11 @@ static void test_remote(void **state) {
         set_key("SIM7600_ASSUME_UID", "1000");
         g_object_unref(sys);
     }
+    assert_int_equal(messenger_has_password(local), 0);
+    assert_int_equal(remote_gate_has(g_dir), 0);
+    assert_int_equal(messenger_password_check(local, ""), 0);
+    assert_int_equal(messenger_password_check(local, "secret"), 0);
+    assert_int_equal(remote_gate_has(g_dir), 0);
     assert_int_equal(messenger_password_save(local, ""), 1);
     set_key("SIM7600_URANDOM", "/dev/null");
     assert_int_equal(messenger_password_save(local, "secret"), 1);
@@ -864,6 +878,22 @@ static void test_remote(void **state) {
     assert_true(fd >= 0);
     assert_int_equal(read(fd, hash_a, sizeof hash_a), 48);
     close(fd);
+    assert_int_equal(messenger_has_password(local), 1);
+    assert_int_equal(messenger_password_check(local, "wrong"), 0);
+    fd = open(path, O_RDONLY);
+    assert_int_equal(read(fd, hash_b, sizeof hash_b), 48);
+    close(fd);
+    assert_memory_equal(hash_a, hash_b, 48);
+    assert_int_equal(messenger_password_check(local, "secret"), 1);
+    fd = open(path, O_RDONLY);
+    assert_int_equal(read(fd, hash_b, sizeof hash_b), 48);
+    close(fd);
+    assert_memory_equal(hash_a, hash_b, 48);
+    assert_int_equal(messenger_password_check(local, ""), 0);
+    fd = open(path, O_RDONLY);
+    assert_int_equal(read(fd, hash_b, sizeof hash_b), 48);
+    close(fd);
+    assert_memory_equal(hash_a, hash_b, 48);
     on_srv(close_listen, NULL);
     snprintf(path, sizeof path, "%s/remote-cert.pem", g_dir);
     unlink(path);
@@ -921,6 +951,8 @@ static void test_remote(void **state) {
         raw_call_fails(raw, "ReadTail", g_variant_new("(s)", ""), G_VARIANT_TYPE("(a(xsssssisss))"));
         raw_call_fails(raw, "Request", g_variant_new("(issssiii)", REQ_HANGUP, "", "", "", "", 0, 0, 0),
                        G_VARIANT_TYPE("(is)"));
+        raw_call_fails(raw, "HasPassword", NULL, G_VARIANT_TYPE("(b)"));
+        raw_call_fails(raw, "CheckPassword", g_variant_new("(s)", "secret"), G_VARIANT_TYPE("(is)"));
         {
             GError *prop_err = NULL;
             GVariant *prop = g_dbus_connection_call_sync(
@@ -942,6 +974,17 @@ static void test_remote(void **state) {
     set_key("SIM7600_SKIP_BUS", "");
     one = messenger_client_remote("127.0.0.1", "secret", g_dir);
     assert_int_equal(messenger_client_up(one), 1);
+    snprintf(path, sizeof path, "%s/remote-password", g_dir);
+    fd = open(path, O_RDONLY);
+    assert_int_equal(read(fd, hash_a, sizeof hash_a), 48);
+    close(fd);
+    assert_int_equal(messenger_has_password(one), 0);
+    assert_int_equal(messenger_password_check(one, "secret"), 0);
+    assert_int_equal(messenger_password_check(one, ""), 0);
+    fd = open(path, O_RDONLY);
+    assert_int_equal(read(fd, hash_b, sizeof hash_b), 48);
+    close(fd);
+    assert_memory_equal(hash_a, hash_b, 48);
     messenger_client_free(one);
     set_key("SIM7600_FAIL_TLS", "1");
     one = messenger_client_remote("127.0.0.1", "secret", g_dir);

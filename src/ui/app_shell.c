@@ -37,8 +37,18 @@ static void request_quit(Ui *ui) {
     ui->quit_posted = 1;
 }
 
+static void present_main(void *user) {
+    Ui *ui = user;
+    if (ui->main_window != NULL) {
+        gtk_window_present(GTK_WINDOW(ui->main_window));
+    }
+}
+
 static gboolean on_main_close(GtkWindow *win, gpointer user) {
-    (void)win;
+    if (tray_hides_on_close()) {
+        gtk_widget_set_visible(GTK_WIDGET(win), FALSE);
+        return TRUE;
+    }
     request_quit(user);
     return FALSE;
 }
@@ -957,6 +967,8 @@ static void build_main(Ui *ui) {
     gtk_box_append(GTK_BOX(box), ui->notice_label);
     gtk_window_set_child(GTK_WINDOW(ui->main_window), box);
     g_signal_connect(ui->main_window, "close-request", G_CALLBACK(on_main_close), ui);
+    tray_set_present(present_main, ui);
+    (void)tray_attach(ui->bus);
     window_refresh_chrome(ui);
     gtk_window_present(GTK_WINDOW(ui->main_window));
 }
@@ -1026,6 +1038,7 @@ int app_run(int argc, char **argv, session *sess, app_config *cfg, const platfor
         fprintf(stderr, "Could not save the configuration\n");
     }
     messenger_client_free(ui->client);
+    tray_detach();
     if (ui->bus != NULL && ui->action_sub != 0) {
         g_dbus_connection_signal_unsubscribe(ui->bus, ui->action_sub);
     }

@@ -686,6 +686,21 @@ static void open_pcm_edges(void *user) {
     sync_pcm_thread(g_modem);
     g_modem->io.pcm_open = saved;
     release_pcm();
+    arm_pcm_open();
+    g_fake.pcm_rate = 0;
+    sync_pcm_thread(g_modem);
+    assert_int_equal(g_modem->pcm_on, 1);
+    assert_int_equal(g_fake.pcm_rate, 8000);
+    release_pcm();
+    {
+        unsigned char frame[320];
+        memset(frame, 4, sizeof frame);
+        g_modem->pcm_fd = 7;
+        call_owner_clear(g_modem);
+        session_on_pcm(g_modem, frame, 320);
+        session_pcm_uplink(g_modem, NULL);
+        g_modem->pcm_fd = -1;
+    }
 }
 
 static void pump_events(void *user) {

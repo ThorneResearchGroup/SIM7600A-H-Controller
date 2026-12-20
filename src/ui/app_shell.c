@@ -37,8 +37,16 @@ static void request_quit(Ui *ui) {
     ui->quit_posted = 1;
 }
 
+int connect_choice_showing(void);
+void connect_choice_present(void);
+void connect_choice_open(Ui *ui);
+
 static void present_main(void *user) {
     Ui *ui = user;
+    if (connect_choice_showing()) {
+        connect_choice_present();
+        return;
+    }
     if (ui->main_window != NULL) {
         gtk_window_present(GTK_WINDOW(ui->main_window));
     }
@@ -895,8 +903,6 @@ const char *k_pause_text =
     "Transparent mode seizes the AT port. Send +++ to leave it. "
     "SMS, calls, data-mode changes, GNSS, USSD, HTTP, FTP, and mail stay paused until then.";
 
-void connect_choice_attach(Ui *ui, GtkWidget *box);
-
 static void build_main(Ui *ui) {
     GtkWidget *box;
     GtkWidget *header;
@@ -962,7 +968,6 @@ static void build_main(Ui *ui) {
     gtk_window_set_titlebar(GTK_WINDOW(ui->main_window), header);
 
     box = vbox_new();
-    connect_choice_attach(ui, box);
     ui->banner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     ui->banner_label = gtk_label_new(MESSENGER_DOWN);
     retry = gtk_button_new_with_label("Retry");
@@ -1008,7 +1013,6 @@ static void build_main(Ui *ui) {
     tray_set_present(present_main, ui);
     (void)tray_attach(ui->bus);
     window_refresh_chrome(ui);
-    gtk_window_present(GTK_WINDOW(ui->main_window));
 }
 
 static void on_activate(GtkApplication *app, gpointer user) {
@@ -1026,12 +1030,11 @@ static void on_activate(GtkApplication *app, gpointer user) {
                 G_DBUS_SIGNAL_FLAGS_NONE, on_notify_action, ui, NULL);
         }
         build_main(ui);
+        connect_choice_open(ui);
         ui->worker = g_thread_new("sim7600", worker_main, ui);
         g_timeout_add(80, ui_tick, ui);
     }
-    if (ui->main_window != NULL) {
-        gtk_window_present(GTK_WINDOW(ui->main_window));
-    }
+    present_main(ui);
 }
 
 char g_file_port[64];

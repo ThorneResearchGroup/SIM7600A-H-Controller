@@ -579,6 +579,10 @@ messenger_client *messenger_client_remote(const char *ip, const char *password, 
     return c;
 }
 
+int messenger_has_password(messenger_client *c);
+
+int messenger_password_check(messenger_client *c, const char *password);
+
 int messenger_password_save(messenger_client *c, const char *password) {
     GVariant *ret;
     gint status = SIM_ERR;
@@ -587,6 +591,38 @@ int messenger_password_save(messenger_client *c, const char *password) {
         return 0;
     }
     ret = call_method(c, "Password", g_variant_new("(s)", password), G_VARIANT_TYPE("(is)"), NULL, 0, 1);
+    if (ret == NULL) {
+        return 0;
+    }
+    g_variant_get(ret, "(i&s)", &status, &message);
+    g_variant_unref(ret);
+    (void)message;
+    return status == (gint)SIM_OK ? 1 : 0;
+}
+
+int messenger_has_password(messenger_client *c) {
+    GVariant *ret;
+    gboolean has = FALSE;
+    if (c == NULL) {
+        return 0;
+    }
+    ret = call_method(c, "HasPassword", NULL, G_VARIANT_TYPE("(b)"), NULL, 0, 1);
+    if (ret == NULL) {
+        return 0;
+    }
+    g_variant_get(ret, "(b)", &has);
+    g_variant_unref(ret);
+    return has ? 1 : 0;
+}
+
+int messenger_password_check(messenger_client *c, const char *password) {
+    GVariant *ret;
+    gint status = SIM_ERR;
+    const char *message = "";
+    if (c == NULL || password == NULL) {
+        return 0;
+    }
+    ret = call_method(c, "CheckPassword", g_variant_new("(s)", password), G_VARIANT_TYPE("(is)"), NULL, 0, 1);
     if (ret == NULL) {
         return 0;
     }

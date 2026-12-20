@@ -69,6 +69,14 @@ static const char *k_xml =
     "      <arg type='i' name='status' direction='out'/>"
     "      <arg type='s' name='message' direction='out'/>"
     "    </method>"
+    "    <method name='HasPassword'>"
+    "      <arg type='b' name='has' direction='out'/>"
+    "    </method>"
+    "    <method name='CheckPassword'>"
+    "      <arg type='s' name='password' direction='in'/>"
+    "      <arg type='i' name='status' direction='out'/>"
+    "      <arg type='s' name='message' direction='out'/>"
+    "    </method>"
     "    <method name='Pcm'>"
     "      <arg type='ay' name='frame' direction='in'/>"
     "      <arg type='i' name='status' direction='out'/>"
@@ -473,6 +481,31 @@ static void on_password(messenger_service *svc, GDBusConnection *bus, GVariant *
     finish_is(inv, SIM_DENIED, "refused");
 }
 
+/* A TLS peer is refused here. The account file is not read or written. */
+static void on_has_password(messenger_service *svc, GDBusConnection *bus, GDBusMethodInvocation *inv) {
+    gboolean has;
+    if (conn_remote(bus)) {
+        finish_error(inv, "refused");
+        return;
+    }
+    has = remote_gate_has(svc->config_dir) ? TRUE : FALSE;
+    g_dbus_method_invocation_return_value(inv, g_variant_new("(b)", has));
+}
+
+static void on_check_password(messenger_service *svc, GDBusConnection *bus, GVariant *params, GDBusMethodInvocation *inv) {
+    const char *password = "";
+    if (conn_remote(bus)) {
+        finish_is(inv, SIM_DENIED, "refused");
+        return;
+    }
+    g_variant_get(params, "(&s)", &password);
+    if (remote_gate_check(svc->config_dir, password)) {
+        finish_is(inv, SIM_OK, "");
+        return;
+    }
+    finish_is(inv, SIM_DENIED, "refused");
+}
+
 static void on_pcm_method(messenger_service *svc, GDBusConnection *bus, GVariant *params, GDBusMethodInvocation *inv) {
     GVariant *ay = NULL;
     gsize n = 0;
@@ -611,6 +644,14 @@ static void on_method(GDBusConnection *connection, const gchar *sender, const gc
     if (!conn_remote(connection) && !caller_ok(connection, sender) && strcmp(method_name, "Request") != 0 &&
         strcmp(method_name, "ReadBlob") != 0) {
         finish_error(invocation, "refused");
+        return;
+    }
+    if (strcmp(method_name, "HasPassword") == 0) {
+        on_has_password(svc, connection, invocation);
+        return;
+    }
+    if (strcmp(method_name, "CheckPassword") == 0) {
+        on_check_password(svc, connection, parameters, invocation);
         return;
     }
     if (strcmp(method_name, "Pcm") == 0) {

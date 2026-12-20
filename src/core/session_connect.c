@@ -265,6 +265,43 @@ static void build_init(session *s) {
 }
 
 static int silent_reset_used;
+static int64_t usb_cycle_at;
+
+static void remember_hub(session *s, const port_scan *scan) {
+    char port[SIM_PATH_MAX];
+    if (scan->usb[0] == '\0') {
+        return;
+    }
+    if (ports_modem_hub_port(&s->io, "/sys/bus/usb/devices", scan->usb, port, sizeof port) != SIM_OK) {
+        return;
+    }
+    (void)usb_port_remember(&s->io, s->cfg.data_dir, port);
+}
+
+static int cycle_usb(session *s, port_scan *scan, int *silent, int *probed) {
+    char port[SIM_PATH_MAX];
+    char line[SIM_PATH_MAX + 16];
+    int64_t now = 0;
+    if (s->io.mono_ms != NULL) {
+        now = s->io.mono_ms(s->io.ctx);
+    }
+    if (usb_recover(&s->io, s->cfg.data_dir, scan->usb, now, &usb_cycle_at, port, sizeof port) != SIM_OK) {
+        drop_link(s, "No AT port found");
+        return -1;
+    }
+    sim_fmt(line, sizeof line, "usb cycle %s", port);
+    log_msg(s, line);
+    wait_for_modem(s, scan);
+    if (scan->usb[0] != '\0') {
+        inhibit_from_usb(s, scan->usb);
+        (void)mm_claim(&s->io, s->inhibit, &s->lease);
+    }
+    if (apply_choice(s, scan, silent, probed) != 0) {
+        drop_link(s, "No AT port found");
+        return -1;
+    }
+    return 0;
+}
 
 void begin_connect(session *s) {
     int fd = -1;
@@ -308,22 +345,25 @@ void begin_connect(session *s) {
             (void)mm_reset(&s->io);
             wait_for_modem(s, &scan);
             if (scan.usb[0] == '\0') {
-                drop_link(s, "No AT port found");
-                return;
+                if (cycle_usb(s, &scan, &silent, &probed) != 0) {
+                    return;
+                }
+            } else {
+                inhibit_from_usb(s, scan.usb);
+                (void)mm_claim(&s->io, s->inhibit, &s->lease);
+                silent = 0;
+                probed = 0;
+                if (apply_choice(s, &scan, &silent, &probed) != 0) {
+                    if (cycle_usb(s, &scan, &silent, &probed) != 0) {
+                        return;
+                    }
+                }
             }
-            inhibit_from_usb(s, scan.usb);
-            (void)mm_claim(&s->io, s->inhibit, &s->lease);
-            silent = 0;
-            probed = 0;
-            if (apply_choice(s, &scan, &silent, &probed) != 0) {
-                drop_link(s, "No AT port found");
-                return;
-            }
-        } else {
-            drop_link(s, "No AT port found");
+        } else if (cycle_usb(s, &scan, &silent, &probed) != 0) {
             return;
         }
     }
+    remember_hub(s, &scan);
     if (probed && !recovered) {
         silent_reset_used = 0;
     }

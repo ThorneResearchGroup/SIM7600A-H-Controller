@@ -41,6 +41,7 @@ set(SIM_CORE_SOURCES
     src/core/sms.c
     src/core/at.c
     src/core/ports.c
+    src/core/usb_cycle.c
     src/core/mm.c
     src/core/cli.c
     src/core/modem_field.c
@@ -90,6 +91,7 @@ endfunction()
 
 add_library(sim7600_core STATIC ${SIM_CORE_SOURCES})
 target_include_directories(sim7600_core PUBLIC include)
+target_compile_definitions(sim7600_core PUBLIC "SIM7600_USB_CYCLE_HELPER=\"/usr/local/libexec/sim7600-usb-cycle\"")
 target_link_libraries(sim7600_core PUBLIC sim7600_warnings PkgConfig::SQLITE3 PkgConfig::OSMOGSM PkgConfig::LIBGPS PkgConfig::LIBCURL PkgConfig::GIO PkgConfig::MMGLIB m)
 sim7600_instrument(sim7600_core)
 
@@ -244,8 +246,17 @@ target_link_libraries(test_dbus PRIVATE -Wl,--whole-archive sim7600_platform -Wl
 sim7600_instrument(test_dbus)
 add_test(NAME test_dbus COMMAND test_dbus)
 
+add_executable(sim7600-usb-cycle src/usb_cycle_main.c)
+target_link_libraries(sim7600-usb-cycle PRIVATE sim7600_platform)
+sim7600_instrument(sim7600-usb-cycle)
+
 include(GNUInstallDirs)
 install(TARGETS sim7600-messenger sim7600-messengerd RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS sim7600-usb-cycle RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
+install(FILES data/sim7600-usb-cycle.sudoers
+    DESTINATION /etc/sudoers.d
+    RENAME sim7600-usb-cycle
+    PERMISSIONS OWNER_READ GROUP_READ)
 install(FILES data/sim7600-messengerd.service DESTINATION lib/systemd/system)
 install(FILES data/sim7600-messenger.sysusers DESTINATION lib/sysusers.d RENAME sim7600-messenger.conf)
 install(FILES data/org.thorne.sim7600.Messenger.conf DESTINATION share/dbus-1/system.d)

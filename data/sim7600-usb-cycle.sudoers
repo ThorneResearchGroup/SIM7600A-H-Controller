@@ -1,0 +1,1 @@
+sim7600 ALL=(root) NOPASSWD: /usr/local/libexec/sim7600-usb-cycle

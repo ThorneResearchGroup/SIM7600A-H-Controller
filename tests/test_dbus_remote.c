@@ -451,6 +451,7 @@ static gboolean accept_any(GTlsConnection *conn, GTlsCertificate *peer, GTlsCert
 
 static GDBusConnection *raw_remote(void) {
     GSocketClient *sock = g_socket_client_new();
+    g_socket_client_set_enable_proxy(sock, FALSE);
     GError *err = NULL;
     GSocketConnection *conn;
     GIOStream *tls;
@@ -1160,6 +1161,7 @@ static void test_remote(void **state) {
             slots[n] = raw_remote();
         }
         sock = g_socket_client_new();
+        g_socket_client_set_enable_proxy(sock, FALSE);
         conn = g_socket_client_connect_to_host(sock, "127.0.0.1", MESSENGER_REMOTE_PORT, NULL, &errg);
         g_object_unref(sock);
         if (conn != NULL) {

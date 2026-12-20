@@ -521,6 +521,7 @@ messenger_client *messenger_client_remote(const char *ip, const char *password, 
     sim_copy(c->pin_dir, sizeof c->pin_dir, config_dir);
     c->remote = 1;
     sock = g_socket_client_new();
+    g_socket_client_set_enable_proxy(sock, FALSE);
     conn = g_socket_client_connect_to_host(sock, ip, MESSENGER_REMOTE_PORT, NULL, &err);
     g_object_unref(sock);
     if (conn == NULL) {

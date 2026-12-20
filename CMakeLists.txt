@@ -327,6 +327,12 @@ target_link_libraries(test_dbus PRIVATE -Wl,--whole-archive sim7600_platform -Wl
 sim7600_instrument(test_dbus)
 add_test(NAME test_dbus COMMAND test_dbus)
 
+add_executable(test_main_gate tests/test_main_gate.c src/ui/main_gate/main_gate.c)
+target_include_directories(test_main_gate PRIVATE src/ui)
+target_link_libraries(test_main_gate PRIVATE sim7600_warnings PkgConfig::CMOCKA)
+sim7600_instrument(test_main_gate)
+add_test(NAME test_main_gate COMMAND test_main_gate)
+
 add_executable(test_dbus_remote tests/test_dbus_remote.c tests/session_fake.c src/core/remote_listen/remote_listen.c)
 target_include_directories(test_dbus_remote PRIVATE src/core)
 target_link_libraries(test_dbus_remote PRIVATE -Wl,--whole-archive sim7600_platform -Wl,--no-whole-archive PkgConfig::CMOCKA PkgConfig::GNUTLS)

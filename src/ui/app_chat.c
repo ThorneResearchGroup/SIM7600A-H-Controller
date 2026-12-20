@@ -2,9 +2,13 @@
 
 #include "app_internal.h"
 
+#include "main_gate/main_gate.h"
+
 #include <unistd.h>
 
 void single_window_attach(void *ui);
+int connect_choice_account_ready(void);
+int connect_choice_showing(void);
 int window_is_single(const Ui *ui);
 void window_show_page(Ui *ui, const char *name);
 void window_see_missed_peer(Ui *ui, const char *peer);
@@ -223,7 +227,9 @@ static void ensure_chat_window(Ui *ui, int slot, const char *number) {
     int width = ui->cfg->chat_w > 0 ? ui->cfg->chat_w : 420;
     int height = ui->cfg->chat_h > 0 ? ui->cfg->chat_h : 480;
     if (chat->window != NULL) {
-        gtk_window_present(GTK_WINDOW(chat->window));
+        if (messenger_may_present_main(connect_choice_account_ready(), connect_choice_showing())) {
+            gtk_window_present(GTK_WINDOW(chat->window));
+        }
         return;
     }
     chat->ui = ui;
@@ -281,7 +287,9 @@ static void ensure_chat_window(Ui *ui, int slot, const char *number) {
     g_signal_connect(chat->composer, "changed", G_CALLBACK(on_compose_changed), chat);
     g_signal_connect(chat->window, "close-request", G_CALLBACK(on_chat_close), chat);
     g_signal_connect(chat->window, "destroy", G_CALLBACK(on_chat_destroy), chat);
-    gtk_window_present(GTK_WINDOW(chat->window));
+    if (messenger_may_present_main(connect_choice_account_ready(), connect_choice_showing())) {
+        gtk_window_present(GTK_WINDOW(chat->window));
+    }
     mark_seen(ui, number, 0);
 }
 
@@ -308,7 +316,9 @@ static void bind_embedded_chat(Ui *ui, const char *number) {
     ui->opens[0].open = 1;
     g_mutex_unlock(&ui->req_mu);
     window_show_page(ui, "thread");
-    gtk_window_present(GTK_WINDOW(ui->main_window));
+    if (messenger_may_present_main(connect_choice_account_ready(), connect_choice_showing())) {
+        gtk_window_present(GTK_WINDOW(ui->main_window));
+    }
     mark_seen(ui, number, 0);
     window_see_missed_peer(ui, number);
     window_refresh_thread(ui);

@@ -1,4 +1,5 @@
 #include "../app_internal.h"
+#include "../main_gate/main_gate.h"
 
 int messenger_has_password(messenger_client *c);
 int messenger_password_check(messenger_client *c, const char *password);
@@ -14,9 +15,14 @@ static GtkWidget *g_ip;
 static GtkWidget *g_remote_pw;
 static GtkCheckButton *g_here;
 static int g_leaving;
+static int g_account_ready;
 
 int connect_choice_showing(void) {
     return g_login != NULL;
+}
+
+int connect_choice_account_ready(void) {
+    return g_account_ready;
 }
 
 void connect_choice_present(void) {
@@ -85,6 +91,7 @@ static void finish_login(Ui *ui, messenger_client *next) {
     if (next != NULL) {
         app_replace_client(ui, next);
     }
+    g_account_ready = 1;
     login = g_login;
     g_login = NULL;
     g_leaving = 1;
@@ -94,7 +101,8 @@ static void finish_login(Ui *ui, messenger_client *next) {
     if (login != NULL) {
         gtk_window_destroy(GTK_WINDOW(login));
     }
-    if (ui->main_window != NULL) {
+    if (ui->main_window != NULL &&
+        messenger_may_present_main(connect_choice_account_ready(), connect_choice_showing())) {
         gtk_window_present(GTK_WINDOW(ui->main_window));
     }
     if (ui->app != NULL) {

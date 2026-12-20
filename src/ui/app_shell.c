@@ -2,6 +2,7 @@
 
 #include "app_internal.h"
 
+#include "main_gate/main_gate.h"
 #include "sim7600/cli.h"
 
 static void save_main_size(Ui *ui) {
@@ -38,6 +39,7 @@ static void request_quit(Ui *ui) {
 }
 
 int connect_choice_showing(void);
+int connect_choice_account_ready(void);
 void connect_choice_present(void);
 void connect_choice_open(Ui *ui);
 
@@ -47,7 +49,8 @@ static void present_main(void *user) {
         connect_choice_present();
         return;
     }
-    if (ui->main_window != NULL) {
+    if (ui->main_window != NULL &&
+        messenger_may_present_main(connect_choice_account_ready(), connect_choice_showing())) {
         gtk_window_present(GTK_WINDOW(ui->main_window));
     }
 }

@@ -16,8 +16,34 @@
 #include "sim7600/str.h"
 #include "sim7600/text.h"
 
+#include <sqlite3.h>
+
 #include "session_fake.h"
 #include "../src/core/session_internal.h"
+
+void hold_sms(session *s, const char *note);
+void sms_kick(session *s);
+int submit_sms_part(session *s);
+int store_load_sending(store *db, store_message *out, int max);
+void store_sending_sql(const char *sql);
+void send_first_cmgs(session *s);
+int session_at_hold(const at_engine *at);
+void session_at_clear(const at_engine *at);
+
+static int count_at(const char *sent, const char *cmd) {
+    int n = 0;
+    const char *p = sent;
+    size_t len;
+    if (sent == NULL || cmd == NULL) {
+        return 0;
+    }
+    len = strlen(cmd);
+    while ((p = strstr(p, cmd)) != NULL) {
+        n++;
+        p += len;
+    }
+    return n;
+}
 
 #pragma message "cnmi fallback"
 
@@ -295,26 +321,479 @@ void test_session_sms(void **state) {
     }
 
     {
-        int saw = 0;
-        fake.next_error = 1;
+        int base = count_at(fake.sent, "AT+CMGS=");
+        int saw_fail = 0;
+        int queued = 0;
+        sim_copy(fake.inject, sizeof fake.inject, "\r\n+CMS ERROR: 500\r\n");
         memset(&req, 0, sizeof req);
         req.kind = REQ_SEND_SMS;
         sim_copy(req.text, sizeof req.text, "nope");
         sim_copy(req.extra, sizeof req.extra, "+15550010");
         assert_int_equal(session_request(modem, &req), SIM_OK);
         for (spins = 0; spins < 200; spins++) {
-            if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR &&
-                strcmp(ev.text, "Message was not sent") == 0) {
-                saw = 1;
+            if (session_poll(modem, &ev) == 1 && ev.kind == EV_ERROR && strcmp(ev.text, "Message was not sent") == 0) {
+                saw_fail = 1;
             }
-            if (saw && session_messages(modem, "+15550010", messages, 4) == 1 &&
-                strcmp(messages[0].status, "failed") == 0) {
+            if (count_at(fake.sent, "AT+CMGS=") >= base + 1 && modem->phase == PH_WAIT && modem->script_n == 0 &&
+                modem->act == ACT_SMS_SEND) {
                 break;
             }
         }
-        assert_int_equal(saw, 1);
+        assert_int_equal(saw_fail, 0);
         assert_int_equal(session_messages(modem, "+15550010", messages, 4), 1);
+        assert_string_equal(messages[0].status, "sending");
+        assert_int_equal(count_at(fake.sent, "AT+CMGS="), base + 1);
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_SEND_SMS;
+        sim_copy(req.text, sizeof req.text, "later");
+        sim_copy(req.extra, sizeof req.extra, "+15550011");
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        for (spins = 0; spins < 10; spins++) {
+            session_poll(modem, &ev);
+        }
+        assert_int_equal(count_at(fake.sent, "AT+CMGS="), base + 1);
+        assert_int_equal(session_messages(modem, "+15550011", messages, 4), 0);
+        queued = 1;
+        assert_int_equal(queued, 1);
+        sim_copy(fake.inject, sizeof fake.inject, "\r\n+CMS ERROR: 38\r\n");
+        fake.now = 15000;
+        for (spins = 0; spins < 200; spins++) {
+            if (session_poll(modem, &ev) == 1 && strcmp(ev.text, "Message was not sent") == 0) {
+                saw_fail = 1;
+            }
+            if (count_at(fake.sent, "AT+CMGS=") >= base + 2 && modem->script_n == 0 && modem->phase == PH_WAIT) {
+                break;
+            }
+        }
+        assert_int_equal(saw_fail, 0);
+        assert_int_equal(session_messages(modem, "+15550010", messages, 4), 1);
+        assert_string_equal(messages[0].status, "sending");
+        assert_int_equal(count_at(fake.sent, "AT+CMGS="), base + 2);
+        fake.inject[0] = '\0';
+        fake.now = 30000;
+        for (spins = 0; spins < 200; spins++) {
+            session_poll(modem, &ev);
+            if (session_messages(modem, "+15550010", messages, 4) == 1 && strcmp(messages[0].status, "sent") == 0) {
+                break;
+            }
+        }
+        assert_string_equal(messages[0].status, "sent");
+        assert_int_equal(count_at(fake.sent, "AT+CMGS="), base + 3);
+        for (spins = 0; spins < 200; spins++) {
+            session_poll(modem, &ev);
+            if (session_messages(modem, "+15550011", messages, 4) == 1 && strcmp(messages[0].status, "sent") == 0) {
+                break;
+            }
+        }
+        assert_int_equal(session_messages(modem, "+15550011", messages, 4), 1);
+        assert_string_equal(messages[0].status, "sent");
+        base = count_at(fake.sent, "AT+CMGS=");
+        fake.now = 90000;
+        for (spins = 0; spins < 30; spins++) {
+            session_poll(modem, &ev);
+        }
+        assert_int_equal(count_at(fake.sent, "AT+CMGS="), base);
+        assert_string_equal(messages[0].status, "sent");
+    }
+
+    {
+        int base = count_at(fake.sent, "AT+CMGS=");
+        sim_copy(fake.inject, sizeof fake.inject, "\r\n+CME ERROR: 10\r\n");
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_SEND_SMS;
+        sim_copy(req.text, sizeof req.text, "cme");
+        sim_copy(req.extra, sizeof req.extra, "+15550012");
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        for (spins = 0; spins < 80; spins++) {
+            session_poll(modem, &ev);
+            if (count_at(fake.sent, "AT+CMGS=") >= base + 1 && modem->script_n == 0 && modem->phase == PH_WAIT) {
+                break;
+            }
+        }
+        assert_int_equal(session_messages(modem, "+15550012", messages, 4), 1);
+        assert_string_equal(messages[0].status, "sending");
+        fake.inject[0] = '\0';
+        fake.now = 120000;
+        for (spins = 0; spins < 200; spins++) {
+            session_poll(modem, &ev);
+            if (session_messages(modem, "+15550012", messages, 4) == 1 && strcmp(messages[0].status, "sent") == 0) {
+                break;
+            }
+        }
+        assert_string_equal(messages[0].status, "sent");
+        assert_int_equal(count_at(fake.sent, "AT+CMGS="), base + 2);
+    }
+
+    {
+        int base = count_at(fake.sent, "AT+CMGS=");
+        sim_copy(fake.inject, sizeof fake.inject, "\r\nOK\r\n");
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_SEND_SMS;
+        sim_copy(req.text, sizeof req.text, "bare");
+        sim_copy(req.extra, sizeof req.extra, "+15550013");
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        for (spins = 0; spins < 80; spins++) {
+            session_poll(modem, &ev);
+            if (count_at(fake.sent, "AT+CMGS=") >= base + 1 && modem->script_n == 0 && modem->phase == PH_WAIT) {
+                break;
+            }
+        }
+        assert_int_equal(session_messages(modem, "+15550013", messages, 4), 1);
+        assert_string_equal(messages[0].status, "sending");
+        fake.inject[0] = '\0';
+        fake.now = 150000;
+        for (spins = 0; spins < 200; spins++) {
+            session_poll(modem, &ev);
+            if (session_messages(modem, "+15550013", messages, 4) == 1 && strcmp(messages[0].status, "sent") == 0) {
+                break;
+            }
+        }
+        assert_string_equal(messages[0].status, "sent");
+        assert_int_equal(count_at(fake.sent, "AT+CMGS="), base + 2);
+    }
+
+    {
+        int base = count_at(fake.sent, "AT+CMGS=");
+        char long_text[220];
+        memset(long_text, 'a', 200);
+        long_text[200] = '\0';
+        fake.inject[0] = '\0';
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_SEND_SMS;
+        sim_copy(req.text, sizeof req.text, long_text);
+        sim_copy(req.extra, sizeof req.extra, "+15550014");
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        for (spins = 0; spins < 200; spins++) {
+            session_poll(modem, &ev);
+            if (session_messages(modem, "+15550014", messages, 4) == 1 && strcmp(messages[0].status, "sent") == 0) {
+                break;
+            }
+        }
+        assert_string_equal(messages[0].status, "sent");
+        assert_int_equal(count_at(fake.sent, "AT+CMGS="), base + 2);
+        base = count_at(fake.sent, "AT+CMGS=");
+        fake.now += 15000;
+        for (spins = 0; spins < 20; spins++) {
+            session_poll(modem, &ev);
+        }
+        assert_int_equal(count_at(fake.sent, "AT+CMGS="), base);
+    }
+
+    {
+        int base = count_at(fake.sent, "AT+CMGS=");
+        fake.inject[0] = '\0';
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_SEND_SMS;
+        sim_copy(req.text, sizeof req.text, "split");
+        sim_copy(req.extra, sizeof req.extra, "+15550015");
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        for (spins = 0; spins < 40; spins++) {
+            session_poll(modem, &ev);
+            if (modem->payload_sent == 1 && modem->act == ACT_SMS_SEND) {
+                break;
+            }
+        }
+        assert_int_equal(modem->payload_sent, 1);
+        modem->sms_parts = 2;
+        modem->sms_hex[1][0] = 'A';
+        modem->sms_hex[1][1] = 'A';
+        modem->sms_hex[1][2] = '\0';
+        for (spins = 0; spins < 40; spins++) {
+            session_poll(modem, &ev);
+            if (session_messages(modem, "+15550015", messages, 4) == 1 && strcmp(messages[0].status, "failed") == 0) {
+                break;
+            }
+        }
+        assert_int_equal(session_messages(modem, "+15550015", messages, 4), 1);
         assert_string_equal(messages[0].status, "failed");
+        assert_int_equal(count_at(fake.sent, "AT+CMGS="), base + 1);
+    }
+
+    {
+        int base = count_at(fake.sent, "AT+CMGS=");
+        sim_copy(fake.inject, sizeof fake.inject, "\r\n+CMGS: 9\r\nERROR\r\n");
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_SEND_SMS;
+        sim_copy(req.text, sizeof req.text, "refed");
+        sim_copy(req.extra, sizeof req.extra, "+15550016");
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        for (spins = 0; spins < 80; spins++) {
+            session_poll(modem, &ev);
+            if (session_messages(modem, "+15550016", messages, 4) == 1 && strcmp(messages[0].status, "sent") == 0) {
+                break;
+            }
+        }
+        assert_string_equal(messages[0].status, "sent");
+        assert_int_equal(count_at(fake.sent, "AT+CMGS="), base + 1);
+        base = count_at(fake.sent, "AT+CMGS=");
+        fake.inject[0] = '\0';
+        fake.now += 20000;
+        for (spins = 0; spins < 20; spins++) {
+            session_poll(modem, &ev);
+        }
+        assert_int_equal(count_at(fake.sent, "AT+CMGS="), base);
+    }
+
+    {
+        int base = count_at(fake.sent, "AT+CMGS=");
+        sim_copy(fake.inject, sizeof fake.inject, "\r\n+CMS ERROR: 21\r\n");
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_SEND_SMS;
+        sim_copy(req.text, sizeof req.text, "drop");
+        sim_copy(req.extra, sizeof req.extra, "+15550017");
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        for (spins = 0; spins < 80; spins++) {
+            session_poll(modem, &ev);
+            if (count_at(fake.sent, "AT+CMGS=") >= base + 1 && modem->script_n == 0 && modem->act == ACT_SMS_SEND) {
+                break;
+            }
+        }
+        assert_int_equal(session_messages(modem, "+15550017", messages, 4), 1);
+        assert_string_equal(messages[0].status, "sending");
+        fake.inject[0] = '\0';
+        drop_link(modem, "Modem link failed");
+        assert_int_equal(session_messages(modem, "+15550017", messages, 4), 1);
+        assert_string_equal(messages[0].status, "sending");
+        fake.now += 1000;
+        memset(&req, 0, sizeof req);
+        req.kind = REQ_RETRY;
+        assert_int_equal(session_request(modem, &req), SIM_OK);
+        for (spins = 0; spins < 800; spins++) {
+            session_poll(modem, &ev);
+            if (session_messages(modem, "+15550017", messages, 4) == 1 && strcmp(messages[0].status, "sent") == 0) {
+                break;
+            }
+        }
+        assert_string_equal(messages[0].status, "sent");
+        assert_true(count_at(fake.sent, "AT+CMGS=") > base + 1);
+    }
+
+    {
+        store_message row;
+        store_message rows[2];
+        int64_t (*kept_mono)(void *);
+        store *kept_db;
+        sms_kick(NULL);
+        hold_sms(modem, NULL);
+        hold_sms(modem, "");
+        kept_mono = modem->io.mono_ms;
+        modem->io.mono_ms = NULL;
+        hold_sms(modem, "CMS 1");
+        modem->io.mono_ms = kept_mono;
+        assert_int_equal(submit_sms_part(modem), -1);
+        modem->sms_part = 0;
+        modem->sms_parts = 0;
+        assert_int_equal(submit_sms_part(modem), -1);
+        modem->sms_part = SIM_PARTS_MAX;
+        modem->sms_parts = SIM_PARTS_MAX + 1;
+        assert_int_equal(submit_sms_part(modem), -1);
+        modem->sms_part = 0;
+        modem->sms_parts = 1;
+        modem->sms_hex[0][0] = 'A';
+        modem->sms_hex[0][1] = 'A';
+        modem->sms_hex[0][2] = '\0';
+        assert_int_equal(submit_sms_part(modem), -1);
+        session_at_hold(NULL);
+        session_at_clear(modem->at);
+        session_at_hold(modem->at);
+        modem->phase = PH_READY;
+        modem->act = ACT_NONE;
+        modem->pin_wait = 1;
+        modem->info.connected = 1;
+        modem->info.paused = 0;
+        modem->sms_id = 0;
+        sms_kick(modem);
+        modem->pin_wait = 0;
+        modem->info.paused = 1;
+        sms_kick(modem);
+        modem->info.paused = 0;
+        modem->info.connected = 0;
+        sms_kick(modem);
+        modem->info.connected = 1;
+        modem->act = ACT_STATUS;
+        sms_kick(modem);
+        modem->act = ACT_NONE;
+        modem->phase = PH_BACKOFF;
+        sms_kick(modem);
+        modem->phase = PH_READY;
+        modem->catch_sms = 1;
+        sms_kick(modem);
+        modem->catch_sms = 0;
+        modem->sync_step = 3;
+        sms_kick(modem);
+        modem->sync_step = 0;
+        modem->inbox_n = 1;
+        sms_kick(modem);
+        modem->inbox_n = 0;
+        modem->del_n = 1;
+        sms_kick(modem);
+        modem->del_n = 0;
+        modem->req_count = 1;
+        sms_kick(modem);
+        modem->req_count = 0;
+        assert_int_equal(at_command(modem->at, "AT", 1000), SIM_OK);
+        sms_kick(modem);
+        for (spins = 0; spins < 8; spins++) {
+            session_poll(modem, &ev);
+        }
+        go_ready(modem);
+        modem->phase = PH_WAIT;
+        modem->act = ACT_SMS_SEND;
+        modem->script_n = 1;
+        sms_kick(modem);
+        modem->script_n = 0;
+        modem->phase = PH_READY;
+        sms_kick(modem);
+        modem->phase = PH_WAIT;
+        modem->act = ACT_SMS_SEND;
+        modem->script_n = 0;
+        modem->info.paused = 1;
+        modem->backoff_until = 1;
+        sms_kick(modem);
+        modem->info.paused = 0;
+        assert_int_equal(at_command(modem->at, "AT", 1000), SIM_OK);
+        modem->phase = PH_WAIT;
+        modem->act = ACT_SMS_SEND;
+        modem->script_n = 0;
+        modem->backoff_until = fake.now + 15000;
+        sms_kick(modem);
+        for (spins = 0; spins < 8; spins++) {
+            session_poll(modem, &ev);
+        }
+        go_ready(modem);
+        modem->phase = PH_WAIT;
+        modem->act = ACT_SMS_SEND;
+        modem->script_n = 0;
+        modem->info.paused = 0;
+        modem->backoff_until = 0;
+        modem->sms_id = 0;
+        sms_kick(modem);
+        modem->backoff_until = fake.now + 15000;
+        sms_kick(modem);
+        modem->io.mono_ms = NULL;
+        modem->backoff_until = 1;
+        sms_kick(modem);
+        modem->io.mono_ms = kept_mono;
+        modem->sms_part = -1;
+        modem->sms_parts = 1;
+        modem->sms_id = 0;
+        modem->backoff_until = 1;
+        sms_kick(modem);
+        go_ready(modem);
+        modem->phase = PH_READY;
+        modem->act = ACT_NONE;
+        modem->info.connected = 1;
+        modem->pin_wait = 0;
+        modem->info.paused = 0;
+        modem->catch_sms = 0;
+        modem->sync_step = 0;
+        modem->inbox_n = 0;
+        modem->del_n = 0;
+        modem->req_count = 0;
+        modem->sms_id = -1;
+        modem->sms_part = 0;
+        modem->sms_parts = 0;
+        sms_kick(modem);
+        modem->sms_id = 4;
+        modem->sms_part = -1;
+        modem->sms_parts = 1;
+        sms_kick(modem);
+        modem->sms_id = 4;
+        modem->sms_part = 0;
+        modem->sms_parts = 0;
+        sms_kick(modem);
+        modem->sms_id = 4;
+        modem->sms_part = SIM_PARTS_MAX;
+        modem->sms_parts = SIM_PARTS_MAX + 1;
+        sms_kick(modem);
+        modem->sms_id = 4;
+        modem->sms_part = 0;
+        modem->sms_parts = 1;
+        modem->sms_hex[0][0] = '\0';
+        sms_kick(modem);
+        kept_db = modem->db;
+        modem->db = NULL;
+        modem->sms_id = 0;
+        sms_kick(modem);
+        assert_int_equal((int)modem->sms_id, -1);
+        modem->db = kept_db;
+        modem->sms_id = 0;
+        sim_alloc_fail_from(0);
+        sms_kick(modem);
+        sim_alloc_reset();
+        assert_int_equal((int)modem->sms_id, 0);
+        assert_int_equal(store_load_sending(NULL, &row, 1), -1);
+        assert_int_equal(store_load_sending(db, NULL, 1), -1);
+        assert_int_equal(store_load_sending(db, &row, 0), -1);
+        assert_int_equal(store_add_message(db, "+15550018", "out", "", "2026-01-01T00:00:00Z", "sending", 1, "", NULL),
+                         SIM_OK);
+        assert_int_equal(store_add_message(db, "+15550019", "in", "hi", "2026-01-01T00:00:00Z", "received", 1, "", NULL),
+                         SIM_OK);
+        assert_int_equal(store_add_outgoing_mms(db, "+15550020", "pic", "pic.gif", "2026-01-01T00:00:00Z", NULL), SIM_OK);
+        modem->sms_id = 0;
+        modem->phase = PH_READY;
+        modem->act = ACT_NONE;
+        sms_kick(modem);
+        assert_int_equal((int)modem->sms_id, -1);
+        assert_int_equal(store_add_message(db, "+15550021", "out", "go", "2026-01-01T00:00:01Z", "sending", 1, "", NULL),
+                         SIM_OK);
+        assert_true(store_load_sending(db, rows, 1) == 1);
+        assert_true(store_load_sending(db, rows, 2) >= 1);
+        modem->sms_id = 0;
+        sms_kick(modem);
+        for (spins = 0; spins < 80; spins++) {
+            session_poll(modem, &ev);
+            if (session_messages(modem, "+15550021", messages, 4) == 1 && strcmp(messages[0].status, "sent") == 0) {
+                break;
+            }
+        }
+        assert_string_equal(messages[0].status, "sent");
+        {
+            sqlite3 *raw = NULL;
+            assert_int_equal(sqlite3_open(db_path, &raw), SQLITE_OK);
+            assert_int_equal(sqlite3_exec(raw, "DROP TABLE messages", NULL, NULL, NULL), SQLITE_OK);
+            sqlite3_close(raw);
+        }
+        modem->sms_id = 0;
+        modem->phase = PH_READY;
+        modem->act = ACT_NONE;
+        modem->info.connected = 1;
+        modem->pin_wait = 0;
+        modem->info.paused = 0;
+        modem->catch_sms = 0;
+        modem->sync_step = 0;
+        modem->inbox_n = 0;
+        modem->del_n = 0;
+        modem->req_count = 0;
+        sms_kick(modem);
+        assert_int_equal((int)modem->sms_id, 0);
+        store_sending_sql(NULL);
+        store_sending_sql("");
+        store_sending_sql("NOT SQL");
+        assert_int_equal(store_load_sending(db, &row, 1), -1);
+        store_sending_sql(NULL);
+        go_ready(modem);
+        modem->phase = PH_READY;
+        modem->act = ACT_NONE;
+        modem->info.connected = 1;
+        modem->pin_wait = 0;
+        modem->info.paused = 0;
+        modem->catch_sms = 0;
+        modem->sync_step = 0;
+        modem->inbox_n = 0;
+        modem->del_n = 0;
+        modem->req_count = 0;
+        modem->sms_id = 9;
+        modem->sms_parts = 1;
+        modem->sms_part = 0;
+        sim_copy(modem->sms_hex[0], sizeof modem->sms_hex[0], "AA");
+        sms_kick(modem);
+        modem->sms_parts = 1;
+        modem->sms_id = 0;
+        sim_copy(modem->sms_hex[0], sizeof modem->sms_hex[0], "AA");
+        send_first_cmgs(modem);
+        modem->sms_id = -1;
+        go_ready(modem);
     }
 
     memset(&req, 0, sizeof req);
@@ -330,6 +809,8 @@ void test_session_sms(void **state) {
     store_close(db);
     assert_cnmi_boot(1, 1);
     assert_cnmi_boot(2, 1);
+    printf("ready sms stays sent\n");
+    fflush(stdout);
 }
 
 static void unread_deliver(char *hex, size_t n) {

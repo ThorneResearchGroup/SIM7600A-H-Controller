@@ -727,6 +727,43 @@ static int scan_failed(int rc) {
     return rc != SQLITE_ROW && rc != SQLITE_DONE;
 }
 
+static const char k_sending_sql[] =
+    "SELECT id,peer,direction,body,created,status,segment_count,delivery_refs,image "
+    "FROM messages WHERE direction='out' AND status='sending' AND image='' "
+    "ORDER BY id ASC";
+
+static const char *sending_sql = k_sending_sql;
+
+void store_sending_sql(const char *sql) {
+    if (sql != NULL && sql[0] != '\0') {
+        sending_sql = sql;
+        return;
+    }
+    sending_sql = k_sending_sql;
+}
+
+int store_load_sending(store *db, store_message *out, int max) {
+    sqlite3_stmt *st = NULL;
+    int count = 0;
+    int rc = SQLITE_DONE;
+    if (db == NULL || out == NULL || max <= 0) {
+        return -1;
+    }
+    if (prep(db, sending_sql, &st) != SIM_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW && count < max) {
+        copy_message(st, &out[count], 0, 1);
+        count++;
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        return -1;
+    }
+    return count;
+}
+
 int store_messages(store *db, const char *peer, store_message *out, int max) {
     sqlite3_stmt *st = NULL;
     int count = 0;

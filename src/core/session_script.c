@@ -319,6 +319,8 @@ static void arm_backoff(session *s) {
     s->script_i = 0;
 }
 
+void sms_clear_slot(session *s);
+
 void drop_link(session *s, const char *msg) {
     const char *text = (msg != NULL && msg[0] != '\0') ? msg : "Modem disconnected";
     close_quiet(s);
@@ -340,6 +342,7 @@ void drop_link(session *s, const char *msg) {
     s->mms_post = 0;
     s->mms_q_n = 0;
     s->mms_stored = 0;
+    sms_clear_slot(s);
     sms_assembly_clear(&s->assembly);
     free_stage(s);
     free_mms_body(s);

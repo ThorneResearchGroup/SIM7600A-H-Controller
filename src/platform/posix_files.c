@@ -204,3 +204,24 @@ int posix_list_dir(void *ctx, const char *path, char names[][64], int max, int *
     closedir(dir);
     return 0;
 }
+
+int posix_canon_path(void *ctx, const char *path, char *out, size_t n) {
+    char *resolved;
+    size_t len;
+    (void)ctx;
+    if (path == NULL || out == NULL || n == 0) {
+        return -1;
+    }
+    resolved = realpath(path, NULL);
+    if (resolved == NULL) {
+        return -1;
+    }
+    len = strlen(resolved);
+    if (len + 1 > n) {
+        free(resolved);
+        return -1;
+    }
+    memcpy(out, resolved, len + 1);
+    free(resolved);
+    return 0;
+}

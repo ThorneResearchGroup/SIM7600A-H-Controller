@@ -21,6 +21,7 @@ void platform_posix_init(platform *out, posix_state *state) {
     out->rename_path = posix_rename;
     out->file_size = posix_file_size;
     out->list_dir = posix_list_dir;
+    out->canon_path = posix_canon_path;
     out->spawn = posix_spawn;
     out->read_fd = posix_read_fd;
     out->signal_pid = posix_signal;

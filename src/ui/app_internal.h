@@ -358,5 +358,10 @@ GtkWidget *section_frame(const char *title, GtkWidget **body);
 GtkWidget *tls_row(Ui *ui, const char *name, GtkWidget *entry, const char *tls_name);
 int network_index(int mode);
 void show_settings(GSimpleAction *action, GVariant *param, gpointer user);
+void tray_set_present(void (*present)(void *user), void *user);
+int tray_attach(GDBusConnection *bus);
+void tray_activate(void);
+int tray_hides_on_close(void);
+void tray_detach(void);
 
 #endif

@@ -203,7 +203,8 @@ add_executable(sim7600-messenger
     src/ui/app_ftp.c
     src/ui/app_mail.c
     src/ui/app_settings.c
-    src/ui/app_shell.c)
+    src/ui/app_shell.c
+    src/ui/tray/tray.c)
 target_link_libraries(sim7600-messenger PRIVATE sim7600_platform PkgConfig::GTK4)
 target_compile_options(sim7600-messenger PRIVATE -Wno-cast-function-type)
 sim7600_instrument(sim7600-messenger)
@@ -233,12 +234,18 @@ add_executable(test_single_window
     src/ui/app_ftp.c
     src/ui/app_mail.c
     src/ui/app_settings.c
-    src/ui/app_shell.c)
+    src/ui/app_shell.c
+    src/ui/tray/tray.c)
 target_include_directories(test_single_window PRIVATE src/ui)
 target_link_libraries(test_single_window PRIVATE sim7600_platform PkgConfig::GTK4)
 target_compile_options(test_single_window PRIVATE -Wno-cast-function-type)
 sim7600_instrument(test_single_window)
 add_test(NAME test_single_window COMMAND test_single_window)
+
+add_executable(test_tray tests/test_tray.c src/ui/tray/tray.c)
+target_link_libraries(test_tray PRIVATE sim7600_warnings PkgConfig::GIO)
+sim7600_instrument(test_tray)
+add_test(NAME test_tray COMMAND test_tray)
 
 add_executable(test_dbus tests/test_dbus.c tests/session_fake.c)
 target_include_directories(test_dbus PRIVATE src/core)

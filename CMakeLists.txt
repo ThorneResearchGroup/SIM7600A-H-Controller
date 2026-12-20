@@ -213,6 +213,75 @@ target_link_libraries(sim7600-messenger PRIVATE sim7600_platform PkgConfig::GTK4
 target_compile_options(sim7600-messenger PRIVATE -Wno-cast-function-type)
 sim7600_instrument(sim7600-messenger)
 
+function(sim7600_sanitize target)
+    if(SIM7600_SANITIZERS)
+        target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(${target} PRIVATE -fsanitize=address,undefined)
+    endif()
+endfunction()
+
+set(SIM_CLIENT_CORE
+    src/core/alloc.c
+    src/core/str.c
+    src/core/text.c
+    src/core/config.c
+    src/core/dbus_client.c
+    src/core/remote_gate/remote_gate.c
+    src/core/pdu.c
+    src/core/gsm7.c
+    src/core/modem_field.c
+    src/core/modem_radio.c
+    src/core/modem_ftp.c
+    src/core/modem_http.c
+    src/core/modem_socket.c
+    src/core/modem_notify.c
+    src/core/cli.c
+    src/core/chime.c)
+
+add_executable(sim7600-messenger-client
+    src/ui/client_main/client_main.c
+    src/ui/client_audio/client_audio.c
+    ${SIM_CLIENT_CORE}
+    ${SIM_UI_EXTRA}
+    src/ui/app_widgets.c
+    src/ui/app_request.c
+    src/ui/app_chat.c
+    src/ui/app_photo.c
+    src/ui/app_call.c
+    src/ui/app_contacts.c
+    src/ui/app_forward.c
+    src/ui/app_data.c
+    src/ui/app_gps.c
+    src/ui/app_ussd.c
+    src/ui/app_socket.c
+    src/ui/app_http.c
+    src/ui/app_ftp.c
+    src/ui/app_mail.c
+    src/ui/app_settings.c
+    src/ui/app_shell.c
+    src/ui/connect_choice/connect_choice.c
+    src/ui/tray/tray.c)
+target_include_directories(sim7600-messenger-client PRIVATE include src/ui src/core)
+target_compile_options(sim7600-messenger-client PRIVATE
+    -Wno-cast-function-type -ffunction-sections -fdata-sections)
+target_link_options(sim7600-messenger-client PRIVATE -Wl,--gc-sections -Wl,--as-needed)
+target_link_libraries(sim7600-messenger-client PRIVATE sim7600_warnings PkgConfig::GTK4 PkgConfig::GSTREAMER m)
+sim7600_sanitize(sim7600-messenger-client)
+
+add_executable(test_client_link
+    tests/test_client_link.c
+    src/ui/client_audio/client_audio.c
+    src/core/gsm7.c
+    src/core/text.c
+    src/core/str.c
+    src/core/chime.c)
+target_include_directories(test_client_link PRIVATE include)
+target_compile_options(test_client_link PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(test_client_link PRIVATE -Wl,--gc-sections -Wl,--as-needed)
+target_link_libraries(test_client_link PRIVATE sim7600_warnings PkgConfig::GSTREAMER m)
+sim7600_sanitize(test_client_link)
+add_test(NAME test_client_link COMMAND test_client_link)
+
 add_executable(test_photo_row tests/test_photo_row.c src/ui/app_photo.c src/ui/app_request.c)
 target_include_directories(test_photo_row PRIVATE src/ui)
 target_link_libraries(test_photo_row PRIVATE -Wl,--whole-archive sim7600_platform -Wl,--no-whole-archive PkgConfig::GTK4)

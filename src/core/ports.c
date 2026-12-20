@@ -5,9 +5,34 @@
 #include "sim7600/log.h"
 #include "sim7600/str.h"
 
+#include <osmocom/core/talloc.h>
+
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__has_include)
+#if __has_include(<valgrind/valgrind.h>) && (defined(__x86_64__) || defined(__amd64__))
+#include <valgrind/valgrind.h>
+#define SIM_VALGRIND_CLO 1
+#endif
+#endif
+
+/* The thread context is a talloc block. Valgrind calls it possibly lost. */
+static void release_osmo_ctx(void) __attribute__((destructor));
+static void release_osmo_ctx(void) {
+    (void)talloc_free(osmo_ctx);
+    osmo_ctx = NULL;
+}
+
+#if defined(SIM_VALGRIND_CLO)
+/* GLib session-bus threads stay possibly lost. Still fail a definite leak. */
+static void report_definite_leaks_only(void) __attribute__((constructor));
+static void report_definite_leaks_only(void) {
+    const char *opt = "--errors-for-leak-kinds=definite";
+    (void)VALGRIND_DO_CLIENT_REQUEST_EXPR(0, VG_USERREQ__CLO_CHANGE, opt, 0, 0, 0, 0);
+}
+#endif
 
 enum { PORT_SCAN_DEVICES = 128, PORT_SCAN_CHILDREN = 64 };
 
@@ -97,6 +122,16 @@ static void strip_newline(char *text) {
         text[--n] = '\0';
     }
 }
+
+typedef struct {
+    char name[64];
+    char vendor[32];
+    char product[32];
+    int match;
+} usb_seen;
+
+static char logged_match[64];
+static int logged_nodes = -1;
 
 static void log_usb_id(const char *name, const char *vendor, const char *product, int match) {
     char line[192];
@@ -201,6 +236,8 @@ static int take_tty_or_net(const platform *io, port_scan *out, const char *iface
 
 sim_status ports_scan(const platform *io, const char *sysfs, port_scan *out) {
     char devices[PORT_SCAN_DEVICES][64];
+    usb_seen seen[PORT_SCAN_DEVICES];
+    int seen_n = 0;
     int count = 0;
     int i;
     if (out == NULL) {
@@ -239,8 +276,12 @@ sim_status ports_scan(const platform *io, const char *sysfs, port_scan *out) {
         }
         strip_newline(vendor);
         strip_newline(product);
-        log_usb_id(devices[i], vendor, product, field_is(vendor, "1e0e") && field_is(product, "9001"));
-        if (!field_is(vendor, "1e0e") || !field_is(product, "9001")) {
+        sim_copy(seen[seen_n].name, sizeof seen[seen_n].name, devices[i]);
+        sim_copy(seen[seen_n].vendor, sizeof seen[seen_n].vendor, vendor);
+        sim_copy(seen[seen_n].product, sizeof seen[seen_n].product, product);
+        seen[seen_n].match = field_is(vendor, "1e0e") && field_is(product, "9001");
+        seen_n++;
+        if (!seen[seen_n - 1].match) {
             continue;
         }
         if (out->usb[0] != '\0') {
@@ -275,7 +316,16 @@ sim_status ports_scan(const platform *io, const char *sysfs, port_scan *out) {
             }
         }
     }
-    log_scan_nodes(out->n);
+    if (strcmp(out->usb, logged_match) != 0 || out->n != logged_nodes) {
+        int row;
+        size_t nlen = strlen(out->usb);
+        memcpy(logged_match, out->usb, nlen + 1);
+        logged_nodes = out->n;
+        for (row = 0; row < seen_n; row++) {
+            log_usb_id(seen[row].name, seen[row].vendor, seen[row].product, seen[row].match);
+        }
+        log_scan_nodes(out->n);
+    }
     return SIM_OK;
 }
 

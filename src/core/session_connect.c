@@ -118,24 +118,7 @@ static sim_status classify_count(session *s, const port_scan *scan, port_choice 
 }
 
 static void wait_for_modem(session *s, port_scan *scan) {
-    int64_t start = 0;
-    if (s->io.mono_ms != NULL) {
-        start = s->io.mono_ms(s->io.ctx);
-    }
-    for (;;) {
-        int64_t now;
-        scan_bus(s, scan);
-        if (scan->usb[0] != '\0') {
-            return;
-        }
-        if (s->io.mono_ms == NULL) {
-            return;
-        }
-        now = s->io.mono_ms(s->io.ctx);
-        if (now < start || now - start >= 20000) {
-            return;
-        }
-    }
+    scan_bus(s, scan);
 }
 
 static int apply_choice(session *s, const port_scan *scan, int *silent, int *probed) {
@@ -264,6 +247,8 @@ static void build_init(session *s) {
     script_add(s, "AT+CNUM", TAG_CNUM, 5000);
 }
 
+enum { USB_HELPER_QUIET_MS = 300000 };
+
 static int silent_reset_used;
 static int64_t usb_cycle_at;
 
@@ -284,6 +269,10 @@ static int cycle_usb(session *s, port_scan *scan, int *silent, int *probed) {
     int64_t now = 0;
     if (s->io.mono_ms != NULL) {
         now = s->io.mono_ms(s->io.ctx);
+    }
+    if (usb_cycle_at > 0 && now - usb_cycle_at < USB_HELPER_QUIET_MS) {
+        drop_link(s, "No AT port found");
+        return -1;
     }
     if (usb_recover(&s->io, s->cfg.data_dir, scan->usb, now, &usb_cycle_at, port, sizeof port) != SIM_OK) {
         drop_link(s, "No AT port found");
@@ -338,6 +327,10 @@ void begin_connect(session *s) {
         (void)mm_claim(&s->io, s->inhibit, &s->lease);
     }
     if (apply_choice(s, &scan, &silent, &probed) != 0) {
+        if (scan.usb[0] != '\0' && scan.n == 0) {
+            drop_link(s, "No AT port found");
+            return;
+        }
         if (silent && s->lease.held && !silent_reset_used) {
             silent_reset_used = 1;
             recovered = 1;

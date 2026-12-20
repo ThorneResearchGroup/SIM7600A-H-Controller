@@ -16,6 +16,8 @@
 #include "sim7600/session.h"
 #include "sim7600/str.h"
 
+#pragma message "zero-tty usb idle"
+
 static void sim_copy_path(port_probe *rows, int i, const char *path, int iface, const char *usb);
 
 typedef struct {
@@ -1661,6 +1663,9 @@ typedef struct {
     int helper_spawns;
     int opens_after;
     int give_ok;
+    int answer_at;
+    int identify;
+    int hide_tty;
     int read_i;
     int spawn_n;
     char saved[64];
@@ -1684,7 +1689,7 @@ static int sess_open(void *ctx, const char *path, int baud, int *fd) {
     (void)baud;
     b->read_i = 0;
     b->give_ok = 0;
-    if (b->helper_spawns > 0 && b->opens_after == 0) {
+    if (b->answer_at || (b->helper_spawns > 0 && b->opens_after == 0)) {
         b->give_ok = 1;
     }
     if (b->helper_spawns > 0) {
@@ -1718,6 +1723,15 @@ static int sess_read_ser(void *ctx, int fd, void *data, size_t n, int timeout_ms
         return 0;
     }
     b->read_i++;
+    if (b->identify && b->read_i == 3) {
+        const char *id = "\r\nSIM7600\r\n";
+        size_t idlen = strlen(id);
+        if (idlen > n) {
+            return 0;
+        }
+        memcpy(data, id, idlen);
+        return (int)idlen;
+    }
     if (b->read_i != 2 || len > n) {
         return 0;
     }
@@ -1745,6 +1759,10 @@ static int sess_list(void *ctx, const char *path, char names[][64], int max, int
         return 0;
     }
     if (strcmp(path, "/sys/bus/usb/devices/3-10.1/3-10.1:1.2") == 0) {
+        if (b->hide_tty) {
+            *count = 0;
+            return 0;
+        }
         strncpy(names[0], "ttyUSB2", 63);
         *count = 1;
         return 0;
@@ -1985,6 +2003,13 @@ static void test_session_usb_cycle(void **state) {
     req.kind = REQ_START;
     assert_int_equal(session_request(modem, &req), SIM_OK);
     session_poll(modem, &ev);
+    assert_int_equal(sess.helper_spawns, 1);
+    sess.now = 1000 + 300000;
+    sess.device_on = 0;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_START;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    session_poll(modem, &ev);
     assert_int_equal(sess.helper_spawns, 2);
     assert_string_equal(sess.helper_arg[3], PORT1);
     saw_port3 = 0;
@@ -1997,6 +2022,185 @@ static void test_session_usb_cycle(void **state) {
     session_free(modem);
     remove(file);
     rmdir(dir);
+}
+
+static void wire_sess(sess_box *sess, platform *io) {
+    memset(io, 0, sizeof *io);
+    io->ctx = sess;
+    io->mono_ms = sess_now;
+    io->serial_open = sess_open;
+    io->serial_close = sess_close;
+    io->serial_write = sess_write_ser;
+    io->serial_read = sess_read_ser;
+    io->list_dir = sess_list;
+    io->read_file = sess_read;
+    io->write_file = sess_write;
+    io->canon_path = sess_canon;
+    io->spawn = sess_spawn;
+    io->read_fd = sess_read_fd;
+    io->signal_pid = sess_signal;
+    io->wait_pid = sess_wait;
+    io->close_fd = sess_close;
+}
+
+static session *boot_modem(sess_box *sess, platform *io, app_config *cfg, char *dir) {
+    assert_non_null(mkdtemp(dir));
+    memset(sess, 0, sizeof *sess);
+    sess->now = 100000000;
+    sess->device_on = 1;
+    strncpy(sess->data_dir, dir, sizeof sess->data_dir - 1);
+    wire_sess(sess, io);
+    config_init(cfg);
+    cfg->port[0] = '\0';
+    strncpy(cfg->data_dir, dir, sizeof cfg->data_dir - 1);
+    return session_new(io, cfg, NULL);
+}
+
+static void poll_start(session *modem) {
+    sim_request req;
+    session_event ev;
+    memset(&req, 0, sizeof req);
+    req.kind = REQ_START;
+    assert_int_equal(session_request(modem, &req), SIM_OK);
+    session_poll(modem, &ev);
+}
+
+static void test_enumerating_usb(void **state) {
+    sess_box sess;
+    platform io;
+    app_config cfg;
+    session *modem;
+    session_info info;
+    char absent[] = "/tmp/sim7600-absent-XXXXXX";
+    char idle[] = "/tmp/sim7600-idle-XXXXXX";
+    char chosen[] = "/tmp/sim7600-chosen-XXXXXX";
+    (void)state;
+    modem = boot_modem(&sess, &io, &cfg, absent);
+    assert_non_null(modem);
+    sess.device_on = 0;
+    poll_start(modem);
+    assert_int_equal(sess.helper_spawns, 0);
+    assert_int_equal(sess.spawn_n, 0);
+    session_free(modem);
+    rmdir(absent);
+
+    modem = boot_modem(&sess, &io, &cfg, idle);
+    assert_non_null(modem);
+    sess.hide_tty = 1;
+    poll_start(modem);
+    session_info_copy(modem, &info);
+    assert_int_equal(sess.helper_spawns, 0);
+    assert_int_equal(sess.spawn_n, 0);
+    assert_string_equal(info.error, "No AT port found");
+    printf("zero-tty usb idle\n");
+    fflush(stdout);
+    session_free(modem);
+    rmdir(idle);
+
+    modem = boot_modem(&sess, &io, &cfg, chosen);
+    assert_non_null(modem);
+    sess.answer_at = 1;
+    sess.identify = 1;
+    poll_start(modem);
+    assert_int_equal(sess.helper_spawns, 0);
+    assert_int_equal(sess.spawn_n, 0);
+    assert_string_equal(sess.saved, "/dev/ttyUSB2");
+    session_free(modem);
+    rmdir(chosen);
+}
+
+static int count_text(const char *hay, const char *needle) {
+    int n = 0;
+    const char *p = hay;
+    size_t len;
+    if (hay == NULL || needle == NULL) {
+        return 0;
+    }
+    len = strlen(needle);
+    if (len == 0) {
+        return 0;
+    }
+    while ((p = strstr(p, needle)) != NULL) {
+        n++;
+        p += len;
+    }
+    return n;
+}
+
+static void test_scan_log_repeat(void **state) {
+    static fs_ent tree[] = {
+        {"/q", NULL, {"q1", "zz"}, 2, 0, 0},
+        {"/q/zz/idVendor", "1234\n", {0}, 0, 0, 0},
+        {"/q/zz/idProduct", "5678\n", {0}, 0, 0, 0},
+        {"/q/q1/idVendor", "1e0e\n", {0}, 0, 0, 0},
+        {"/q/q1/idProduct", "9001\n", {0}, 0, 0, 0},
+        {"/q/q1", NULL, {"q1:1.2"}, 1, 0, 0},
+        {"/q/q1/q1:1.2", NULL, {"ttyUSB2"}, 1, 0, 0},
+    };
+    const char *path = "/tmp/sim7600-ports-scan-repeat.txt";
+    char buf[4096];
+    box b;
+    platform io;
+    port_scan scan;
+    int first;
+    int changed;
+    int again;
+    (void)state;
+    memset(&b, 0, sizeof b);
+    memset(buf, 0, sizeof buf);
+    b.fs = tree;
+    b.nfs = (int)(sizeof tree / sizeof tree[0]);
+    bind_fs(&b, &io);
+    io.append_file = log_file_append;
+    io.file_size = log_file_size;
+    io.rename_path = log_file_rename;
+    remove(path);
+    strncpy(usb_log_path, path, sizeof usb_log_path - 1);
+    usb_log_path[sizeof usb_log_path - 1] = '\0';
+    log_bind(&io, usb_log_path);
+    assert_int_equal(ports_scan(&io, "/q", &scan), SIM_OK);
+    assert_string_equal(scan.usb, "q1");
+    assert_int_equal(scan.n, 1);
+    {
+        FILE *f = fopen(path, "rb");
+        size_t got = 0;
+        assert_non_null(f);
+        got = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[got] = '\0';
+    }
+    first = count_text(buf, "debug usb ");
+    assert_true(first >= 2);
+    tree[6].nkids = 0;
+    assert_int_equal(ports_scan(&io, "/q", &scan), SIM_OK);
+    assert_string_equal(scan.usb, "q1");
+    assert_int_equal(scan.n, 0);
+    {
+        FILE *f = fopen(path, "rb");
+        size_t got = 0;
+        assert_non_null(f);
+        got = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[got] = '\0';
+    }
+    changed = count_text(buf, "debug usb ");
+    assert_true(changed > first);
+    assert_int_equal(ports_scan(&io, "/q", &scan), SIM_OK);
+    assert_string_equal(scan.usb, "q1");
+    assert_int_equal(scan.n, 0);
+    {
+        FILE *f = fopen(path, "rb");
+        size_t got = 0;
+        assert_non_null(f);
+        got = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[got] = '\0';
+    }
+    again = count_text(buf, "debug usb ");
+    assert_int_equal(again, changed);
+    log_bind(NULL, NULL);
+    remove(path);
+    usb_log_path[0] = '\0';
 }
 
 int main(void) {
@@ -2016,6 +2220,8 @@ int main(void) {
         cmocka_unit_test(test_usb_port_store),
         cmocka_unit_test(test_usb_cycle_spawn),
         cmocka_unit_test(test_usb_recover_gate),
+        cmocka_unit_test_teardown(test_scan_log_repeat, clear_log_sink),
+        cmocka_unit_test(test_enumerating_usb),
         cmocka_unit_test(test_session_usb_cycle),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);

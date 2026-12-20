@@ -208,6 +208,7 @@ add_executable(sim7600-messenger
     src/ui/app_settings.c
     src/ui/app_shell.c
     src/ui/connect_choice/connect_choice.c
+    src/ui/main_gate/main_gate.c
     src/ui/tray/tray.c)
 target_link_libraries(sim7600-messenger PRIVATE sim7600_platform PkgConfig::GTK4)
 target_compile_options(sim7600-messenger PRIVATE -Wno-cast-function-type)
@@ -260,6 +261,7 @@ add_executable(sim7600-messenger-client
     src/ui/app_settings.c
     src/ui/app_shell.c
     src/ui/connect_choice/connect_choice.c
+    src/ui/main_gate/main_gate.c
     src/ui/tray/tray.c)
 target_include_directories(sim7600-messenger-client PRIVATE include src/ui src/core)
 target_compile_options(sim7600-messenger-client PRIVATE

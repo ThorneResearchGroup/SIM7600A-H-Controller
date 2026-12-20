@@ -29,6 +29,7 @@ static const char k_xml[] =
     "    <property name='IconName' type='s' access='read'/>"
     "    <property name='IconPixmap' type='a(iiay)' access='read'/>"
     "    <property name='ItemIsMenu' type='b' access='read'/>"
+    "    <property name='Menu' type='o' access='read'/>"
     "    <property name='ToolTip' type='(sa(iiay)ss)' access='read'/>"
     "  </interface>"
     "</node>";
@@ -37,6 +38,8 @@ static const char k_xml[] =
 #define TRAY_WATCH_PATH "/StatusNotifierWatcher"
 #define TRAY_PATH "/StatusNotifierItem"
 #define TRAY_IFACE "org.kde.StatusNotifierItem"
+/* Watcher drops the item when Menu is missing or /NO_DBUSMENU. */
+#define TRAY_MENU "/StatusNotifierItem/Menu"
 
 typedef struct {
     GDBusConnection *bus;
@@ -77,6 +80,9 @@ static GVariant *tray_property(const char *name) {
     }
     if (strcmp(name, "ItemIsMenu") == 0) {
         return g_variant_new_boolean(FALSE);
+    }
+    if (strcmp(name, "Menu") == 0) {
+        return g_variant_new_object_path(TRAY_MENU);
     }
     if (strcmp(name, "ToolTip") == 0) {
         return g_variant_new("(s@a(iiay)ss)", "phone", empty_pixmap(), "SIM7600 Messenger", "SIM7600 Messenger");

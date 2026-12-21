@@ -510,10 +510,6 @@ static void on_pcm_method(messenger_service *svc, GDBusConnection *bus, GVariant
     GVariant *ay = NULL;
     gsize n = 0;
     const guchar *bytes = NULL;
-    if (!conn_remote(bus)) {
-        finish_is(inv, SIM_DENIED, "refused");
-        return;
-    }
     if (call_owner_conn(svc->sess) != (void *)bus) {
         finish_is(inv, SIM_DENIED, "refused");
         return;
@@ -579,8 +575,8 @@ static void on_request(messenger_service *svc, GDBusConnection *bus, const char 
         call_owner_claim(svc->sess, bus, 1);
     } else if (remote && (req.kind == REQ_ANSWER || req.kind == REQ_VOICEMAIL)) {
         call_owner_claim(svc->sess, bus, 1);
-    } else if (!remote && req.kind == REQ_DIAL) {
-        call_owner_claim(svc->sess, NULL, 0);
+    } else if (!remote && (req.kind == REQ_DIAL || req.kind == REQ_ANSWER)) {
+        call_owner_claim(svc->sess, bus, 0);
     }
     finish_is(inv, (int)session_request(svc->sess, &req), "");
 }

@@ -202,6 +202,11 @@ static void owner_cases(void) {
     call_owner_claim(a, NULL, 0);
     assert_int_equal(call_owner_is_remote(a), 0);
     assert_null(call_owner_conn(a));
+    call_owner_claim(a, conn, 0);
+    assert_int_equal(call_owner_is_remote(a), 0);
+    assert_ptr_equal(call_owner_conn(a), conn);
+    assert_int_equal(call_owner_begin_vmute(a), 0);
+    assert_int_equal(call_owner_end_vmute(a), 0);
     call_owner_claim(a, conn, 1);
     assert_int_equal(call_owner_is_remote(a), 1);
     assert_ptr_equal(call_owner_conn(a), conn);
@@ -249,7 +254,11 @@ static void owner_cases(void) {
     assert_int_equal(call_owner_push_up(NULL, frame, 320), 0);
     assert_int_equal(call_owner_push_up(a, NULL, 320), 0);
     call_owner_claim(a, NULL, 0);
-    assert_int_equal(call_owner_push_up(a, frame, 320), 0);
+    assert_int_equal(call_owner_push_up(a, frame, 320), 1);
+    call_owner_claim(a, conn, 0);
+    assert_int_equal(call_owner_push_up(a, frame, 320), 1);
+    assert_int_equal(call_owner_take_up(a, out, 320), 1);
+    assert_int_equal(out[0], 3);
     call_owner_claim(a, conn, 1);
     assert_int_equal(call_owner_push_up(a, NULL, 320), 0);
     assert_int_equal(call_owner_push_up(a, frame, 4), 0);
@@ -586,8 +595,13 @@ static void client_edges(void) {
     {
         messenger_client *local = messenger_client_new();
         if (local != NULL && !messenger_client_is_remote(local)) {
-            messenger_client_note_request(local, REQ_DIAL, SIM_OK);
+            messenger_client_note_request(local, REQ_DIAL, SIM_ERR);
             assert_int_equal(messenger_client_owns_call(local), 0);
+            messenger_client_note_request(local, REQ_SEND_SMS, SIM_OK);
+            assert_int_equal(messenger_client_owns_call(local), 0);
+            messenger_client_note_request(local, REQ_DIAL, SIM_OK);
+            messenger_client_note_request(local, REQ_ANSWER, SIM_OK);
+            assert_int_equal(messenger_client_owns_call(local), 1);
             assert_int_equal(messenger_pcm_send(local, frame, 320), 0);
         }
         messenger_client_free(local);
@@ -682,9 +696,10 @@ static void open_pcm_edges(void *user) {
     (void)user;
     g_fake.pcm_rate = 0;
     arm_pcm_open();
-    call_owner_claim(g_modem, NULL, 1);
+    call_owner_claim(g_modem, (void *)(uintptr_t)3, 0);
     sync_pcm_thread(g_modem);
     assert_int_equal(g_fake.pcm_rate, 0);
+    assert_int_equal(g_modem->pcm_on, 0);
     release_pcm();
     arm_pcm_open();
     g_modem->io.pcm_open = NULL;
@@ -757,6 +772,64 @@ static sim_request req_kind(int kind, const char *text) {
         sim_copy(req.text, sizeof req.text, text);
     }
     return req;
+}
+
+static void local_owner_pcm(void *user) {
+    unsigned char down[320];
+    int i;
+    int state;
+    int reg;
+    int hold;
+    int script_n;
+    int saw;
+    (void)user;
+    script_n = g_modem->script_n;
+    script_pcm_reg(g_modem, 1, 1000);
+    script_pcm_reg(g_modem, 0, 1000);
+    saw = 0;
+    for (i = script_n; i < g_modem->script_n; i++) {
+        assert_null(strstr(g_modem->script[i].cmd, "AT+VMUTE"));
+        if (strstr(g_modem->script[i].cmd, "AT+CPCMREG") != NULL) {
+            saw++;
+        }
+    }
+    assert_true(saw >= 1);
+    g_modem->script_n = script_n;
+    state = g_modem->info.call_state;
+    reg = g_modem->pcm_reg_ok;
+    hold = g_modem->usb_hold;
+    g_fake.pcm_rate = 0;
+    g_fake.pcm_from_dev = 0;
+    g_fake.pcm_to_dev = 0;
+    g_fake.pcm_last_n = 0;
+    g_fake.pcm_last[0] = 0;
+    arm_pcm_open();
+    sync_pcm_thread(g_modem);
+    assert_int_equal(g_fake.pcm_rate, 0);
+    assert_int_equal(g_modem->pcm_on, 0);
+    assert_true(g_modem->pcm_fd >= 0);
+    memset(down, 4, sizeof down);
+    session_on_pcm(g_modem, down, 320);
+    assert_int_equal(g_fake.pcm_to_dev, 0);
+    session_pcm_uplink(g_modem, NULL);
+    assert_int_equal(g_fake.pcm_from_dev, 0);
+    assert_int_equal(g_fake.pcm_last_n, 320);
+    assert_int_equal(g_fake.pcm_last[0], 7);
+    release_pcm();
+    g_modem->pcm_reg_ok = reg;
+    g_modem->usb_hold = hold;
+    g_modem->info.call_state = state;
+}
+
+static void reset_call_script(void *user) {
+    (void)user;
+    g_modem->req_head = 0;
+    g_modem->req_tail = 0;
+    g_modem->req_count = 0;
+    commands_reset(g_modem);
+    g_modem->info.call_state = 0;
+    g_modem->info.call_answered = 0;
+    call_owner_clear(g_modem);
 }
 
 static void test_remote(void **state) {
@@ -1143,6 +1216,32 @@ static void test_remote(void **state) {
         messenger_request(local, &req, err, sizeof err);
         req = req_kind(REQ_DIAL, "+15551212");
         assert_int_equal(messenger_request(local, &req, err, sizeof err), SIM_OK);
+        assert_int_equal(call_owner_is_remote(g_modem), 0);
+        assert_non_null(call_owner_conn(g_modem));
+        messenger_client_note_request(local, REQ_DIAL, SIM_OK);
+        assert_int_equal(messenger_client_owns_call(local), 1);
+        memset(frame, 7, sizeof frame);
+        assert_int_equal(messenger_pcm_send(local, frame, 320), 1);
+        messenger_client_note_request(one, REQ_DIAL, SIM_OK);
+        assert_int_equal(messenger_pcm_send(one, frame, 320), 0);
+        messenger_client_note_event(one, &(session_event){.kind = EV_CALL, .n1 = 0});
+        on_srv(local_owner_pcm, NULL);
+        {
+            unsigned char got[320];
+            int spins;
+            int took = 0;
+            for (spins = 0; spins < 50 && took == 0; spins++) {
+                while (g_main_context_pending(NULL)) {
+                    g_main_context_iteration(NULL, FALSE);
+                }
+                took = messenger_pcm_take(local, got, 320);
+                if (took == 0) {
+                    g_usleep(10000);
+                }
+            }
+            assert_int_equal(took, 1);
+            assert_int_equal(got[0], 4);
+        }
         g_modem->info.call_state = 2;
         assert_int_equal(messenger_request(one, &req, err, sizeof err), SIM_OK);
         req = req_kind(REQ_HANGUP, "");
@@ -1169,6 +1268,18 @@ static void test_remote(void **state) {
     }
     on_srv(pump_events, NULL);
     g_modem->info.call_state = 0;
+    call_owner_clear(g_modem);
+    {
+        sim_request req = req_kind(REQ_VOICEMAIL, "");
+        messenger_request(local, &req, err, sizeof err);
+        assert_null(call_owner_conn(g_modem));
+        assert_int_equal(call_owner_is_remote(g_modem), 0);
+        req = req_kind(REQ_ANSWER, "");
+        assert_int_equal(messenger_request(local, &req, err, sizeof err), SIM_OK);
+        assert_int_equal(call_owner_is_remote(g_modem), 0);
+        assert_non_null(call_owner_conn(g_modem));
+    }
+    on_srv(reset_call_script, NULL);
     snprintf(path, sizeof path, "%s/tone.wav", g_dir);
     touch_file(path, "RIFFxxxx", 8);
     assert_int_equal(store_add_voicemail(db, "+15551212", path, "2026-01-01T00:00:00Z", &audio_id), SIM_OK);

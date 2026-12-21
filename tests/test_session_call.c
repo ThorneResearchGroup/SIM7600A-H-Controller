@@ -83,6 +83,7 @@ static void write_fixture_greeting(void) {
 #include "sim7600/alloc.h"
 #include "sim7600/pdu.h"
 #include "sim7600/session.h"
+#include "../src/core/session_internal.h"
 #include "sim7600/str.h"
 #include "sim7600/text.h"
 
@@ -1898,6 +1899,90 @@ static void exercise_local_voicemail(void) {
     printf("local voicemail kept\n");
 }
 
+static int g_owner_down;
+
+static void note_owner_down(session *s, const void *frame, size_t n) {
+    const unsigned char *bytes = frame;
+    (void)s;
+    if (bytes != NULL && n == 320) {
+        g_owner_down = bytes[0];
+    }
+}
+
+static void exercise_local_owner_pcm(void) {
+    fake_io fake;
+    platform io;
+    app_config cfg;
+    session *modem;
+    unsigned char frame[320];
+    unsigned char mic[320];
+    void *conn = (void *)(uintptr_t)11;
+    char root[] = "/tmp/sim7600-local-owner-XXXXXX";
+    int i;
+    int saw = 0;
+    assert_non_null(mkdtemp(root));
+    modem = boot_pi(&fake, &io, &cfg, NULL, root, 1);
+    pump_n(modem, 4);
+    call_owner_clear(modem);
+    call_owner_claim(modem, conn, 0);
+    assert_int_equal(call_owner_is_remote(modem), 0);
+    assert_ptr_equal(call_owner_conn(modem), conn);
+    assert_int_equal(call_owner_begin_vmute(modem), 0);
+    assert_int_equal(call_owner_end_vmute(modem), 0);
+    modem->script_n = 0;
+    script_pcm_reg(modem, 1, 1000);
+    script_pcm_reg(modem, 0, 1000);
+    assert_null(strstr(fake.sent, "AT+VMUTE"));
+    assert_null(strstr(fake.sent, "AT+CPCMREG"));
+    for (i = 0; i < modem->script_n; i++) {
+        assert_null(strstr(modem->script[i].cmd, "AT+VMUTE"));
+        if (strstr(modem->script[i].cmd, "AT+CPCMREG") != NULL) {
+            saw++;
+        }
+    }
+    assert_true(saw >= 1);
+    modem->script_n = 0;
+    fake.pcm_rate = 0;
+    fake.pcm_from_dev = 0;
+    fake.pcm_to_dev = 0;
+    fake.pcm_last_n = 0;
+    modem->info.call_state = 2;
+    modem->pcm_reg_ok = 1;
+    modem->usb_hold = 0;
+    modem->pcm_fd = -1;
+    modem->pcm_on = 0;
+    modem->pcm_running = 0;
+    if (modem->pcm_path[0] == '\0') {
+        sim_copy(modem->pcm_path, sizeof modem->pcm_path, modem->cfg.pcm_port);
+    }
+    sync_pcm_thread(modem);
+    assert_int_equal(fake.pcm_rate, 0);
+    assert_int_equal(modem->pcm_on, 0);
+    assert_true(modem->pcm_fd >= 0);
+    memset(frame, 6, sizeof frame);
+    g_owner_down = 0;
+    call_owner_set_down(note_owner_down);
+    assert_int_equal(session_on_pcm(modem, frame, 320), 0);
+    assert_int_equal(g_owner_down, 6);
+    assert_int_equal(fake.pcm_to_dev, 0);
+    memset(mic, 8, sizeof mic);
+    assert_int_equal(call_owner_push_up(modem, mic, 320), 1);
+    assert_int_equal(session_pcm_uplink(modem, NULL), 320);
+    assert_int_equal(fake.pcm_from_dev, 0);
+    assert_int_equal(fake.pcm_last_n, 320);
+    assert_int_equal(fake.pcm_last[0], 8);
+    assert_int_equal(session_pcm_uplink(modem, NULL), 320);
+    assert_int_equal(fake.pcm_last[0], 0);
+    call_owner_set_down(NULL);
+    call_owner_clear(modem);
+    modem->info.call_state = 0;
+    modem->pcm_reg_ok = 0;
+    if (modem->pcm_running) {
+        stop_pcm_thread(modem);
+    }
+    session_free(modem);
+}
+
 void session_call_control(void **state) {
     (void)state;
     sim_alloc_reset();
@@ -1910,5 +1995,6 @@ void session_call_control(void **state) {
     exercise_hangup_sends_chup();
     exercise_module_reset();
     exercise_local_voicemail();
+    exercise_local_owner_pcm();
     voicemail_test_hooks(-1, -1, -1);
 }

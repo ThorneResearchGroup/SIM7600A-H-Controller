@@ -651,38 +651,91 @@ void show_puk(Ui *ui, int attempts) {
     gtk_window_present(GTK_WINDOW(ui->puk_window));
 }
 
-void pump_remote_audio(Ui *ui) {
+static void close_owner_pcm(Ui *ui, int *open) {
+    if (*open && ui->io->pcm_close != NULL) {
+        ui->io->pcm_close(ui->io->ctx);
+    }
+    *open = 0;
+}
+
+static void exchange_owner_pcm(Ui *ui, int *open) {
     unsigned char frame[320];
-    static int open;
     const char *play = "";
     const char *cap = "";
-    if (ui == NULL || ui->client == NULL || ui->io == NULL || !messenger_client_is_remote(ui->client)) {
-        return;
-    }
-    if (!messenger_client_owns_call(ui->client)) {
-        if (open && ui->io->pcm_close != NULL) {
-            ui->io->pcm_close(ui->io->ctx);
-        }
-        open = 0;
-        return;
-    }
     if (ui->cfg != NULL) {
         play = ui->cfg->playback;
         cap = ui->cfg->capture;
     }
-    if (!open && ui->io->pcm_open != NULL && ui->io->pcm_open(ui->io->ctx, play, cap, 8000) == 0) {
-        open = 1;
+    if (!*open && ui->io->pcm_open != NULL && ui->io->pcm_open(ui->io->ctx, play, cap, 8000) == 0) {
+        *open = 1;
     }
     while (messenger_pcm_take(ui->client, frame, sizeof frame) == 1) {
         if (ui->io->pcm_write != NULL) {
             (void)ui->io->pcm_write(ui->io->ctx, frame, sizeof frame);
         }
     }
-    if (open && ui->io->pcm_read != NULL) {
+    if (*open && ui->io->pcm_read != NULL) {
         unsigned char mic[320];
         int got = ui->io->pcm_read(ui->io->ctx, mic, sizeof mic);
         if (got == (int)sizeof mic) {
             (void)messenger_pcm_send(ui->client, mic, sizeof mic);
         }
     }
+}
+
+/* One saved route after the client is up. A full queue retries on the next pump. */
+static int queue_saved_route(Ui *ui) {
+    sim_request req;
+    char play[128];
+    char cap[128];
+    int use_pi = 0;
+    play[0] = '\0';
+    cap[0] = '\0';
+    if (ui->cfg != NULL) {
+        g_mutex_lock(&ui->req_mu);
+        use_pi = ui->cfg->audio_pi ? 1 : 0;
+        sim_copy(play, sizeof play, ui->cfg->playback);
+        sim_copy(cap, sizeof cap, ui->cfg->capture);
+        g_mutex_unlock(&ui->req_mu);
+    }
+    req = req_kind(REQ_AUDIO);
+    req.n1 = use_pi;
+    sim_copy(req.text, sizeof req.text, play[0] == '\0' ? "-" : play);
+    sim_copy(req.extra, sizeof req.extra, cap[0] == '\0' ? "-" : cap);
+    return push_req(ui, &req);
+}
+
+void pump_remote_audio(Ui *ui) {
+    static int open;
+    static int route_sent;
+    int remote;
+    int computer = 0;
+    if (ui == NULL || ui->client == NULL) {
+        return;
+    }
+    remote = messenger_client_is_remote(ui->client);
+    if (!route_sent && !remote && messenger_client_up(ui->client) && queue_saved_route(ui)) {
+        route_sent = 1;
+    }
+    if (ui->io == NULL) {
+        return;
+    }
+    if (!remote) {
+        if (ui->cfg != NULL) {
+            g_mutex_lock(&ui->req_mu);
+            computer = ui->cfg->audio_pi ? 1 : 0;
+            g_mutex_unlock(&ui->req_mu);
+        }
+        if (!computer || !messenger_client_owns_call(ui->client)) {
+            close_owner_pcm(ui, &open);
+            return;
+        }
+        exchange_owner_pcm(ui, &open);
+        return;
+    }
+    if (!messenger_client_owns_call(ui->client)) {
+        close_owner_pcm(ui, &open);
+        return;
+    }
+    exchange_owner_pcm(ui, &open);
 }

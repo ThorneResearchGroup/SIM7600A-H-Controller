@@ -60,7 +60,7 @@ void call_owner_claim(session *s, void *conn, int remote) {
         return;
     }
     row->remote = remote ? 1 : 0;
-    row->conn = row->remote ? conn : NULL;
+    row->conn = conn;
     row->vmute = 0;
     row->up_have = 0;
     pthread_mutex_unlock(&g_mu);
@@ -91,7 +91,7 @@ void *call_owner_conn(const session *s) {
     void *conn;
     pthread_mutex_lock(&g_mu);
     row = find_own(s);
-    conn = row != NULL && row->remote ? row->conn : NULL;
+    conn = row != NULL ? row->conn : NULL;
     pthread_mutex_unlock(&g_mu);
     return conn;
 }
@@ -191,7 +191,7 @@ int call_owner_push_up(session *s, const void *frame, size_t n) {
     int ok;
     pthread_mutex_lock(&g_mu);
     row = find_own(s);
-    if (row == NULL || !row->remote || frame == NULL || n != FRAME_N) {
+    if (row == NULL || frame == NULL || n != FRAME_N) {
         ok = 0;
     } else {
         memcpy(row->up, frame, FRAME_N);

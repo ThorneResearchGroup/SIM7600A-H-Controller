@@ -101,6 +101,8 @@ messenger_client *messenger_client_new(void) {
     }
     c->sub = g_dbus_connection_signal_subscribe(c->bus, MESSENGER_BUS_NAME, MESSENGER_BUS_IFACE, "Event", MESSENGER_BUS_PATH,
                                                 NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_signal, c, NULL);
+    c->pcm_sub = g_dbus_connection_signal_subscribe(c->bus, MESSENGER_BUS_NAME, MESSENGER_BUS_IFACE, "Pcm", MESSENGER_BUS_PATH,
+                                                    NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_pcm_signal, c, NULL);
     return c;
 }
 
@@ -650,7 +652,7 @@ void messenger_client_note_request(messenger_client *c, int kind, int status) {
     if (c == NULL) {
         return;
     }
-    if (c->remote && status == (int)SIM_OK && (kind == REQ_DIAL || kind == REQ_ANSWER)) {
+    if (status == (int)SIM_OK && (kind == REQ_DIAL || kind == REQ_ANSWER)) {
         c->owns_call = 1;
     }
 }
@@ -690,7 +692,7 @@ int messenger_pcm_send(messenger_client *c, const void *frame, size_t n) {
     GVariant *ret;
     gint status = SIM_ERR;
     const char *message = "";
-    if (c == NULL || !c->remote || !c->owns_call || frame == NULL || n == 0 || n > 65536u) {
+    if (c == NULL || !c->owns_call || frame == NULL || n == 0 || n > 65536u) {
         return 0;
     }
     ret = call_method(c, "Pcm", g_variant_new("(@ay)", g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, frame, n, 1)),

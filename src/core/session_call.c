@@ -779,7 +779,7 @@ static void open_pcm(session *s) {
         return;
     }
     s->pcm_fd = fd;
-    if (!call_owner_is_remote(s) && s->io.pcm_open != NULL &&
+    if (call_owner_conn(s) == NULL && s->io.pcm_open != NULL &&
         s->io.pcm_open(s->io.ctx, audio_device_name(s->cfg.playback), audio_device_name(s->cfg.capture), 8000) == 0) {
         s->pcm_on = 1;
     }
@@ -1310,7 +1310,7 @@ int session_on_pcm(session *s, const void *frame, size_t n) {
             vm.stop = 1;
         }
     }
-    if (call_owner_is_remote(s)) {
+    if (call_owner_conn(s) != NULL) {
         call_owner_down(s, frame, n);
         return 0;
     }
@@ -1339,7 +1339,7 @@ int session_pcm_uplink(session *s, int *peak) {
     vm_bind(s);
     if (vm.owner == s && (vm.phase == VM_ANN || vm.phase == VM_REC)) {
         vm_fill_announcement(s, cap, frame_n);
-    } else if (call_owner_is_remote(s)) {
+    } else if (call_owner_conn(s) != NULL) {
         if (!call_owner_take_up(s, cap, (size_t)frame_n)) {
             memset(cap, 0, (size_t)frame_n);
         }
